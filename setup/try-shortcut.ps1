@@ -7,7 +7,8 @@ $ovpn = "$env:ProgramFiles\OpenVPN\bin\openvpn.exe"
 $dir = New-Item -ItemType Directory -Force "$env:SystemDrive\xnode-test" | ForEach-Object FullName
 $openssl = Get-ChildItem "$env:ProgramFiles\Git\*\bin\openssl.exe" | Select-Object -First 1 -ExpandProperty FullName
 function Note($text) { $text; if ($env:GITHUB_STEP_SUMMARY) { "- $text" >> $env:GITHUB_STEP_SUMMARY } }
-function Assert($what, $ok) { if (-not $ok) { Show-All; throw "FAILED: $what" }; Note "ok: $what" }
+function Assert($what, $ok) { if (-not $ok) { Show-All; throw "FAILED: $what" }; Note "ok: $what"; $script:passed += "$what. " }
+$passed = ''
 function Show-All {
     foreach ($f in 'server.log', 'guest.txt') { if (Test-Path "$dir\$f") { "--- $f"; Get-Content "$dir\$f" -Tail 12 } }
     "--- status: $(& $xnode /status | Out-String)"
@@ -84,6 +85,7 @@ try {
     Assert "the program has none either ($last)" ($last -match 'level (\d+)' -and [int]$Matches[1] -lt 12288)
     Set-Content close ''
     Assert 'and everything closes again' (Wait-For 60 { -not (Get-Process OpenXNode -ErrorAction Ignore) -and -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+    "::notice title=A program through a real VPN::$passed"
 } finally {
     Stop-Process -Id $server.Id -Force -ErrorAction Ignore
     Pop-Location
