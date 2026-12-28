@@ -3,12 +3,12 @@
 #   -Next           with nothing wanted: package.blood's own version, or the one after it if that is released
 param([string]$Wanted, [switch]$Next)
 $ErrorActionPreference = 'Stop'
-$file = "$PSScriptRoot\..\package.blood"
+$file = "$PSScriptRoot/../package.blood"
 $text = [IO.File]::ReadAllText($file)
 $place = [regex]'(?m)^(    version: ")([^"]+)(")'
 $now = $place.Match($text).Groups[2].Value
 if (-not $now) { throw 'package.blood has no version' }
-$released = @(git -C "$PSScriptRoot\.." tag --list 'v*' | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | ForEach-Object { [version]$_.Substring(1) } | Sort-Object)
+$released = @(git -C "$PSScriptRoot/.." tag --list 'v*' | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | ForEach-Object { [version]$_.Substring(1) } | Sort-Object)
 $last = if ($released) { $released[-1] }
 
 $new = $Wanted.Trim() -replace '^v', ''

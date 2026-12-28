@@ -1,10 +1,13 @@
 # Every push to main is built and tested. "Run workflow" on the Actions page also releases a new version:
 # it raises the number in package.blood, and publishes Setup and latest.txt, which installed copies read.
+#
+# On GitHub that happens on Windows, with a real install and a real VPN. Other places, such as gitx, may only have
+# Linux: there the jobs "linux" and "publish" do it. Nothing can be tried out there, so test on Windows first.
 name: Build and release
 
 on:
   push:
-    branches: [main]
+    branches: [main, OpenXNode-Blood]
     paths-ignore: ['**.md']
   workflow_dispatch:
     inputs:
@@ -26,7 +29,7 @@ defaults:
 
 jobs:
   build:
-    if: github.server_url == 'https://github.com' # elsewhere there may be no Windows PCs: see linux.yml
+    if: github.server_url == 'https://github.com'
     runs-on: windows-2025
     timeout-minutes: 30
     outputs:
@@ -102,3 +105,77 @@ jobs:
       - name: Publish the release
         run: |
           gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt --target (git rev-parse HEAD) --title "OpenXNode $env:VERSION" --generate-notes --latest
+
+  linux:
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Choose the version
+        id: version
+        env:
+          WANTED: ${{ inputs.version }}
+          RELEASING: ${{ github.event_name == 'workflow_dispatch' }}
+        run: ./setup/set-version.ps1 -Wanted "$env:WANTED" -Next:($env:RELEASING -eq 'true')
+
+      - name: Get the build tools
+        run: bash linux/get-tools.sh
+
+      - name: Build the app and Setup
+        run: bash linux/build.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/OpenXNode-Setup.exe
+            dist/latest.txt
+          if-no-files-found: error
+
+  publish:
+    needs: linux
+    if: github.event_name == 'workflow_dispatch' && github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.linux.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+
+      - name: Save the new version number
+        run: |
+          ./setup/set-version.ps1 -Wanted $env:VERSION
+          git config user.name 'release'
+          git config user.email 'release@users.noreply.github.com'
+          git diff --quiet -- package.blood
+          if ($LASTEXITCODE) {
+            git commit -m "Version $env:VERSION" -- package.blood
+            if ($LASTEXITCODE) { exit 1 }
+            git push origin "HEAD:$env:GITHUB_REF_NAME" # refused if the branch has moved on since this was built
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          exit 0
+
+      - name: Publish the release
+        run: |
+          $options = @('--title', "OpenXNode $env:VERSION", '--target', (git rev-parse HEAD))
+          if ($env:GITHUB_REF_NAME -eq 'main') { $options += '--generate-notes' }
+          else { $options += '--prerelease', '--notes', 'For trying out. This version has not been tested with a real VPN yet.' }
+          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt @options
