@@ -1,0 +1,328 @@
+namespace openxnode.win
+
+// The tests run one at a time. Those that need the shared memory clean it first.
+
+shareable extern service Fake {
+    @c_symbol("fake_send") fn send() -> std.ffi.CFn<u64>
+    @c_symbol("fake_sums") fn sums() -> std.ffi.CFn<u64>
+    @c_symbol("fake_echo") fn echo() -> std.ffi.CFn<u64>
+}
+const SENT: u64 = ROUTE + 0x900 // how many packets went to the driver, then the last one's length, address and bytes
+const SENT_LEN: u64 = ROUTE + 0x908
+const SENT_ADDRESS: u64 = REPLY + 0x20000
+const SENT_BYTES: u64 = REPLY + 0x20100
+
+/// Stands in for the driver: keeps the last packet.
+@c_fn("fake_send")
+pub fn fake_send(h: u64, packet: u64, len: u32, put: u64, address: u64) -> i32 {
+    provide { std.Unsafe, Api } {
+        let _ = Api.copy(SENT_ADDRESS, address, 80)
+        let _ = Api.copy(SENT_BYTES, packet, len.to_u64())
+        w64(SENT_LEN, len.to_u64())
+        w64(SENT, r64(SENT) + 1)
+    }
+    1
+}
+@c_fn("fake_sums")
+pub fn fake_sums(packet: u64, len: u32, address: u64, flags: u64) -> i32 { 1 }
+
+/// A server that sends everything back. `door`: the socket it listens at.
+@c_fn("fake_echo")
+pub fn fake_echo(door: u64) -> u32 {
+    provide { std.Unsafe, Api, Net } {
+        let from = alloc(16)
+        let len: i32 = 16
+        let s = Net.accept(door, from, mut len)
+        let m = alloc(70000)
+        loop {
+            let n = Net.recv(s, m, 70000, 0)
+            if n <= 0 { break }
+            let at: i32 = 0
+            while at < n { let k = Net.send(s, m + at.to_u64(), n - at, 0); if k <= 0 { break }; at += k }
+        }
+        let _ = Net.shutdown(s, 1)
+        let _ = Net.close(s)
+        free(m)
+        free(from)
+    }
+    0
+}
+
+fn fresh() needs { std.Unsafe, Api, Net, Fake } {
+    ready()
+    let _ = Api.fill(ROUTE, 0, 0x200000)
+    let m = alloc(512)
+    let _ = Net.startup(0x0202, m)
+    free(m)
+    w64(DV_SEND, Fake.send().raw())
+    w64(DV_SUMS, Fake.sums().raw())
+    w64(DRIVER, 1)
+}
+/// A socket at a free port of `address`. Gives it with its port.
+fn at_free_port(address: u32, kind: i32) -> (u64, u16) needs { std.Unsafe, Api, Net } {
+    let s = Net.socket(2, kind, 0)
+    let m = alloc(16)
+    w16(m, 2)
+    w32(m + 4, address)
+    let _ = Net.bind(s, m, 16)
+    let len: i32 = 16
+    let _ = Net.name(s, m, mut len)
+    let port = net16(m + 2)
+    free(m)
+    (s, port)
+}
+const HERE: u32 = 0x0100007F
+
+test "packets are turned around, and made the way the network wants them" {
+    provide { std.Unsafe, Api } {
+        let p = alloc(200)
+        let a = p + 100
+        ip4_head(p, 48, 17, 0x04030201, 0x08070605)
+        assert r8(p) == 0x45 && net16(p + 2) == 48 && r8(p + 8) == 64 && r8(p + 9) == 17
+        w32(a + 8, OUTBOUND | 0x01)
+        turn_around(p, a, 7, 9)
+        assert r32(p + 12) == 0x08070605 && r32(p + 16) == 0x04030201
+        assert r32(a + 8) == 1 && r32(a + 16) == 7 && r32(a + 20) == 9
+        assert packet_len(p, 100) == 48 && packet_len(p, 40) == 40
+        assert age(5, 9) == 0 && age(9, 5) == 4
+        free(p)
+    }
+}
+
+test "a flow is found by its address and port, and forgotten when it is over" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        for i in 0..3000u32 {
+            let f = alloc(FLOW_SIZE)
+            w32(f + F_ADDRESS, i * 7)
+            w16(f + F_PORT, (i + 1000).to_u16())
+            w32(f + F_ACCEPTED, 1)
+            w64(f + F_SEEN, Api.tick())
+            if i % 2 == 0 { w64(f + F_DEAD, 1) } // long over
+            let list = flow_list(i * 7, (i + 1000).to_u16())
+            w64(f, r64(list))
+            w64(list, f)
+        }
+        assert find_flow(7, 1001) != 0 && find_flow(14, 1002) != 0 && find_flow(7, 1002) == 0
+        sweep_flows(false)
+        for i in 0..3000u32 { assert (find_flow(i * 7, (i + 1000).to_u16()) != 0) == (i % 2 == 1) }
+        assert r8(PORT_USED + 1001) == 1 && r8(PORT_USED + 1000) == 0
+        sweep_flows(true)
+        assert find_flow(7, 1001) == 0
+    } }
+}
+
+test "this PC and its network are near, the internet is not" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        assert is_local4(HERE) && is_local4(0x0100A9FE ^ 0x01000000) && is_local4(0xFFFFFFFF)
+        assert !is_local4(0x08080808) && !is_local4(0x08080808)
+        let a = alloc(16)
+        assert !is_local6(a)
+        w8(a + 15, 1)
+        assert is_local6(a)
+        w8(a, 0xFE); w8(a + 1, 0x80)
+        assert is_local6(a)
+        w8(a, 0x20)
+        assert !is_local6(a)
+        free(a)
+    } }
+}
+
+test "everyone else's packets pass untouched" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        let p = alloc(200)
+        let a = p + 100
+        w32(a + 8, OUTBOUND)
+        ip4_head(p, 40, 6, 0x0201A8C0, 0x08080808)
+        put_net16(p + 20, 50000)
+        put_net16(p + 22, 443)
+        w8(p + 33, 0x10) // in the middle of a connection that isn't ours
+        assert on_packet(p, 40, a) == PASS
+        w8(p + 9, 1) // a ping
+        assert on_packet(p, 40, a) == PASS
+        ip4_head(p, 40, 6, 0x0201A8C0, 0x08080808)
+        w16(p + 6, 0x0100) // a later piece of a cut packet
+        assert on_packet(p, 40, a) == PASS
+        w32(a + 8, 0) // from outside, to the relay's port
+        w16(p + 6, 0)
+        assert on_packet(p, 40, a) == DROP
+        for n in 0..40u64 { w32(a + 8, OUTBOUND); assert on_packet(p, n, a) == PASS } // cut short
+        assert r64(SENT) == 0
+        free(p)
+    } }
+}
+
+test "a chosen app is refused while its VPN is down" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert } {
+        fresh()
+        let p = alloc(200)
+        let a = p + 100
+        ip4_head(p, 40, 6, 0x0201A8C0, 0x08080808)
+        put_net16(p + 20, 50000)
+        put_net16(p + 22, 443)
+        put_net32(p + 24, 0xFFFFFFFF)
+        w32(a + 16, 12)
+        refuse(p, p + 20, a, false, 3)
+        assert r64(SENT) == 1 && r64(SENT_LEN) == 40
+        assert r32(SENT_BYTES + 12) == 0x08080808 && r32(SENT_BYTES + 16) == 0x0201A8C0
+        assert net16(SENT_BYTES + 20) == 443 && net16(SENT_BYTES + 22) == 50000
+        assert net32(SENT_BYTES + 28) == 0 && r8(SENT_BYTES + 33) == 0x14 // one more than the last number, which wraps
+        assert r32(SENT_ADDRESS + 16) == 12 && r32(SENT_ADDRESS + 8) == 0
+        assert route_count(3, 2) == 1
+        free(p)
+    } }
+}
+
+test "a datagram goes out through the VPN's adapter, and the answer comes back to the app" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        // This PC's own address stands in for the VPN's: datagrams from it to itself stay here.
+        let m = alloc(512)
+        w16(m, 2)
+        w32(m + 4, 0x08080808)
+        if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) == 0 { // needs a network
+            let me = r32(m + 204)
+            let v = vpn(2)
+            w32(v + V_ADDRESS, me)
+            w32(v + V_INDEX, r32(m + 72))
+            let server = at_free_port(me, 2)
+            let cache = LOCAL_CACHE + (std.u32.wrapping_mul(std.u32.swap_bytes(me), 2654435761) >> 22).to_u64() * 16
+            w32(cache, me)
+            w64(cache + 8, Api.tick()) // "not near"
+            let app: u16 = 40123
+            w64(UDP_KNOWN + app.to_u64() * 16, Api.tick())
+            w32(UDP_KNOWN + app.to_u64() * 16 + 8, 2)
+
+            let p = m + 256
+            let a = m + 400
+            ip4_head(p, 33, 17, 0x0201A8C0, me)
+            put_net16(p + 20, app)
+            put_net16(p + 22, server.1)
+            put_net16(p + 24, 13)
+            for i in 0..5u64 { w8(p + 28 + i, "hello".byte(i)) }
+            w32(a + 8, OUTBOUND)
+            w32(a + 16, 5)
+            assert on_packet(p, 33, a) == DROP
+            let from = m + 16
+            let len: i32 = 16
+            assert Net.recv_from(server.0, m + 128, 64, 0, from, mut len) == 5
+            assert r8(m + 128) == 'h' && r8(m + 132) == 'o' && r32(from + 4) == me
+            assert Net.send_to(server.0, m + 128, 3, 0, from, 16) == 3
+            let assoc = r64(ASSOCS)
+            assert assoc != 0
+            assert readable(r64(assoc + A_SOCKET), 2000)
+            udp_reply(assoc)
+            assert r64(SENT) == 1 && r64(SENT_LEN) == 31
+            assert r32(SENT_BYTES + 12) == me && r32(SENT_BYTES + 16) == 0x0201A8C0
+            assert net16(SENT_BYTES + 20) == server.1 && net16(SENT_BYTES + 22) == app && net16(SENT_BYTES + 24) == 11
+            assert r8(SENT_BYTES + 28) == 'h' && r32(SENT_ADDRESS + 16) == 5
+            assert route_count(2, 1) == 8 && route_count(2, 0) == 1
+            // The same port again uses the same socket; a VPN that is gone takes it away.
+            assert on_packet(p, 33, a) == DROP && r64(r64(ASSOCS)) == 0
+            route_set_vpn(2, 0, 0)
+            sweep_assocs(false)
+            assert r64(ASSOCS) == 0
+            w32(cache, me) // turning a VPN off forgets which addresses are near
+            w32(cache + 4, 0)
+            w64(cache + 8, Api.tick())
+            assert on_packet(p, 33, a) == DROP && route_count(2, 2) == 1 // blocked, not leaked
+            let _ = Net.close(server.0)
+        }
+        free(m)
+    } }
+}
+
+test "a connection goes through the relay whole, in both directions, and ends with its VPN" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Setup, Run } {
+        fresh()
+        assert open_sockets()
+        let v = vpn(1)
+        w32(v + V_ADDRESS, HERE)
+        w32(v + V_INDEX, 1)
+        w32(ROUTE_RUNNING, 1)
+        let relay = Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0)
+        let server = at_free_port(HERE, 1)
+        let _ = Net.listen(server.0, 5)
+        let echo = Api.create_thread(0, 0, Fake.echo().raw(), server.0, 0, 0)
+
+        // What the packet thread does for a new connection of a chosen app.
+        let app = at_free_port(HERE, 1)
+        let f = alloc(FLOW_SIZE)
+        w32(f + F_ADDRESS, HERE)
+        w16(f + F_PORT, app.1)
+        w16(f + F_TO_PORT, server.1)
+        w32(f + F_SLOT, 1)
+        w64(f + F_SEEN, Api.tick())
+        w64(flow_list(HERE, app.1), f)
+        let m = alloc(200_000)
+        w16(m, 2)
+        put_net16(m + 2, r32(RELAY_PORT).to_u16())
+        w32(m + 4, HERE)
+        assert Net.connect(app.0, m, 16) == 0
+        assert no_waiting(app.0)
+
+        let total: u64 = 6_000_000
+        let sent: u64 = 0
+        let back: u64 = 0
+        let wrong: u64 = 0
+        let until = Api.tick() + 20000
+        while back < total && Api.tick() < until {
+            if sent < total {
+                let n = std.num.min(total - sent, 50_000)
+                for i in 0..n { w8(m + 1000 + i, ((sent + i) % 251).to_u8()) }
+                let k = Net.send(app.0, m + 1000, n.to_i32(), 0)
+                if k > 0 { sent += k.to_u64() }
+            }
+            if !readable(app.0, 1) { continue }
+            let k = Net.recv(app.0, m + 60_000, 100_000, 0)
+            if k <= 0 { break }
+            for i in 0..k.to_u64() { if r8(m + 60_000 + i) != ((back + i) % 251).to_u8() { wrong += 1 } }
+            back += k.to_u64()
+        }
+        assert back == total && wrong == 0
+        assert route_count(1, 1) == total * 2
+        // The app finishes, the server hears it, and then so does the app.
+        let _ = Net.shutdown(app.0, 1)
+        assert readable(app.0, 5000) && Net.recv(app.0, m, 10, 0) == 0
+        assert Api.wait(echo, 5000) == 0
+        let _ = Net.close(app.0)
+
+        // A second one ends at once when the VPN's address changes.
+        let echo2 = Api.create_thread(0, 0, Fake.echo().raw(), server.0, 0, 0)
+        let app2 = at_free_port(HERE, 1)
+        let f2 = alloc(FLOW_SIZE)
+        w32(f2 + F_ADDRESS, HERE)
+        w16(f2 + F_PORT, app2.1)
+        w16(f2 + F_TO_PORT, server.1)
+        w32(f2 + F_SLOT, 1)
+        w64(f2 + F_SEEN, Api.tick())
+        Api.lock(FLOW_LOCK)
+        w64(flow_list(HERE, app2.1), f2)
+        Api.unlock(FLOW_LOCK)
+        put_net16(m + 2, r32(RELAY_PORT).to_u16())
+        w16(m, 2)
+        w32(m + 4, HERE)
+        assert Net.connect(app2.0, m, 16) == 0
+        assert Net.send(app2.0, m, 4, 0) == 4 && readable(app2.0, 5000) && Net.recv(app2.0, m + 100, 10, 0) == 4
+        route_set_vpn(1, 0, 0)
+        assert readable(app2.0, 5000) && Net.recv(app2.0, m, 10, 0) == -1 // cut off, not closed politely
+        let _ = Net.close(app2.0)
+        assert Api.wait(echo2, 5000) == 0
+
+        // Nobody that isn't expected gets in.
+        let stranger = at_free_port(HERE, 1)
+        put_net16(m + 2, r32(RELAY_PORT).to_u16())
+        w16(m, 2)
+        w32(m + 4, HERE)
+        assert Net.connect(stranger.0, m, 16) == 0
+        assert readable(stranger.0, 5000) && Net.recv(stranger.0, m, 10, 0) == -1
+
+        w32(ROUTE_RUNNING, 0)
+        wake()
+        assert Api.wait(relay, 5000) == 0
+        assert r64(CONN_COUNT) == 0
+        free(m)
+    } }
+}

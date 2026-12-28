@@ -1,0 +1,158 @@
+/// A tool for the build: finishes a program that Blood has built.
+///
+///   pack <program> [/admin] [/about <text>] [<number>=<file> ...]
+///
+/// Every program is told to load DLLs from Windows' own folder only, never one that sits beside it.
+/// /admin makes Windows ask for administrator, /about is the name that Windows shows for it, and each file goes
+/// inside the program as a resource with that number. Returns 0 if all of it worked.
+namespace openxnode.pack
+
+pub shareable extern service Resources {
+    fn begin(@ptr path: [u16], fresh: i32) -> u64 = "BeginUpdateResourceW"
+    fn put(h: u64, kind: u64, name: u64, language: u16, data: u64, n: u32) -> i32 = "UpdateResourceW"
+    fn end(h: u64, forget: i32) -> i32 = "EndUpdateResourceW"
+}
+const MOST: u64 = 100_000_000
+
+fn u16_at(d: Vec<u8>, at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 }
+fn u32_at(d: Vec<u8>, at: u64) -> u64 { u16_at(d, at) | u16_at(d, at + 2) << 16 }
+
+/// Where a text of plain letters is in a file, from a place on.
+fn find(d: Vec<u8>, s: str, from: u64) -> Option<u64> {
+    if d.len() < s.len() { return .None }
+    for i in from..d.len() - s.len() + 1 {
+        if d[i] != s.byte(0) { continue }
+        let same = true
+        for k in 1..s.len() { if d[i + k] != s.byte(k) { same = false; break } }
+        if same { return .Some(i) }
+    }
+    .None
+}
+/// The manifest that Blood gave the program, or nothing.
+pub fn manifest_of(d: Vec<u8>) -> str {
+    let from = find(d, "<assembly xmlns=", 0) ?? return ""
+    let to = find(d, "</assembly>", from) ?? return ""
+    let out: Vec<u8> = []
+    for i in from..to + 11 { out.push(d[i]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Where the program says which folders its DLLs may come from: IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags.
+pub fn load_flags_at(d: Vec<u8>) -> Option<u64> {
+    if d.len() < 1024 { return .None }
+    let pe = u32_at(d, 60)
+    if pe + 300 > d.len() { return .None }
+    let first = pe + 24 + u16_at(d, pe + 20)
+    let config = u32_at(d, pe + 24 + 112 + 80)
+    if config == 0 { return .None }
+    for i in 0..u16_at(d, pe + 6) {
+        let s = first + i * 40
+        if s + 40 > d.len() { return .None }
+        let start = u32_at(d, s + 12)
+        if config >= start && config + 0x50 <= start + u32_at(d, s + 16) {
+            let at = config - start + u32_at(d, s + 20)
+            return if at + 0x50 <= d.len() && u32_at(d, at) >= 0x50 { .Some(at + 0x4E) } else { .None }
+        }
+    }
+    .None
+}
+
+// ---- what Windows shows about the program ----
+
+fn put16(mut d: Vec<u8>, v: u64) { d.push((v & 255).to_u8()); d.push((v >> 8 & 255).to_u8()) }
+fn put32(mut d: Vec<u8>, v: u64) { put16(mut d, v & 0xFFFF); put16(mut d, v >> 16) }
+fn text16(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { put16(mut out, s.byte(i).to_u64()) }
+    put16(mut out, 0)
+    out
+}
+/// One part of a version resource: its length, its value's length, whether that is text, its name, its value, and the parts in it.
+fn part(name: str, value: Vec<u8>, is_text: bool, inside: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put16(mut out, 0)
+    put16(mut out, if is_text { value.len() / 2 } else { value.len() })
+    put16(mut out, if is_text { 1 } else { 0 })
+    let label = text16(name)
+    for i in 0..label.len() { out.push(label[i]) }
+    while out.len() % 4 != 0 { out.push(0) }
+    for i in 0..value.len() { out.push(value[i]) }
+    if !inside.is_empty() { while out.len() % 4 != 0 { out.push(0) } }
+    for i in 0..inside.len() { out.push(inside[i]) }
+    out[0] = (out.len() & 255).to_u8()
+    out[1] = (out.len() >> 8).to_u8()
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+/// `version`: three numbers, the way openxnode.win.file_version gives them. `about` has plain letters only.
+pub fn version_resource(version: u64, about: str) -> Vec<u8> {
+    let a = version >> 32
+    let b = version >> 16 & 0xFFFF
+    let c = version & 0xFFFF
+    let none: Vec<u8> = []
+    let strings: Vec<u8> = []
+    for s in [("FileDescription", about.clone()), ("ProductName", "OpenXNode"), ("FileVersion", "$a.$b.$c"), ("ProductVersion", "$a.$b.$c")] {
+        let p = part(s.0, text16(s.1), true, none)
+        for i in 0..p.len() { strings.push(p[i]) }
+    }
+    let info = part("StringFileInfo", none, true, part("040904B0", none, true, strings))
+    let language: Vec<u8> = []
+    put16(mut language, 0x409)
+    put16(mut language, 1200)
+    let vars = part("VarFileInfo", none, true, part("Translation", language, false, none))
+    for i in 0..vars.len() { info.push(vars[i]) }
+    let fixed: Vec<u8> = []
+    for v in [0xFEEF04BDu64, 0x10000, a << 16 | b, c << 16, a << 16 | b, c << 16, 0x3F, 0, 0x40004, 1, 0, 0, 0] { put32(mut fixed, v) }
+    part("VS_VERSION_INFO", fixed, false, info)
+}
+
+fn put_resource(h: u64, kind: u64, name: u64, d: Vec<u8>) -> bool needs { Resources, openxnode.win.Api } {
+    Resources.put(h, kind, name, 1033, openxnode.win.addr_of(d.view_of()), d.len().to_u32()) != 0
+}
+fn run() -> str needs { std.Unsafe, Resources, openxnode.win.Api, openxnode.win.Http } {
+    let args = openxnode.win.arguments()
+    if args.is_empty() { return "which program?" }
+    let exe = args[0].clone()
+    let data = openxnode.win.read_all(exe, MOST)
+    if data.is_empty() { return "can't read $exe" }
+    if args.len() > 1 {
+        let h = Resources.begin(openxnode.win.wide(exe), 0)
+        if h == 0 { return "can't change $exe" }
+        let problem: str = ""
+        let i: u64 = 1
+        while i < args.len() && problem.is_empty() {
+            let a = args[i].clone()
+            i += 1
+            if a == "/admin" {
+                let text = manifest_of(data)
+                let new = text.replace("level=\"asInvoker\"", "level=\"requireAdministrator\"")
+                if new == text || !put_resource(h, 24, 1, std.bytes.of_str(new)) { problem = "no manifest" }
+            } else if a == "/about" && i < args.len() {
+                if !put_resource(h, 16, 1, version_resource(openxnode.win.file_version(exe), args[i])) { problem = "no version" }
+                i += 1
+            } else {
+                let cut = a.find("=") ?? 0
+                let number = std.num.parse_u64(a[0..cut].clone()) ?? 0
+                let path = a[std.num.min(cut + 1, a.len())..].clone()
+                let file = openxnode.win.read_all(path, MOST)
+                if number == 0 || file.is_empty() { problem = "can't use $a" } else if !put_resource(h, 10, number, file) { problem = "no room for $path" }
+            }
+        }
+        if Resources.end(h, if problem.is_empty() { 0 } else { 1 }) == 0 && problem.is_empty() { problem = "can't write $exe" }
+        if !problem.is_empty() { return problem }
+    }
+    let done = openxnode.win.read_all(exe, MOST)
+    let at = load_flags_at(done) ?? return "no load settings in $exe"
+    done[at] = 0
+    done[at + 1] = 8
+    if openxnode.win.write_all(exe, done.view_of()) { "" } else { "can't write $exe" }
+}
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Resources, openxnode.win.Api, openxnode.win.Http, openxnode.win.Desk, openxnode.win.Opener } {
+        openxnode.win.ready()
+        let problem = run()
+        if problem.is_empty() { return 0 }
+        let _ = openxnode.win.print("pack: $problem\r\n")
+        1
+    } }
+}

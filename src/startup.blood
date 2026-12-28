@@ -1,0 +1,126 @@
+/// Starting the app without an administrator prompt, with scheduled tasks. One is "Start with Windows": Windows
+/// doesn't start programs that need administrator from its usual startup list. The other one never starts by
+/// itself: xnode.exe runs it when a shortcut needs the app.
+///
+/// Only for a copy that Setup installed: from any other folder, another program could replace the file and be
+/// started as administrator.
+namespace openxnode.win
+
+pub shareable extern service Task {
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn my_process() -> u64 = "GetCurrentProcess"
+    fn token_info(token: u64, what: i32, out: u64, cap: u32, mut need: u32) -> i32 = "GetTokenInformation"
+    fn sid_text(sid: u64, mut out: u64) -> i32 = "ConvertSidToStringSidW"
+    fn local_free(at: u64) -> u64 = "LocalFree"
+}
+
+const TASKS: Guid = Guid { a: 0x0F87369F, b: 0xA4E5, c: 0x4CFC, d: [0xBD, 0x3E, 0x73, 0xE6, 0x15, 0x45, 0x72, 0xDD] }
+const I_TASKS: Guid = Guid { a: 0x2FABA4C7, b: 0x4DA9, c: 0x4013, d: [0x96, 0x97, 0x20, 0xCC, 0x3F, 0xD4, 0x0F, 0x85] }
+
+pub const STARTUP: u32 = 0
+pub const SHORTCUTS: u32 = 1
+fn task_name(which: u32) -> str { if which == STARTUP { "OpenXNode" } else { "OpenXNode shortcuts" } }
+
+/// What to do with a task. `Check` only asks Windows whether it would accept it.
+@derive(Copy, Eq)
+pub enum Do { Remove, Add, Look, Check, Run }
+
+/// The user who runs this program, as "S-1-5-...", or nothing.
+pub fn user_sid() -> str needs { std.Unsafe, Api, Task } {
+    let token: u64 = 0
+    if Task.open_token(Task.my_process(), 8, mut token) == 0 { return "" }
+    let room = alloc(300)
+    let need: u32 = 0
+    let sid: u64 = 0
+    let out: str = ""
+    if Task.token_info(token, 1, room, 300, mut need) != 0 {
+        if Task.sid_text(r64(room), mut sid) != 0 { out = text_at(sid); let _ = Task.local_free(sid) }
+    }
+    free(room)
+    let _ = Api.close_handle(token)
+    out
+}
+
+fn task_xml(which: u32, sid: str, app: str) -> str {
+    let startup = which == STARTUP
+    let about = if startup { "Opens OpenXNode in the tray. Turn it off in OpenXNode's settings." } else { "Lets shortcuts open apps through their VPN without an administrator prompt." }
+    let trigger = if startup { "<Triggers><LogonTrigger><UserId>$sid</UserId></LogonTrigger></Triggers>" } else { "" }
+    let args = if startup { "--tray" } else { "--tray --once" }
+    // Windows' defaults would skip it on battery, end it after 3 days and give it a low priority.
+    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>$about</Description></RegistrationInfo>$trigger<Principals><Principal id=\"me\"><UserId>$sid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings><Actions Context=\"me\"><Exec><Command>\"$app\"</Command><Arguments>$args</Arguments></Exec></Actions></Task>"
+}
+
+/// Does something with one of the two tasks. Gives Windows' answer, 0 or more if it went well, and whether the task is there and on.
+pub fn task(which: u32, what: Do) -> (i32, bool) needs { std.Unsafe, Api, Com, Task } {
+    let started = Api.com_start(0, 0)
+    let m = alloc(256) // four empty values of 24 bytes, then places for what comes back
+    let service: u64 = 0
+    let result = Api.com_create(TASKS, 0, 1, I_TASKS, mut service)
+    let on = false
+    let top = Api.new_bstr(wide("\\"))
+    let name = Api.new_bstr(wide(task_name(which)))
+    if result >= 0 { result = Com.m4(method(service, 10), service, m, m, m, m) }
+    if result >= 0 { result = Com.m2(method(service, 7), service, top, m + 128) }
+    let root = r64(m + 128)
+    if result >= 0 {
+        if what == .Remove { result = Com.m2(method(root, 15), root, name, 0) }
+        if what == .Add || what == .Check { result = add_task(root, which, name, what == .Check, m) }
+        let _ = Com.m2(method(root, 13), root, name, m + 136)
+        let there = r64(m + 136)
+        if there != 0 {
+            on = Com.m1(method(there, 10), there, m + 144) >= 0 && r16(m + 144) != 0
+            if what == .Run { result = Com.m2(method(there, 12), there, m, m + 152); release(r64(m + 152)) }
+            release(there)
+        } else if what == .Run { result = -1 }
+        release(root)
+    }
+    release(service)
+    Api.free_bstr(top)
+    Api.free_bstr(name)
+    free(m)
+    if started >= 0 { Api.com_end() }
+    (result, on)
+}
+fn add_task(root: u64, which: u32, name: u64, only_check: bool, m: u64) -> i32 needs { std.Unsafe, Api, Com, Task } {
+    let sid = user_sid()
+    let app = home()
+    if sid.is_empty() || (app.is_empty() && !only_check) { return -1 }
+    let xml = Api.new_bstr(wide(task_xml(which, sid, "$app\\OpenXNode.exe")))
+    // The user may run it without being an administrator at that moment, but not change it.
+    let rights = Api.new_bstr(wide("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;$sid)"))
+    let who = m + 24
+    w16(who, 8)
+    w64(who + 8, rights)
+    // RegisterTask: its name, text, how, user, password, kind of sign-in, rights, and the task that comes back.
+    let r = Com.m8(method(root, 16), root, name, xml, if only_check { 1 } else { 6 }, m, m, 3, who, m + 160)
+    release(r64(m + 160))
+    w16(who, 0)
+    w64(who + 8, 0)
+    Api.free_bstr(rights)
+    Api.free_bstr(xml)
+    r
+}
+
+// ---- called by the app ----
+
+/// 0: off. 1: on. 2: not possible, because Setup did not install this copy.
+@export("at_startup")
+pub fn at_startup() -> u32 {
+    provide { std.Unsafe } { provide { Api, Com, Task } {
+        if home().is_empty() { return 2 }
+        if task(STARTUP, .Look).1 { 1 } else { 0 }
+    } }
+}
+/// Returns what it is afterwards, as `at_startup` does.
+@export("at_set_startup")
+pub fn at_set_startup(on: u32) -> u32 {
+    provide { std.Unsafe } { provide { Api, Com, Task } {
+        if home().is_empty() { return 2 }
+        if task(STARTUP, if on != 0 { .Add } else { .Remove }).1 { 1 } else { 0 }
+    } }
+}
+/// After the user allowed the app for a shortcut once, shortcuts need not ask again.
+pub fn allow_shortcuts() needs { std.Unsafe, Api, Com, Task } {
+    if home().is_empty() { return }
+    if !task(SHORTCUTS, .Look).1 { let _ = task(SHORTCUTS, .Add) }
+}

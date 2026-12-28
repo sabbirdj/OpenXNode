@@ -1,0 +1,285 @@
+/// Moves chosen apps' traffic through their VPN's adapter. Everything else passes through untouched.
+///
+/// TCP: a chosen app's packets are turned around so that they arrive at a relay listening in this process. The
+///      relay connects to the real server from the VPN adapter and copies bytes both ways (relay.blood).
+/// UDP: each datagram is sent from a socket on the VPN adapter, and replies are handed back to the app.
+/// DNS: lookups made for a chosen app, by itself or by Windows, are answered through the VPN.
+/// IPv6 is refused for chosen apps, so that they use IPv4 through the VPN instead of leaking.
+///
+/// This file has what they share, and starts and stops the driver. packets.blood decides about each packet.
+namespace openxnode.win
+
+/// The traffic driver's library, WinDivert. It is loaded when the first VPN starts.
+shareable extern service Divert {
+    @indirect fn open(fp: u64, @ptr filter: [u8], layer: i32, priority: i16, flags: u64) -> u64
+    @indirect fn recv(fp: u64, h: u64, packets: u64, cap: u32, mut got: u32, flags: u64, addresses: u64, mut size: u32, overlapped: u64) -> i32
+    @indirect fn send_many(fp: u64, h: u64, packets: u64, len: u32, put: u64, flags: u64, addresses: u64, size: u32, overlapped: u64) -> i32
+    @indirect fn send(fp: u64, h: u64, packet: u64, len: u32, put: u64, address: u64) -> i32
+    @indirect fn shutdown(fp: u64, h: u64, how: i32) -> i32
+    @indirect fn close(fp: u64, h: u64) -> i32
+    @indirect fn param(fp: u64, h: u64, what: i32, value: u64) -> i32
+    @indirect fn checksums(fp: u64, packet: u64, len: u32, address: u64, flags: u64) -> i32
+}
+shareable extern service Setup {
+    fn load(@ptr path: [u16], zero: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn find(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn priority(thread: u64, how: i32) -> i32 = "SetThreadPriority"
+    fn query_service(service: u64, out: u64) -> i32 = "QueryServiceStatus"
+    fn control_service(service: u64, what: u32, out: u64) -> i32 = "ControlService"
+    @c_symbol("packet_main") fn packet_main() -> std.ffi.CFn<u64>
+    @c_symbol("relay_main") fn relay_main() -> std.ffi.CFn<u64>
+}
+
+// ---- what is where in this file's part of the shared memory ----
+
+const USERS_LOCK: u64 = ROUTE
+const USERS: u64 = ROUTE + 0x08
+const FLOW_LOCK: u64 = ROUTE + 0x10
+const ASSOC_LOCK: u64 = ROUTE + 0x18
+const COUNT_LOCK: u64 = ROUTE + 0x20 // held for a moment only, and nothing else is locked inside it
+const ROUTE_RUNNING: u64 = ROUTE + 0x28
+const CHANGES: u64 = ROUTE + 0x2C // goes up when a VPN or an app moved, so that the relay looks
+const MOVED: u64 = ROUTE + 0x30
+const RELAY_PORT: u64 = ROUTE + 0x34
+const DRIVER_WAS_RUNNING: u64 = ROUTE + 0x38
+const DNS_TCP_SLOT: u64 = ROUTE + 0x3C
+const DNS_TCP_UNTIL: u64 = ROUTE + 0x40
+const DRIVER: u64 = ROUTE + 0x48 // plus 1, as with the sockets: 0 means none
+const LISTENER: u64 = ROUTE + 0x50
+const WAKE_RX: u64 = ROUTE + 0x58
+const WAKE_TX: u64 = ROUTE + 0x60
+const PACKET_THREAD: u64 = ROUTE + 0x68
+const RELAY_THREAD: u64 = ROUTE + 0x70
+const ASSOCS: u64 = ROUTE + 0x78
+const CONN_COUNT: u64 = ROUTE + 0x80
+/// The addresses of the driver's functions.
+const DV_OPEN: u64 = ROUTE + 0x100
+const DV_RECV: u64 = ROUTE + 0x108
+const DV_SEND_MANY: u64 = ROUTE + 0x110
+const DV_SEND: u64 = ROUTE + 0x118
+const DV_SHUTDOWN: u64 = ROUTE + 0x120
+const DV_CLOSE: u64 = ROUTE + 0x128
+const DV_PARAM: u64 = ROUTE + 0x130
+const DV_SUMS: u64 = ROUTE + 0x138
+/// Room for the packet thread's own questions to Windows.
+const PACKET_ROOM: u64 = ROUTE + 0x800
+
+/// For each VPN: address, adapter, epoch, DNS server, lookups without an answer (4 bytes each); since when, then
+/// the numbers that people see: connections, bytes, blocked (8 each).
+const VPNS: u64 = ROUTE + 0x1000
+const V_ADDRESS: u64 = 0
+const V_INDEX: u64 = 4
+const V_EPOCH: u64 = 8 // goes up when the address changes, so that connections from the old one are dropped
+const V_DNS: u64 = 12
+const V_DNS_WAITING: u64 = 16
+const V_DNS_SINCE: u64 = 24
+const V_CONNS: u64 = 32
+const V_BYTES: u64 = 40
+const V_BLOCKED: u64 = 48
+
+const LOCAL_CACHE: u64 = ROUTE + 0x2000 // 1024 of 16 bytes: address, whether it is near, when
+const FLOWS: u64 = ROUTE + 0x8000       // 4096 lists
+const PORT_USED: u64 = ROUTE + 0x10000  // a byte for each port: a quick "no flow here" for everyone else's packets
+const CONNS: u64 = ROUTE + 0x20000      // 4096 connections of the relay
+const ADDRESSES: u64 = ROUTE + 0x28000  // 64 of the driver's, 80 bytes each
+const FDS: u64 = ROUTE + 0x30000        // what the relay waits for: 12290 of 16 bytes
+const WHO: u64 = ROUTE + 0x70000        // and whose each of them is
+const REPLY: u64 = ROUTE + 0xB0000      // one packet
+const UDP_KNOWN: u64 = ROUTE + 0x100000 // 16 bytes for each port: when, and which VPN
+
+fn vpn(slot: i32) -> u64 { VPNS + slot.to_u64() * 64 }
+
+// ---- small things ----
+
+/// A number in a packet, which has its bytes the other way around.
+fn net16(a: u64) -> u16 needs { std.Unsafe } { std.u16.swap_bytes(r16(a)) }
+fn net32(a: u64) -> u32 needs { std.Unsafe } { std.u32.swap_bytes(r32(a)) }
+fn put_net16(a: u64, v: u16) needs { std.Unsafe } { w16(a, std.u16.swap_bytes(v)) }
+fn put_net32(a: u64, v: u32) needs { std.Unsafe } { w32(a, std.u32.swap_bytes(v)) }
+
+/// How long ago something was. Another thread may have noted it a moment after `now` was read.
+fn age(now: u64, since: u64) -> u64 { if since > now { 0 } else { now - since } }
+
+/// Adds to a number that several threads count.
+fn add64(a: u64, n: u64) needs { std.Unsafe, Api } { Api.lock(COUNT_LOCK); w64(a, r64(a) + n); Api.unlock(COUNT_LOCK) }
+/// The same for 4 bytes. Gives the new number.
+fn add32(a: u64, n: u32) -> u32 needs { std.Unsafe, Api } {
+    Api.lock(COUNT_LOCK)
+    let v = std.u32.wrapping_add(r32(a), n)
+    w32(a, v)
+    Api.unlock(COUNT_LOCK)
+    v
+}
+/// Makes the relay look at once instead of within a second.
+fn wake() needs { std.Unsafe, Net } { if r64(WAKE_TX) != 0 { let _ = Net.send(r64(WAKE_TX) - 1, WAKE_TX, 1, 0) } }
+
+// ---- what the VPN sessions call ----
+
+pub fn route_count(slot: u64, which: u32) -> u64 needs { std.Unsafe } { r64(vpn(slot.to_i32()) + V_CONNS + which.to_u64() * 8) }
+
+/// The VPN's DNS server, or 0 for a public one.
+pub fn route_set_dns(slot: u64, address: u32) needs { std.Unsafe } {
+    let v = vpn(slot.to_i32())
+    w32(v + V_DNS, address)
+    w32(v + V_DNS_WAITING, 0)
+}
+/// Where the VPN's apps go out. Address 0: the VPN is down, so its apps are blocked.
+pub fn route_set_vpn(slot: u64, address: u32, index: u32) needs { std.Unsafe, Api, Net } {
+    let v = vpn(slot.to_i32())
+    w32(v + V_INDEX, index)
+    w32(v + V_ADDRESS, address)
+    let _ = add32(v + V_EPOCH, 1)
+    let _ = add32(CHANGES, 1)
+    let _ = Api.fill(LOCAL_CACHE, 0, 0x4000)
+    wake()
+}
+/// Apps changed: drops connections that are now on the wrong VPN.
+pub fn route_recheck() needs { std.Unsafe, Api, Net } {
+    let _ = Api.fill(UDP_KNOWN, 0, 0x100000)
+    w32(MOVED, 1)
+    let _ = add32(CHANGES, 1)
+    wake()
+}
+/// Gives what went wrong, or nothing. The first VPN starts the driver.
+pub fn route_join(slot: u64) -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    Api.lock(USERS_LOCK)
+    let v = vpn(slot.to_i32())
+    let epoch = r32(v + V_EPOCH)
+    let _ = Api.fill(v, 0, 64)
+    w32(v + V_EPOCH, epoch)
+    let problem: str = if r64(USERS) == 0 { start_driver() } else { "" }
+    if problem.is_empty() { w64(USERS, r64(USERS) + 1) }
+    Api.unlock(USERS_LOCK)
+    problem
+}
+/// The last VPN stops the driver.
+pub fn route_leave(slot: u64) needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    route_set_vpn(slot, 0, 0)
+    Api.lock(USERS_LOCK)
+    w64(USERS, r64(USERS) - 1)
+    if r64(USERS) == 0 { stop_driver() }
+    Api.unlock(USERS_LOCK)
+}
+
+// ---- the driver ----
+
+fn load_divert() -> bool needs { std.Unsafe, Api, Setup } {
+    if r64(DV_SUMS) != 0 { return true }
+    // Only from beside this program, or from Windows.
+    let library = Setup.load(wide("${parent(my_path())}\\WinDivert.dll"), 0, 0x900)
+    if library == 0 { return false }
+    let at = DV_OPEN
+    for name in ["WinDivertOpen", "WinDivertRecvEx", "WinDivertSendEx", "WinDivertSend", "WinDivertShutdown", "WinDivertClose", "WinDivertSetParam", "WinDivertHelperCalcChecksums"] {
+        w64(at, Setup.find(library, std.bytes.of_str("$name\0")))
+        if r64(at) == 0 { w64(DV_SUMS, 0); return false }
+        at += 8
+    }
+    true
+}
+
+/// Whether the driver runs in Windows already. `stop`: and unloads it.
+fn driver_runs(stop: bool) -> bool needs { std.Unsafe, Api, Log, Setup } {
+    let manager = Log.open_services(0, 0, 1)
+    if manager == 0 { return false }
+    let service = Log.open_service(manager, wide("WinDivert"), 0x24)
+    let yes = false
+    if service != 0 {
+        let status = alloc(28)
+        yes = Setup.query_service(service, status) != 0 && r32(status + 4) == 4
+        if stop { let _ = Setup.control_service(service, 1, status) }
+        free(status)
+        let _ = Log.close_service(service)
+    }
+    let _ = Log.close_service(manager)
+    yes
+}
+
+/// Windows Firewall would block the turned-around packets, so this allows them in to this program's relay port
+/// while it runs. `on_tcp4` drops anything that really comes from the network.
+fn firewall(add: bool) needs { std.Unsafe, Api, Run } {
+    let at = alloc(1024)
+    let _ = Api.system_folder(at, 500)
+    let netsh = "${text_at(at)}\\netsh.exe"
+    free(at)
+    let what = if add { "add rule name=\"OpenXNode relay\" dir=in action=allow protocol=TCP localport=${r32(RELAY_PORT)} program=\"${my_path()}\"" } else { "delete rule name=\"OpenXNode relay\"" }
+    let _ = run_tool(netsh, "advfirewall firewall $what")
+}
+
+/// Keeps a new socket, with 1 added so that 0 means none.
+fn keep_socket(at: u64, kind: i32, proto: i32) -> bool needs { std.Unsafe, Net } {
+    w64(at, std.u64.wrapping_add(Net.socket(2, kind, proto), 1))
+    r64(at) != 0
+}
+fn no_waiting(s: u64) -> bool needs { Net } { let on: u32 = 1; Net.control(s, 0x8004667E, mut on) == 0 }
+
+fn open_sockets() -> bool needs { std.Unsafe, Api, Net } {
+    if !keep_socket(LISTENER, 1, 6) || !keep_socket(WAKE_RX, 2, 17) || !keep_socket(WAKE_TX, 2, 17) { return false }
+    let door = r64(LISTENER) - 1
+    let rx = r64(WAKE_RX) - 1
+    let tx = r64(WAKE_TX) - 1
+    let m = alloc(64) // an address on this PC, then any address, then "yes"
+    defer free(m)
+    w16(m, 2)
+    w32(m + 4, 0x0100007F)
+    w16(m + 16, 2)
+    w32(m + 32, 1)
+    let len: i32 = 16
+    let _ = Net.set_option(door, 0xFFFF, -5, m + 32, 4)
+    if Net.bind(rx, m, 16) != 0 || Net.name(rx, m, mut len) != 0 { return false }
+    if Net.connect(tx, m, 16) != 0 || !no_waiting(rx) { return false }
+    len = 16
+    if Net.bind(door, m + 16, 16) != 0 || Net.listen(door, 0x7FFFFFFF) != 0 || !no_waiting(door) { return false }
+    if Net.name(door, m + 16, mut len) != 0 { return false }
+    w32(RELAY_PORT, net16(m + 18).to_u32())
+    true
+}
+
+fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    w64(DNS_TCP_UNTIL, 0)
+    let _ = Api.fill(UDP_KNOWN, 0, 0x100000)
+    if !load_divert() { return "WinDivert.dll is missing. Keep it in the same folder as this app." }
+    if !open_sockets() { stop_driver(); return "Could not open the local relay." }
+    firewall(false)
+    firewall(true)
+    w32(DRIVER_WAS_RUNNING, if driver_runs(false) { 1 } else { 0 })
+    let filter = std.bytes.of_str("!loopback and ((outbound and (tcp or udp)) or (inbound and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
+    let h = Divert.open(r64(DV_OPEN), filter, 0, 0, 0)
+    if h == INVALID {
+        let e = Api.get_last_error()
+        stop_driver()
+        return match e {
+            5 => "Windows did not allow the traffic driver. Run this app as administrator."
+            2 => "WinDivert64.sys is missing. Your antivirus may have removed it."
+            _ => "The traffic driver could not start (error $e). Antivirus or Memory Integrity may be blocking it."
+        }
+    }
+    w64(DRIVER, h + 1)
+    let _ = Divert.param(r64(DV_PARAM), h, 0, 16384)
+    let _ = Divert.param(r64(DV_PARAM), h, 2, 33554432)
+    w32(ROUTE_RUNNING, 1)
+    w64(RELAY_THREAD, Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0))
+    w64(PACKET_THREAD, Api.create_thread(0, 0, Setup.packet_main().raw(), 0, 0, 0))
+    if r64(PACKET_THREAD) != 0 { let _ = Setup.priority(r64(PACKET_THREAD), 2) }
+    let _ = watch_lookups() // if this fails, the VPN's status text says so
+    if r64(RELAY_THREAD) == 0 || r64(PACKET_THREAD) == 0 { stop_driver(); return "Could not start the relay." }
+    ""
+}
+
+fn stop_driver() needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    w32(ROUTE_RUNNING, 0)
+    let h = r64(DRIVER)
+    if h != 0 { let _ = Divert.shutdown(r64(DV_SHUTDOWN), h - 1, 3) }
+    wake()
+    end_lookups()
+    end_thread(PACKET_THREAD, INFINITE)
+    end_thread(RELAY_THREAD, INFINITE)
+    if h != 0 {
+        let _ = Divert.close(r64(DV_CLOSE), h - 1)
+        w64(DRIVER, 0)
+        if r32(DRIVER_WAS_RUNNING) == 0 { let _ = driver_runs(true) } // unload it, since some games refuse to run beside it
+    }
+    for at in [LISTENER, WAKE_RX, WAKE_TX] { if r64(at) != 0 { let _ = Net.close(r64(at) - 1); w64(at, 0) } }
+    sweep_flows(true)
+    if r32(RELAY_PORT) != 0 { firewall(false) }
+    w32(RELAY_PORT, 0)
+}

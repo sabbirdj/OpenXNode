@@ -109,9 +109,11 @@ It takes a name that Windows' Run box knows, or a path. Exit codes: 0 done, 1 it
 
 ## Build and test
 
-`pwsh -File build.ps1` builds `dist\OpenXNode.exe`, and `build-installer.ps1` builds that and `dist\OpenXNode-Setup.exe`. `blood test --engine vm` runs the graph, wire, window, settings and profile tests. `native/engine_test.c` checks the native engine; its header explains how. `native/make-icon.ps1` redraws the app icon.
+`pwsh -File build.ps1` builds `dist\OpenXNode.exe`, and `build-installer.ps1` builds that and `dist\OpenXNode-Setup.exe`. `test.ps1` runs all the tests that need no VPN. `icon/make-icon.ps1` redraws the app icon.
 
-You need Windows 10 or 11, PowerShell 7, Node.js 22.15 or newer, and Visual Studio's C++ tools with the Windows SDK. `pwsh -File get-tools.ps1` gets the rest: Blood 0.0.25, LLVM 23.1.7 and WinDivert 2.2.2, each checked before it is used. `pwsh -File test.ps1` runs all the tests.
+Everything is written in [Blood](https://github.com/anomalyco/blood): the app, `xnode.exe`, the installer, their tests, and the tool that puts the installer together.
+
+You need Windows 10 or 11, PowerShell 7, Node.js 22.15 or newer, and Visual Studio's C++ tools with the Windows SDK, whose libraries every Windows program is linked with. `pwsh -File get-tools.ps1` gets the rest: Blood 0.0.25, LLVM 23.1.7 and WinDivert 2.2.2, each checked before it is used.
 
 ### Making a release
 
@@ -130,15 +132,19 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `src/shortcuts.blood` | opening one app through its VPN, for `xnode.exe` |
 | `src/options.blood` | the choices in Settings |
 | `src/profile.blood` | keeps only safe options from an `.ovpn` file |
-| `native/window.c` | the window and drawing, without the graphics driver |
-| `native/engine.c` | runs OpenVPN and makes the adapters |
-| `native/match.c`, `native/dns.c` | find which app owns a connection, or asked for a site lookup |
-| `native/route.c` | moves chosen apps' traffic to their VPN |
-| `native/update.c` | finds, checks and starts new versions |
-| `native/startup.c` | starts the app without an administrator prompt: with Windows, or for a shortcut |
-| `native/remote.c`, `native/shortcut.c` | the pipe to `xnode.exe`, and desktop shortcuts |
-| `setup/xnode.c` | `xnode.exe` |
-| `setup/setup.c` | the installer and uninstaller |
+| `src/native.blood` | what the canvas uses from the files below |
+| `src/window.blood` | the window and drawing, without the graphics driver |
+| `src/engine.blood`, `src/session.blood` | run OpenVPN and make the adapters |
+| `src/match.blood`, `src/dns.blood` | find which app owns a connection, or asked for a site lookup |
+| `src/route.blood`, `src/packets.blood`, `src/relay.blood` | move chosen apps' traffic to their VPN |
+| `src/update.blood` | finds, checks and starts new versions |
+| `src/startup.blood` | starts the app without an administrator prompt: with Windows, or for a shortcut |
+| `src/remote.blood`, `src/shortcut.blood` | the pipe to `xnode.exe`, and desktop shortcuts |
+| `src/win.blood` | what they all share: Windows' functions, memory, text and files |
+| `src/xnode.blood`, `src/open.blood` | `xnode.exe` |
+| `src/setup.blood`, `src/install.blood` | the installer and uninstaller |
+| `src/pack.blood` | puts the files into the installer when it is built |
+| `src/guest.blood`, `src/lower.blood` | stand-ins for the test with a real VPN, `setup/try-shortcut.ps1` |
 
 ## Privacy
 

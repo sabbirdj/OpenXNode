@@ -1,0 +1,295 @@
+/// What xnode.exe does: finds a program, asks the app for its VPN, waits, and opens it. It has no administrator
+/// rights, so the programs it opens don't get any either.
+namespace openxnode.win
+
+pub shareable extern service Opener {
+    fn call_pipe(@ptr name: [u16], from: u64, n: u32, to: u64, cap: u32, mut got: u32, ms: u32) -> i32 = "CallNamedPipeW"
+    fn wait_pipe(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW"
+    fn pipe_owner(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
+    fn file_type(file: u64) -> u32 = "GetFileType"
+    fn attach_console(pid: u32) -> i32 = "AttachConsole"
+    fn console_mode(file: u64, mut mode: u32) -> i32 = "GetConsoleMode"
+    fn full_path(@ptr path: [u16], cap: u32, to: u64, part: u64) -> u32 = "GetFullPathNameW"
+    fn search(folders: u64, @ptr name: [u16], ending: u64, cap: u32, to: u64, part: u64) -> u32 = "SearchPathW"
+    fn setting(root: u64, @ptr key: [u16], name: u64, kinds: u32, mut kind: u32, to: u64, mut size: u32) -> i32 = "RegGetValueW"
+    fn unquote(path: u64) -> i32 = "PathUnquoteSpacesW"
+    @c_symbol("open_main") fn open_main() -> std.ffi.CFn<u64>
+    @c_symbol("open_keep_awake") fn keep_awake() -> std.ffi.CFn<u64>
+}
+
+/// Tests turn off starting the real app, and choose files without a window.
+const TEST_OPEN: bool = false
+
+// What is where in this file's part of the shared memory.
+const O_LOCK: u64 = TOOL // guards the two texts
+const O_STOP: u64 = TOOL + 0x08 // the user pressed Cancel
+const O_RESULT: u64 = TOOL + 0x0C // how it went, plus 1; 0 while it works
+const O_MESSAGE: u64 = TOOL + 0x100
+const O_THROUGH: u64 = TOOL + 0x400 // the profile's name
+const O_PROGRAM: u64 = TOOL + 0x800
+const O_FILE: u64 = TOOL + 0x1800 // the VPN profile to use the first time
+const O_REST: u64 = TOOL + 0x2800 // what the program itself should get
+
+pub const OPENED: u32 = 0
+pub const FAILED: u32 = 1
+pub const CANCELLED: u32 = 2
+
+fn note(text: str, through: str) needs { std.Unsafe, Api } {
+    Api.lock(O_LOCK)
+    put_text(O_MESSAGE, 600, text)
+    if !through.is_empty() { put_text(O_THROUGH, 600, through) }
+    Api.unlock(O_LOCK)
+}
+/// How it goes, and the profile that it goes through.
+pub fn open_words() -> (str, str) needs { std.Unsafe, Api } {
+    Api.lock(O_LOCK)
+    let out = (get_text(O_MESSAGE), get_text(O_THROUGH))
+    Api.unlock(O_LOCK)
+    out
+}
+fn stopped() -> bool needs { std.Unsafe } { r32(O_STOP) != 0 }
+
+// ---- talking to the app ----
+
+/// One question, one answer. Nothing while the app isn't there.
+pub fn ask_app(what: str, path: str, extra: str) -> Option<str> needs { std.Unsafe, Api, Session, Opener } {
+    let text = std.bytes.of_str("$what\n$path\n$extra")
+    let m = alloc(8192)
+    defer free(m)
+    let got: u32 = 0
+    let ok = Opener.call_pipe(wide(pipe_name()), addr_of(text.view_of()), text.len().to_u32(), m, 8191, mut got, 2000) != 0
+    keep(text)
+    if !ok { return .None }
+    let out: Vec<u8> = []
+    for i in 0..got.to_u64() { out.push(r8(m + i)) }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+pub fn app_is_there() -> bool needs { Api, Session, Opener, std.Unsafe } { Opener.wait_pipe(wide(pipe_name()), 1) != 0 || Api.get_last_error() != 2 }
+
+/// Opens OpenXNode in the tray if it isn't open. The first time, Windows asks for administrator; the app then
+/// adds a task, and this uses that from then on.
+fn start_app() -> bool needs { std.Unsafe, Api, Com, Task, Session, Opener } {
+    if app_is_there() { return true }
+    if TEST_OPEN { note("OpenXNode isn't open.", ""); return false }
+    let app = "${parent(parent(my_path()))}\\OpenXNode.exe" // this is ...\OpenXNode\bin\xnode.exe
+    if !exists(app) { note("OpenXNode.exe isn't in its folder. Install OpenXNode again.", ""); return false }
+    let asked = false
+    for i in 0..450u64 { // 90 seconds: it may be installing an update, or still closing
+        if stopped() { return false }
+        if app_is_there() { return true }
+        if i % 20 == 0 && !asked {
+            if task(SHORTCUTS, .Run).0 < 0 {
+                if !shell_run("runas", app, "--tray --once", "", 0) { note("OpenXNode needs your permission to set up a VPN. Try again and choose Yes.", ""); return false }
+                asked = true
+            }
+        }
+        Api.sleep(200)
+    }
+    note("OpenXNode didn't start.", "")
+    false
+}
+
+// ---- opening the program ----
+
+/// The app quits when nobody asks for anything. Choosing a file may take a while, so this keeps asking.
+@c_fn("open_keep_awake")
+pub fn open_keep_awake(done: u64) -> u32 {
+    provide { std.Unsafe, Api, Session, Opener } { while Api.wait(done, 2000) == TIMED_OUT { let _ = ask_app("status", "", "") } }
+    0
+}
+/// Asks for a VPN profile. Nothing if the user cancels.
+fn choose_profile(title: str) -> str needs { std.Unsafe, Api, Desk, Run, Opener } {
+    let caption = wide("Choose the VPN profile for $title (only this once)")
+    let kinds = wide_list(["OpenVPN profiles (*.ovpn;*.conf)", "*.ovpn;*.conf", "All files", "*.*"])
+    let m = alloc(4096)
+    w32(m, 152)
+    w64(m + 24, addr_of16(kinds.view_of()))
+    w64(m + 48, m + 512)
+    w32(m + 56, 1024)
+    w64(m + 88, addr_of16(caption.view_of()))
+    w32(m + 96, 0x180C)
+    let done = Run.new_event(0, 1, 0, 0)
+    let awake = Api.create_thread(0, 0, Opener.keep_awake().raw(), done, 0, 0)
+    let out = if Desk.open_file(m) != 0 { text_at(m + 512) } else { "" }
+    let _ = Run.set_event(done)
+    if awake != 0 { let _ = Api.wait(awake, 5000); let _ = Api.close_handle(awake) }
+    let _ = Api.close_handle(done)
+    free(m)
+    keep(kinds)
+    keep(caption)
+    out
+}
+/// Lets the app open its sign-in window in front.
+fn let_app_in_front() needs { std.Unsafe, Api, Session, Opener, Desk } {
+    let p = Api.create_file(wide(pipe_name()), 0xC0000000, 0, 0, 3, 0, 0)
+    if p == INVALID { return }
+    let pid: u32 = 0
+    if Opener.pipe_owner(p, mut pid) != 0 { let _ = Desk.allow_front(pid) }
+    let _ = Api.close_handle(p)
+}
+/// Waits for the VPN and then opens the program, never before.
+fn open_through() -> u32 needs { std.Unsafe, Api, Com, Task, Session, Opener, Desk, Run } {
+    let program = get_text(O_PROGRAM)
+    if !start_app() { return if stopped() { CANCELLED } else { FAILED } }
+    let_app_in_front()
+    let file = get_text(O_FILE)
+    let chosen = !file.is_empty()
+    let lost: u32 = 0
+    let first = true
+    while !stopped() {
+        let answer = ask_app(if first { "run" } else { "look" }, program, if first { file.clone() } else { "" }) ?? ""
+        if answer.is_empty() {
+            if !app_is_there() { if !start_app() { return if stopped() { CANCELLED } else { FAILED } } } // it closed in the meantime
+            lost += 1
+            if lost > 20 { note("OpenXNode stopped answering.", ""); return FAILED }
+            Api.sleep(250)
+            continue
+        }
+        lost = 0
+        if answer == "profile" {
+            if chosen { note("This profile can't be read. Choose another file.", ""); w64(O_FILE, 0); return FAILED }
+            note("Choose its VPN profile", "")
+            file = choose_profile(app_title(program))
+            if file.is_empty() { return CANCELLED }
+            chosen = true
+            first = true
+            continue
+        }
+        file = "" // it is on the canvas now
+        w64(O_FILE, 0)
+        first = false
+        if answer.starts_with("error\n") { note(answer[6..].clone(), ""); return FAILED }
+        if answer == "on" { break }
+        if answer.starts_with("wait\n") {
+            let said = answer[5..].clone()
+            let cut = said.find("\n") ?? said.len()
+            note(said[0..cut].clone(), if cut < said.len() { said[cut + 1..].clone() } else { "" })
+        }
+        Api.sleep(200)
+    }
+    if stopped() { let _ = ask_app("cancel", program, ""); return CANCELLED }
+    if !shell_run("", program, get_text(O_REST), parent(program), 1) {
+        let error = Api.get_last_error()
+        let _ = ask_app("cancel", program, "")
+        note("Windows couldn't open it (error $error).", "")
+        return FAILED
+    }
+    for _ in 0..8u64 { // it keeps the VPN on
+        if ask_app("opened", program, "") is .Some(_) { break }
+        Api.sleep(250)
+    }
+    OPENED
+}
+/// The same, on the thread that calls it.
+pub fn open_now() -> u32 needs { std.Unsafe, Api, Com, Task, Session, Opener, Desk, Run } {
+    let _ = Api.com_start(0, 2)
+    let r = open_through()
+    Api.com_end()
+    r
+}
+@c_fn("open_main")
+pub fn open_main(unused: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, Com, Task, Session, Opener, Desk, Run } { w32(O_RESULT, open_now() + 1) } }
+    0
+}
+/// Starts opening it while the window shows how it goes.
+pub fn begin_open() needs { std.Unsafe, Api, Opener } {
+    w32(O_STOP, 0)
+    w32(O_RESULT, 0)
+    note("Starting", "")
+    let t = Api.create_thread(0, 0, Opener.open_main().raw(), 0, 0, 0)
+    if t != 0 { let _ = Api.close_handle(t) }
+}
+pub fn open_result() -> u32 needs { std.Unsafe } { r32(O_RESULT) }
+/// The user pressed Cancel. The VPN goes off again first.
+pub fn cancel_open() needs { std.Unsafe, Api } {
+    w32(O_STOP, 1)
+    for _ in 0..100u64 { if r32(O_RESULT) != 0 { return }; Api.sleep(50) }
+}
+pub fn set_open(program: str, file: str, rest: str) needs { std.Unsafe, Api } {
+    ready()
+    put_text(O_PROGRAM, 4000, program)
+    put_text(O_FILE, 4000, file)
+    put_text(O_REST, 12000, rest)
+}
+/// A second click while the first one is still connecting changes nothing: returns false for it.
+pub fn only_one(program: str) -> bool needs { std.Unsafe, Api, Desk } {
+    let lower = std.bytes.of_str(std.text.lower(program))
+    let _ = Desk.new_mutex(0, 0, wide("Local\\OpenXNode.open.${fingerprint(lower.view_of())}"))
+    Api.get_last_error() != 183
+}
+
+// ---- finding the program ----
+
+pub fn is_file(path: str) -> bool needs { std.Unsafe, Api } { Api.attributes(wide(path)) & 0x10 == 0 } // what isn't there has every bit set
+pub fn full_path(path: str) -> str needs { std.Unsafe, Api, Opener } {
+    let m = alloc(2048)
+    let n = Opener.full_path(wide(path), 1024, m, 0)
+    let out = if n > 0 && n < 1024 { text_at(m) } else { "" }
+    free(m)
+    out
+}
+/// Finds "opera", "opera.exe" or a path, the way Windows' Run box does. Nothing if there is no such program.
+pub fn find_program(given: str) -> str needs { std.Unsafe, Api, Opener } {
+    if given.is_empty() || given.len() > 1000 { return "" }
+    let name = if std.text.lower(given).ends_with(".exe") { given.clone() } else { "$given.exe" }
+    let path = full_path(name)
+    if !path.is_empty() && is_file(path) { return path }
+    if name.contains("\\") || name.contains("/") || name.contains(":") { return "" }
+    let m = alloc(2048)
+    defer free(m)
+    for root in [0xFFFFFFFF80000001u64, 0xFFFFFFFF80000002] { // for this user, then for everyone
+        let size: u32 = 2046
+        let kind: u32 = 0
+        if Opener.setting(root, wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name"), 0, 6, mut kind, m, mut size) != 0 { continue }
+        let _ = Opener.unquote(m)
+        path = text_at(m)
+        if !path.is_empty() && is_file(path) { return path }
+    }
+    if Opener.search(0, wide(name), 0, 1024, m, 0) == 0 { return "" }
+    path = text_at(m)
+    if is_file(path) { path } else { "" }
+}
+/// One argument, written the way that programs take it apart again.
+pub fn quoted(a: str) -> str {
+    if !a.is_empty() && !a.contains(" ") && !a.contains("\t") && !a.contains("\"") { return a.clone() }
+    let out: Vec<u8> = ['"']
+    let slashes: u64 = 0
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        if c == '\\' { slashes += 1; out.push(c); continue }
+        if c == '"' { for _ in 0..slashes + 1 { out.push('\\') } }
+        slashes = 0
+        out.push(c)
+    }
+    for _ in 0..slashes { out.push('\\') }
+    out.push('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- the terminal ----
+
+/// Prints to the terminal that this was typed in, or to a file or pipe. False if there is neither.
+pub fn print(text: str) -> bool needs { std.Unsafe, Api, Desk, Opener } {
+    let out = Desk.std_handle(0xFFFFFFF5)
+    let put: u32 = 0
+    if out == 0 || out == INVALID || Opener.file_type(out) == 0 {
+        // The first time, this joins the terminal; after that it is still joined.
+        if Opener.attach_console(0xFFFFFFFF) == 0 && Api.get_last_error() != 5 { return false }
+        out = Api.create_file(wide("CONOUT$$"), 0xC0000000, 2, 0, 3, 0, 0)
+        if out == INVALID { return false }
+        if r32(O_RESULT + 4) == 0 { w32(O_RESULT + 4, 1); let _ = write_text(out, "\r\n") }
+    }
+    write_text(out, text)
+}
+fn write_text(out: u64, text: str) -> bool needs { std.Unsafe, Api } {
+    let data = std.bytes.of_str(text)
+    let put: u32 = 0
+    let ok = Api.write_file(out, addr_of(data.view_of()), data.len().to_u32(), mut put, 0) != 0
+    keep(data)
+    ok
+}
+/// The same, or a box if this came from a shortcut.
+pub fn tell(text: str) needs { std.Unsafe, Api, Desk, Opener } {
+    if !print(text) { let _ = Desk.message_box(0, wide(text), wide("OpenXNode"), 0x10040) }
+}

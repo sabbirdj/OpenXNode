@@ -1,0 +1,360 @@
+/// OpenXNode's installer. A copy of it, named Uninstall.exe, is the uninstaller.
+///
+///   OpenXNode-Setup.exe            asks, then installs or updates
+///   OpenXNode-Setup.exe /S         the same without asking or showing anything; /nodesktop and /nopath
+///                                  leave out the desktop shortcut and the entry in PATH
+///   OpenXNode-Setup.exe /S /open   and then opens the app, in the tray with /tray; the app updates itself so
+///   Uninstall.exe [/S]             removes OpenXNode (or: OpenXNode-Setup.exe /uninstall)
+namespace openxnode.setup
+
+const WIDE: f32 = 520.0
+const TALL: f32 = 476.0
+const CARD_Y: f32 = 176.0 // the words and buttons start here
+const BUTTONS_Y: f32 = 228.0
+const BG: u32 = 0x111113
+const NODE: u32 = 0x1A1A1E
+const EDGE: u32 = 0x33333A
+const HOVER: u32 = 0x3A3A42
+const TEXT: u32 = 0xF0F0F2
+const MUTED: u32 = 0x9A9AA5
+const FAINT: u32 = 0x62626D
+const WIRE: u32 = 0x6A6A76
+const LIGHT: u32 = 0xECECEF
+const GREEN: u32 = 0x3FB56D
+const AMBER: u32 = 0xE0A23C
+const RED: u32 = 0xE5595B
+
+@derive(Copy, Eq)
+enum Page { Asking, Working, Done }
+
+// ---- the wire between the two tiles: points that hang and swing, as on the canvas (src/rope.blood) ----
+
+const POINTS: u64 = 14
+const X1: f32 = 194.0
+const X2: f32 = 326.0
+const Y: f32 = 84.0
+
+struct Wire { x: Vec<f32>, y: Vec<f32>, old_x: Vec<f32>, old_y: Vec<f32>, speed: f32 = 1.0, awake: bool = true }
+
+fn new_wire() -> Wire {
+    let w = Wire { x: [], y: [], old_x: [], old_y: [] }
+    for i in 0..POINTS { w.x.push(X1 + (X2 - X1) * i.to_f32() / (POINTS - 1).to_f32()); w.y.push(Y) }
+    w.old_x = w.x.clone()
+    w.old_y = w.y.clone()
+    w
+}
+fn Wire.pluck(mut w: Wire, by: f32) { w.awake = true; for i in 1..POINTS - 1 { w.old_y[i] = w.old_y[i] - by } }
+fn Wire.hold_ends(mut w: Wire) { w.x[0] = X1; w.y[0] = Y; w.x[POINTS - 1] = X2; w.y[POINTS - 1] = Y }
+fn Wire.swing(mut w: Wire) {
+    let link: f32 = 172.0 / (POINTS - 1).to_f32()
+    let drag: f32 = if w.speed < 0.35 { 0.9 } else { 0.98 } // nearly still: stop, don't tremble
+    for i in 0..POINTS {
+        let vx = (w.x[i] - w.old_x[i]) * drag
+        let vy = (w.y[i] - w.old_y[i]) * drag
+        w.old_x[i] = w.x[i]
+        w.old_y[i] = w.y[i]
+        w.x[i] = w.x[i] + vx
+        w.y[i] = w.y[i] + vy + 0.1
+    }
+    for _ in 0..14u64 {
+        w.hold_ends()
+        for i in 0..POINTS - 1 {
+            let dx = w.x[i + 1] - w.x[i]
+            let dy = w.y[i + 1] - w.y[i]
+            let d = std.f32.hypot(dx, dy)
+            let pull: f32 = if d > 0.001 { (d - link) / d * 0.5 } else { 0.0 }
+            w.x[i] = w.x[i] + dx * pull
+            w.y[i] = w.y[i] + dy * pull
+            w.x[i + 1] = w.x[i + 1] - dx * pull
+            w.y[i + 1] = w.y[i + 1] - dy * pull
+        }
+    }
+    w.hold_ends()
+    let fastest: f32 = 0.0
+    for i in 0..POINTS { fastest = std.f32.max(fastest, std.f32.abs(w.x[i] - w.old_x[i]) + std.f32.abs(w.y[i] - w.old_y[i])) }
+    w.speed = fastest
+    w.awake = fastest > 0.03
+}
+
+// ---- the window ----
+
+struct Look {
+    /// The page wanted, and the one on screen. They differ while it fades.
+    page: Page = .Asking
+    shown: Page = .Asking
+    alpha: f32 = 0.0
+    bar: f32 = 0.0
+    phase: f32 = 0.0
+    glow: Vec<f32>
+    color: Vec<f32>
+    /// 0 nothing, 1 main button, 2 second button, 3 and 4 the check marks
+    hover: u32 = 0
+    removing: bool
+    update: bool
+    vpn: u32
+    open: bool
+    /// 1 well, 2 badly
+    done: u32 = 0
+    remark: str = ""
+    version: str
+    /// This program, for its icon.
+    me: str
+    wire: Wire
+}
+
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for s in [0u32, 8, 16] {
+        let p = (a >> s & 255).to_f32()
+        let q = (b >> s & 255).to_f32()
+        out |= (p + (q - p) * t + 0.5).to_u32() << s
+    }
+    out
+}
+fn words(x: f32, y: f32, w: f32, h: f32, t: str, size: f32, weight: i32, color: u32, style: u32) needs { openxnode.Window } {
+    let b = std.bytes.of_str(t)
+    openxnode.Window.text(x, y, w, h, b.view_of(), size, weight, color, style)
+}
+fn button(x: f32, w: f32, label: str, glow: f32, main: bool) needs { openxnode.Window } {
+    let fill = if main { mix(LIGHT, 0xFFFFFF, glow) } else { mix(0x1F1F23, HOVER, glow) }
+    openxnode.Window.box(x, BUTTONS_Y, w, 40.0, 10.0, fill, if main { fill } else { EDGE }, 1.0)
+    words(x + 6.0, BUTTONS_Y - 1.0, w - 12.0, 40.0, label, 14.0, 600, if main { BG } else { TEXT }, 1)
+}
+fn tile(x: f32, edge: u32) needs { openxnode.Window } { openxnode.Window.box(x, Y - 32.0, 64.0, 64.0, 16.0, NODE, edge, 1.0) }
+
+fn Look.main_label(u: Look) -> str {
+    if u.shown == .Asking { if u.removing { "Remove" } else if u.update { "Update" } else { "Install" } }
+    else if !u.removing && u.done == 1 { "Open OpenXNode" } else { "Close" }
+}
+fn Look.has_second(u: Look) -> bool { u.shown == .Asking || (u.shown == .Done && !u.removing && u.done == 1) }
+fn Look.ticks(u: Look) -> u64 { if u.removing { 1 } else { 2 } }
+fn Look.tick_y(u: Look, i: u64) -> f32 { if u.removing { 164.0 } else { 146.0 + i.to_f32() * 34.0 } }
+
+fn Look.under(u: Look, px: i32, py: i32) -> u32 {
+    let x = px.to_f32()
+    let y = py.to_f32() - CARD_Y
+    if u.shown == .Working || u.page != u.shown { return 0 }
+    if y >= BUTTONS_Y && y < BUTTONS_Y + 40.0 {
+        if !u.has_second() { return if x >= 160.0 && x < 360.0 { 1 } else { 0 } }
+        if x >= 264.0 && x < 424.0 { return 1 }
+        if x >= 96.0 && x < 256.0 { return 2 }
+    }
+    if u.shown == .Asking && x >= 96.0 && x < 424.0 {
+        for i in 0..u.ticks() { if y >= u.tick_y(i) && y < u.tick_y(i) + 32.0 { return 3 + i.to_u32() } }
+    }
+    0
+}
+fn Look.body(u: Look) -> str needs { std.Unsafe, openxnode.win.Api } {
+    if u.shown == .Working { return openxnode.win.setup_words(openxnode.win.DOING) }
+    if u.shown == .Done {
+        if u.done == 2 { return openxnode.win.setup_words(openxnode.win.PROBLEM) }
+        if u.removing { return "OpenVPN is still installed. If nothing else uses it, you can remove it in Settings, under Installed apps." }
+        return if u.remark.is_empty() { "You'll find it in the Start menu." } else { u.remark.clone() }
+    }
+    let first = if u.removing { "This removes the app and its shortcuts." } else { "Choose which apps use which VPN.\nEverything else stays on your normal internet." }
+    let vpn = if u.vpn == 1 { "\n\nOpenVPN 2.7 (6 MB) will be added from openvpn.net." } else if u.vpn == 2 { "\n\nOpenVPN will be updated to 2.7 (6 MB) from openvpn.net." } else { "" }
+    let open = if u.open { "\n\nOpenXNode is open. It will be closed, and its VPNs will disconnect." } else { "" }
+    "$first$vpn$open"
+}
+fn Look.title(u: Look) -> str {
+    if u.shown == .Asking { return if u.removing { "Remove OpenXNode?" } else if u.update { "Update OpenXNode to ${u.version}" } else { "Install OpenXNode" } }
+    if u.shown == .Working { return if u.removing { "Removing OpenXNode" } else if u.update { "Updating OpenXNode" } else { "Installing OpenXNode" } }
+    if u.done == 2 { return if u.removing { "OpenXNode couldn't be removed" } else { "OpenXNode couldn't be installed" } }
+    if u.removing { "OpenXNode is removed" } else if u.remark.is_empty() { "OpenXNode is ready" } else { "One more thing to do" }
+}
+
+fn Look.draw(u: Look) needs { std.Unsafe, openxnode.Window, openxnode.win.Api } {
+    if openxnode.Window.begin(BG) == 0 { return }
+    let color = u.color[0].to_u32() << 16 | u.color[1].to_u32() << 8 | u.color[2].to_u32()
+    let edge = mix(EDGE, color, if color == WIRE { 0.0 } else { 0.5 })
+    let xy: Vec<f32> = []
+    for i in 0..POINTS { xy.push(u.wire.x[i]); xy.push(u.wire.y[i]) }
+    openxnode.Window.wire(xy.view_of(), mix(color, 0, 0.55), 6.0, 0.0, 0.0)
+    openxnode.Window.wire(xy.view_of(), color, 3.0, 0.0, 0.0)
+    if u.page == .Working { openxnode.Window.wire(xy.view_of(), 0xFFE2AE, 3.0, 9.0, u.phase * 60.0) }
+    if u.page == .Done && u.done == 1 && !u.removing && u.remark.is_empty() {
+        for k in 0..3u64 {
+            let along = u.phase * 0.35 + k.to_f32() / 3.0
+            let t = (along - std.f32.floor(along)) * (POINTS - 1).to_f32()
+            let i = std.num.min(t.to_u64(), POINTS - 2)
+            let x = u.wire.x[i] + (u.wire.x[i + 1] - u.wire.x[i]) * (t - i.to_f32())
+            let y = u.wire.y[i] + (u.wire.y[i + 1] - u.wire.y[i]) * (t - i.to_f32())
+            openxnode.Window.dot(x, y, 6.0, 0x5046E08A)
+            openxnode.Window.dot(x, y, 3.0, 0xDDFFE9)
+        }
+    }
+    // The app's logo on one side, taken from this program's own icon, and the VPN on the other.
+    let me = std.bytes.of_str(u.me)
+    if openxnode.Window.icon(X1 - 66.0, Y - 34.0, 68.0, me.view_of()) == 0 { tile(X1 - 64.0, edge) }
+    tile(X2, edge)
+    let arch: Vec<f32> = [X2 + 24.0, Y - 2.0, X2 + 24.0, Y - 10.0, X2 + 27.0, Y - 15.0, X2 + 32.0, Y - 17.0, X2 + 37.0, Y - 15.0, X2 + 40.0, Y - 10.0, X2 + 40.0, Y - 2.0]
+    openxnode.Window.wire(arch.view_of(), TEXT, 3.0, 0.0, 0.0)
+    openxnode.Window.box(X2 + 19.0, Y - 3.0, 26.0, 20.0, 5.0, TEXT, 0, 0.0)
+    openxnode.Window.dot(X2 + 32.0, Y + 6.0, 3.0, NODE)
+    for x in [X1, X2] { openxnode.Window.dot(x, Y, 7.5, BG); openxnode.Window.dot(x, Y, 5.6, color); openxnode.Window.dot(x, Y, 2.3, BG) }
+
+    let text = u.body()
+    let on = [openxnode.win.is_on(if u.removing { openxnode.win.FORGET } else { openxnode.win.DESKTOP_LINK }), openxnode.win.is_on(openxnode.win.ON_PATH)]
+    let shades: str = ""
+    for g in u.glow { shades.push(" ${(g * 12.0).to_u32()}") }
+    let page: u32 = match u.shown { .Asking => 0, .Working => 1, .Done => 2 }
+    let look = std.bytes.of_str("$page ${u.done} ${on[0]} ${on[1]}$shades ${(u.bar * 640.0).to_u32()}|$text")
+    if openxnode.Window.card(1, look.view_of(), WIDE, TALL - CARD_Y, BG) != 0 {
+        words(20.0, 0.0, WIDE - 40.0, 36.0, u.title(), 23.0, 600, TEXT, 1)
+        words(44.0, 44.0, WIDE - 88.0, 100.0, text, 13.5, 400, MUTED, 3)
+        if u.shown == .Asking {
+            for i in 0..u.ticks() {
+                let left: f32 = 118.0
+                let y = u.tick_y(i)
+                let glow = u.glow[2 + i]
+                openxnode.Window.box(left, y + 7.0, 18.0, 18.0, 5.0, if on[i] { mix(LIGHT, 0xFFFFFF, glow) } else { mix(NODE, HOVER, glow) }, if on[i] { LIGHT } else { FAINT }, 1.0)
+                let mark: Vec<f32> = [left + 5.0, y + 16.5, left + 8.0, y + 19.5, left + 13.5, y + 12.5]
+                if on[i] { openxnode.Window.wire(mark.view_of(), BG, 2.0, 0.0, 0.0) }
+                let label = if i == 1 { "Add xnode to PATH, to use it in any terminal" } else if u.removing { "Also delete my canvas and saved VPN sign-ins" } else { "Put a shortcut on the desktop" }
+                words(left + 28.0, y + 2.0, 300.0, 28.0, label, 13.0, 400, mix(MUTED, TEXT, glow), 0)
+            }
+        }
+        if u.shown == .Working {
+            openxnode.Window.box(110.0, 96.0, 300.0, 6.0, 3.0, 0x26262B, 0, 0.0)
+            openxnode.Window.box(110.0, 96.0, std.f32.max(6.0, 300.0 * u.bar), 6.0, 3.0, AMBER, 0, 0.0)
+        } else if u.has_second() {
+            button(264.0, 160.0, u.main_label(), u.glow[0], true)
+            button(96.0, 160.0, if u.shown == .Asking { "Cancel" } else { "Close" }, u.glow[1], false)
+        } else { button(160.0, 200.0, u.main_label(), u.glow[0], true) }
+        openxnode.Window.card_end()
+    }
+    openxnode.Window.put(1, 0.0, CARD_Y + (1.0 - u.alpha) * (if u.page == u.shown { 10.0 } else { -6.0 }), 0.0, u.alpha, 0, 0.0)
+    openxnode.Window.end()
+}
+
+/// Returns true when the window should close.
+fn Look.press(mut u: Look, what: u32) -> bool needs { std.Unsafe, openxnode.win.Api, openxnode.win.Installer } {
+    if u.page != u.shown { return false }
+    if what == 3 { let it = if u.removing { openxnode.win.FORGET } else { openxnode.win.DESKTOP_LINK }; openxnode.win.turn(it, !openxnode.win.is_on(it)); return false }
+    if what == 4 { openxnode.win.turn(openxnode.win.ON_PATH, !openxnode.win.is_on(openxnode.win.ON_PATH)); return false }
+    if what == 2 { return true }
+    if what != 1 { return false }
+    if u.shown == .Asking {
+        u.page = .Working
+        u.wire.pluck(2.5)
+        openxnode.win.begin_setup()
+        return false
+    }
+    if !u.removing && u.done == 1 { let exe = openxnode.win.in_dir("OpenXNode.exe"); let _ = openxnode.win.shell_run("open", exe, "", openxnode.win.parent(exe), 1) }
+    true
+}
+
+/// Shows the window until the user closes it. Returns the exit code.
+fn ask() -> u8 needs { std.Unsafe, openxnode.Window, openxnode.win.Api, openxnode.win.Installer, openxnode.win.Desk, openxnode.win.Http } {
+    let removing = openxnode.win.is_on(openxnode.win.REMOVING)
+    let u = Look {
+        glow: [0.0, 0.0, 0.0, 0.0]
+        color: [(WIRE >> 16).to_f32(), (WIRE >> 8 & 255).to_f32(), (WIRE & 255).to_f32()]
+        removing
+        update: openxnode.win.exists(openxnode.win.in_dir("OpenXNode.exe"))
+        vpn: if removing { 0 } else { openxnode.win.openvpn_needed() }
+        open: openxnode.win.app_is_open()
+        version: openxnode.win.setup_version()
+        me: openxnode.win.my_path()
+        wire: new_wire()
+    }
+    if u.update && !openxnode.win.exists(openxnode.win.in_dir("bin\\xnode.exe")) { openxnode.win.turn(openxnode.win.ON_PATH, true) } // new since the installed version, so offer it
+    openxnode.win.window_kind("OpenXNodeSetup", false, true)
+    let name = std.bytes.of_str(if removing { "Remove OpenXNode" } else { "OpenXNode Setup" })
+    if openxnode.Window.open(name.view_of(), WIDE.to_i32(), TALL.to_i32()) == 0 { return 1 }
+    let motion = openxnode.Window.motion() != 0
+    if !motion { for _ in 0..2000u64 { u.wire.swing() } }
+    u.draw()
+    openxnode.Window.show()
+    let last = openxnode.Window.now()
+    let left: f64 = 0.0
+    let moving = true
+    loop {
+        let e = openxnode.Event {}
+        openxnode.Window.next(mut e, if moving { std.f64.max(0.0, 16.6 - (openxnode.Window.now() - last) * 1000.0) } else { 200.0 })
+        let k: u32 = 0
+        while e.kind != openxnode.EV_TICK && k < 64 {
+            moving = true
+            let what: u32 = 0
+            if e.kind == openxnode.EV_CLOSE && u.page != .Working { openxnode.Window.hide(); return if u.done == 2 { 1 } else { 0 } } // no leaving halfway
+            if e.kind == openxnode.EV_MOVE { u.hover = u.under(e.x, e.y); openxnode.Window.cursor(if u.hover != 0 { 1 } else { 0 }) }
+            if e.kind == openxnode.EV_LEAVE { u.hover = 0 }
+            if e.kind == openxnode.EV_DOWN || e.kind == openxnode.EV_DOUBLE { what = u.under(e.x, e.y) }
+            if e.kind == openxnode.EV_KEY && u.page != .Working { what = if e.amount == 13 { 1 } else if e.amount == 32 && u.shown == .Asking { 3 } else if e.amount == 27 { 2 } else { 0 } }
+            if what != 0 { if u.press(what) { openxnode.Window.hide(); return if u.done == 2 { 1 } else { 0 } } }
+            k += 1
+            openxnode.Window.next(mut e, 0.0)
+        }
+        let now = openxnode.Window.now()
+        let dt = std.f64.min(now - last, 0.05).to_f32()
+        let quick: f32 = if motion { 1.0 - std.f32.exp(dt * -14.0) } else { 1.0 }
+        last = now
+        let still = true
+        if u.page == .Working {
+            u.done = openxnode.win.setup_done()
+            if u.done != 0 { u.remark = openxnode.win.setup_words(openxnode.win.REMARK); u.page = .Done; u.wire.pluck(3.0) }
+        }
+        // The old words fade out, then the new ones fade in.
+        let to: f32 = if u.page == u.shown { 1.0 } else { 0.0 }
+        if !motion { u.alpha = to } else if u.alpha < to { u.alpha = std.f32.min(to, u.alpha + dt * 6.0) } else if u.alpha > to { u.alpha = std.f32.max(to, u.alpha - dt * 9.0) }
+        if u.page != u.shown && u.alpha <= 0.0 { u.shown = u.page; u.hover = 0 }
+        if u.alpha < 1.0 { still = false }
+        for i in 0..4u64 {
+            let want: f32 = if u.hover.to_u64() == i + 1 { 1.0 } else { 0.0 }
+            if std.f32.abs(want - u.glow[i]) > 0.01 { u.glow[i] = u.glow[i] + (want - u.glow[i]) * quick; still = false } else { u.glow[i] = want }
+        }
+        let want: u32 = if u.page == .Asking { WIRE } else if u.page == .Working { AMBER } else if u.done == 2 { RED } else if u.removing { WIRE } else if u.remark.is_empty() { GREEN } else { AMBER }
+        for i in 0..3u64 {
+            let c = (want >> (16 - i * 8).to_u32() & 255).to_f32()
+            if std.f32.abs(c - u.color[i]) > 0.6 { u.color[i] = u.color[i] + (c - u.color[i]) * (if motion { 1.0 - std.f32.exp(dt * -6.0) } else { 1.0 }); still = false } else { u.color[i] = c }
+        }
+        if u.page == .Working { u.bar += (openxnode.win.setup_progress() - u.bar) * (if motion { 1.0 - std.f32.exp(dt * -3.5) } else { 1.0 }); still = false }
+        if motion {
+            if u.wire.awake {
+                left += dt.to_f64()
+                while left >= 1.0 / 120.0 { u.wire.swing(); left -= 1.0 / 120.0 }
+                still = false
+            }
+            u.phase += dt
+            if u.page == .Done && u.done == 1 && !u.removing { still = false }
+        }
+        let was = moving
+        moving = !still
+        if moving || was { u.draw() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Installer, openxnode.win.Http, openxnode.win.Run, openxnode.win.Desk } {
+            let _ = openxnode.win.Api.safe_dlls(0x800) // never load a DLL that sits beside a downloaded Setup
+            openxnode.win.ready()
+            openxnode.win.turn(openxnode.win.DESKTOP_LINK, true)
+            openxnode.win.turn(openxnode.win.ON_PATH, true)
+            openxnode.win.turn(openxnode.win.REMOVING, std.text.lower(openxnode.win.my_path()).ends_with("\\uninstall.exe"))
+            let silent = false
+            let open_after = false
+            let in_tray = false
+            for arg in openxnode.win.arguments() {
+                match std.text.lower(arg) {
+                    "/s" => silent = true
+                    "/uninstall" => openxnode.win.turn(openxnode.win.REMOVING, true)
+                    "/nodesktop" => openxnode.win.turn(openxnode.win.DESKTOP_LINK, false)
+                    "/nopath" => openxnode.win.turn(openxnode.win.ON_PATH, false)
+                    "/forget" => openxnode.win.turn(openxnode.win.FORGET, true)
+                    "/open" => open_after = true
+                    "/tray" => in_tray = true
+                    _ => {}
+                }
+            }
+            if !openxnode.win.prepare_setup() { return 1 }
+            let code: u8 = 0
+            if silent {
+                if !openxnode.win.setup_now() { code = 1 }
+                if open_after && !openxnode.win.is_on(openxnode.win.REMOVING) { openxnode.win.open_updated(in_tray) }
+            } else { code = ask() }
+            openxnode.win.finish_removing()
+            code
+        }
+    }
+}

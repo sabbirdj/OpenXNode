@@ -1,0 +1,85 @@
+namespace openxnode.win
+
+fn as_text(v: Vec<u16>) -> str needs { std.Unsafe, Api } {
+    let w = v.clone()
+    w.push(0)
+    let t = text_at(addr_of16(w.view_of()))
+    keep(w)
+    t
+}
+
+test "PATH gets our folder once, and gets back exactly what it was" {
+    provide { std.Unsafe, Api } {
+        let ours = letters_of("C:\\Program Files\\OpenXNode\\bin")
+        let paths = ["", "C:\\Windows", "C:\\Windows;", "%SystemRoot%;C:\\a b;;D:\\Ä日本\\;", "C:\\Program Files\\OpenXNode;C:\\Program Files\\OpenXNode\\bin2"]
+        for p in paths {
+            let before = letters_of(p)
+            assert find_in_path(before, ours) is .None
+            let with = changed_path(before, ours, true)
+            assert find_in_path(with, ours) is .Some(_)
+            assert changed_path(with, ours, true) == with
+            let back = as_text(changed_path(with, ours, false))
+            // A ";" at the very end was only there because something could follow.
+            assert back == p || "$back;" == p
+        }
+        let all = letters_of("C:\\x;c:\\PROGRAM files\\openxnode\\BIN\\;C:\\y")
+        assert as_text(changed_path(all, ours, false)) == "C:\\x;C:\\y"
+        assert as_text(changed_path(all, ours, true)) == as_text(all)
+    }
+}
+
+/// Writes a PATH the way Setup does, reads it back and compares every letter, for the user of a test only.
+test "PATH in Windows' settings keeps every letter" {
+    provide { std.Unsafe, Api, Installer } {
+        let k: u64 = 0
+        let at = "Software\\OpenXNodeTests"
+        assert Installer.create_key(FOR_USER, wide(at), 0, 0, 0, 0x2001F, 0, mut k, 0) == 0
+        let paths = ["%SystemRoot%\\system32;C:\\Tools;C:\\a b", "C:\\Ä日本", "x"]
+        for p in paths {
+            assert write_path(k, 2, letters_of(p))
+            for want in [true, false] {
+                let was = read_path(k) ?? (0u32, letters_of(""))
+                assert was.0 == 2 && as_text(was.1) == (if want { p.clone() } else { "$p;C:\\Ours Ä\\bin" })
+                assert write_path(k, was.0, changed_path(was.1, letters_of("C:\\Ours Ä\\bin"), want))
+            }
+            assert as_text((read_path(k) ?? (0u32, letters_of(""))).1) == p
+        }
+        let _ = Installer.close_key(k)
+        assert Installer.delete_key(FOR_USER, wide(at)) == 0
+    }
+}
+
+test "arguments reach a program the way they were typed" {
+    provide { std.Unsafe, Api } {
+        for a in ["plain", "a b", "", "c:\\dir\\", "c:\\my dir\\", "say \"hi\"", "end\\\\\"", "tab\there"] {
+            let line = wide("x ${quoted(a)} last")
+            let n: i32 = 0
+            let all = Api.split_line(addr_of16(line.view_of()), mut n)
+            assert n == 3 && text_at(r64(all + 8)) == a && text_at(r64(all + 16)) == "last"
+            let _ = Api.local_free(all)
+            keep(line)
+        }
+    }
+}
+
+test "programs are found by name or path" {
+    provide { std.Unsafe, Api, Opener } {
+        assert std.text.lower(find_program("cmd")).ends_with("\\system32\\cmd.exe")
+        assert std.text.lower(find_program("CMD.EXE")) == std.text.lower(find_program(find_program("cmd")))
+        assert find_program("no such program") == "" && find_program("") == "" && find_program("C:\\Windows") == ""
+    }
+}
+
+test "a shortcut leads where it should" {
+    provide { std.Unsafe } { provide { Api, Com } {
+        ready()
+        let _ = Api.com_start(0, 2)
+        put_text(I_DIR, 1000, "C:\\Program Files\\OpenXNode")
+        let at = "${folder(0x1C)}\\Temp\\openxnode-test.lnk"
+        assert make_app_link(at)
+        assert std.text.lower(link_target(at)).ends_with("\\openxnode\\openxnode.exe")
+        assert delete(at)
+        assert link_target(at) == ""
+        Api.com_end()
+    } }
+}

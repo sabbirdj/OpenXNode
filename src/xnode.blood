@@ -1,0 +1,198 @@
+/// xnode.exe: opens a program through the VPN that it has in OpenXNode. Shortcuts use it, and people can type it.
+///
+///   xnode <program> [/s] [/profile <file>] [-- what the program itself should get]
+///   xnode /shortcut <program>      put a shortcut for it on the desktop
+///   xnode /off [program]           switch off its VPN, or all of them
+///   xnode /status                  what is on
+///
+/// It returns 0 if that worked, 1 if it didn't, 2 if the user cancelled and 3 for wrong use.
+namespace openxnode.xnode
+
+const WIDE: f32 = 440.0
+const TALL: i32 = 176
+const BG: u32 = 0x111113
+const EDGE: u32 = 0x33333A
+const HOVER: u32 = 0x3A3A42
+const TEXT: u32 = 0xF0F0F2
+const MUTED: u32 = 0x9A9AA5
+const LIGHT: u32 = 0xECECEF
+const AMBER: u32 = 0xE0A23C
+
+fn usage() -> str {
+    let out: str = ""
+    for line in [
+        "xnode opens a program through its own VPN, set up in OpenXNode.\n"
+        "  xnode <program> [/s]             open it, once its VPN is connected"
+        "        /s                         show nothing, unless something goes wrong"
+        "        /profile <file.ovpn>       the VPN to use the first time, instead of asking"
+        "        -- <anything>              pass this on to the program"
+        "  xnode /shortcut <program>        put a shortcut for it on the desktop"
+        "  xnode /off [program]             switch off its VPN, or all of them"
+        "  xnode /status                    show what is on\n"
+        "The first time, it asks for the .ovpn file and remembers it. The VPN goes off when the program closes.\n"
+        "  xnode opera /s"
+        "  xnode \"C:\\Program Files\\Mozilla Firefox\\firefox.exe\" -- -private-window"
+    ] { out.push(line.replace("\n", "\r\n")); out.push("\r\n") }
+    out
+}
+
+// ---- the window ----
+
+fn words(x: f32, y: f32, w: f32, h: f32, t: str, size: f32, weight: i32, color: u32, style: u32) needs { openxnode.Window } {
+    let b = std.bytes.of_str(t)
+    openxnode.Window.text(x, y, w, h, b.view_of(), size, weight, color, style)
+}
+fn button(x: f32, label: str, hot: bool, main: bool) needs { openxnode.Window } {
+    let fill: u32 = if main { if hot { 0xFFFFFF } else { LIGHT } } else if hot { HOVER } else { 0x1F1F23 }
+    openxnode.Window.box(x, 126.0, 120.0, 34.0, 9.0, fill, if main { fill } else { EDGE }, 1.0)
+    words(x + 4.0, 125.0, 112.0, 34.0, label, 13.5, 600, if main { BG } else { TEXT }, 1)
+}
+/// The button at a point: 1 is Cancel or Close, 2 is Try again.
+fn under(px: i32, py: i32, failed: bool) -> u32 {
+    let x = px.to_f32()
+    if py < 126 || py >= 160 { return 0 }
+    if x >= WIDE - 144.0 && x < WIDE - 24.0 { return 1 }
+    if failed && x >= WIDE - 272.0 && x < WIDE - 152.0 { 2 } else { 0 }
+}
+fn draw(program: str, failed: bool, hot: u32, phase: f32) needs { std.Unsafe, openxnode.Window, openxnode.win.Api } {
+    if openxnode.Window.begin(BG) == 0 { return }
+    let title = openxnode.win.app_title(program)
+    let said = openxnode.win.open_words()
+    let path = std.bytes.of_str(program)
+    if openxnode.Window.icon(24.0, 24.0, 48.0, path.view_of()) == 0 {
+        let end: u64 = 1
+        while end < title.len() && title.byte(end) & 0xC0 == 0x80 { end += 1 }
+        openxnode.Window.box(24.0, 24.0, 48.0, 48.0, 12.0, 0x6D5BD0, 0, 0.0)
+        words(24.0, 23.0, 48.0, 48.0, if title.is_empty() { "" } else { title[0..end].clone() }, 25.0, 600, 0xFFFFFF, 1)
+    }
+    words(90.0, 18.0, WIDE - 110.0, 28.0, if failed { "$title wasn't opened" } else { "Opening $title through its VPN" }, 16.0, 600, TEXT, 0)
+    words(90.0, 47.0, WIDE - 114.0, 72.0, if !failed && !said.1.is_empty() { "${said.1}\n${said.0}" } else { said.0.clone() }, 13.0, 400, MUTED, 2)
+    if !failed {
+        let wire: Vec<f32> = [24.0, 143.0, 90.0, 149.0, 156.0, 151.0, 222.0, 149.0, WIDE - 164.0, 143.0]
+        openxnode.Window.wire(wire.view_of(), 0x7A5A24, 4.0, 0.0, 0.0)
+        openxnode.Window.wire(wire.view_of(), 0xFFE2AE, 2.4, 9.0, phase)
+        for x in [24.0f32, WIDE - 164.0] { openxnode.Window.dot(x, 143.0, 5.0, AMBER); openxnode.Window.dot(x, 143.0, 2.0, BG) }
+    }
+    button(WIDE - 144.0, if failed { "Close" } else { "Cancel" }, hot == 1, false)
+    if failed { button(WIDE - 272.0, "Try again", hot == 2, true) }
+    openxnode.Window.end()
+}
+/// Shows how it goes, or what went wrong. `failed`: start with that. Returns the exit code.
+fn window(program: str, start_failed: bool) -> u32 needs { std.Unsafe, openxnode.Window, openxnode.win.Api, openxnode.win.Opener } {
+    let failed = start_failed
+    openxnode.win.window_kind("OpenXNodeOpen", false, false)
+    let name = std.bytes.of_str("${openxnode.win.app_title(program)} (VPN)")
+    if openxnode.Window.open(name.view_of(), WIDE.to_i32(), TALL) == 0 { return 1 }
+    let motion = openxnode.Window.motion() != 0
+    let hot: u32 = 0
+    if !failed { openxnode.win.begin_open() }
+    draw(program, failed, 0, 0.0)
+    openxnode.Window.show()
+    let from = openxnode.Window.now()
+    loop {
+        let e = openxnode.Event {}
+        openxnode.Window.next(mut e, if failed { 250.0 } else { 33.0 })
+        let k: u32 = 0
+        while e.kind != openxnode.EV_TICK && k < 64 {
+            let what: u32 = 0
+            if e.kind == openxnode.EV_MOVE { hot = under(e.x, e.y, failed); openxnode.Window.cursor(if hot != 0 { 1 } else { 0 }) }
+            if e.kind == openxnode.EV_LEAVE { hot = 0 }
+            if e.kind == openxnode.EV_DOWN || e.kind == openxnode.EV_DOUBLE { what = under(e.x, e.y, failed) }
+            if e.kind == openxnode.EV_CLOSE || (e.kind == openxnode.EV_KEY && e.amount == 27) { what = 1 }
+            if e.kind == openxnode.EV_KEY && e.amount == 13 && failed { what = 2 }
+            if what == 1 {
+                openxnode.Window.hide()
+                if failed { return 1 }
+                openxnode.win.cancel_open()
+                return 2
+            }
+            if what == 2 { failed = false; hot = 0; openxnode.win.begin_open() }
+            k += 1
+            openxnode.Window.next(mut e, 0.0)
+        }
+        let result = openxnode.win.open_result()
+        if !failed && result != 0 {
+            if result != openxnode.win.FAILED + 1 { openxnode.Window.hide(); return result - 1 }
+            failed = true
+            hot = 0
+        }
+        draw(program, failed, hot, if motion { ((openxnode.Window.now() - from) * 60.0).to_f32() } else { 0.0 })
+    }
+}
+
+// ---- the command line ----
+
+/// "/s", "-s" and "--s" are the same.
+fn is_flag(arg: str, name: str) -> bool {
+    let from: u64 = if arg.starts_with("--") { 2 } else if arg.starts_with("-") || arg.starts_with("/") { 1 } else { return false }
+    std.text.eq_ignore_ascii_case(arg[from..].clone(), name)
+}
+
+fn run() -> u32 needs { std.Unsafe, openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Task, openxnode.win.Session, openxnode.win.Opener, openxnode.win.Desk, openxnode.win.Run } {
+    let given: str = ""
+    let file: str = ""
+    let rest: str = ""
+    let silent = false
+    let off = false
+    let status = false
+    let link = false
+    let wrong = false
+    let args = openxnode.win.arguments()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            while i < args.len() {
+                if rest.len() + args[i].len() * 2 < 8000 { rest = if rest.is_empty() { openxnode.win.quoted(args[i]) } else { "$rest ${openxnode.win.quoted(args[i])}" } }
+                i += 1
+            }
+        }
+        else if is_flag(a, "s") || is_flag(a, "silent") { silent = true }
+        else if is_flag(a, "off") { off = true }
+        else if is_flag(a, "status") { status = true }
+        else if is_flag(a, "shortcut") { link = true }
+        else if is_flag(a, "profile") && i < args.len() {
+            file = openxnode.win.full_path(args[i])
+            i += 1
+            if file.is_empty() || !openxnode.win.is_file(file) { openxnode.win.tell("That VPN profile doesn't exist.\r\n"); return 3 }
+        }
+        else if given.is_empty() && !a.is_empty() && !a.starts_with("/") && !a.starts_with("-") { given = a }
+        else { wrong = true }
+    }
+    if (off && status) || (off && link) || (status && link) || (given.is_empty() && !off && !status) { wrong = true }
+    if wrong { openxnode.win.tell(usage()); return 3 }
+    let program = openxnode.win.find_program(given)
+    if !given.is_empty() && program.is_empty() { openxnode.win.tell("There is no program \"$given\".\r\n"); return 3 }
+    if status || off {
+        let answer = if openxnode.win.app_is_there() { openxnode.win.ask_app(if off { "off" } else { "status" }, program, "") } else { Option<str>.None }
+        match answer {
+            .None => { let _ = openxnode.win.print("OpenXNode isn't open, so every VPN of it is off.\r\n"); return 0 }
+            .Some(text) => {
+                let bad = text.starts_with("error\n")
+                let _ = openxnode.win.print(if bad { "${text[6..]}\r\n" } else if off { "Switched off.\r\n" } else { text })
+                return if bad { 1 } else { 0 }
+            }
+        }
+    }
+    if link {
+        let ok = openxnode.win.make_shortcut(openxnode.win.my_path(), program)
+        let _ = openxnode.win.print(if ok { "The shortcut is on your desktop.\r\n" } else { "The shortcut couldn't be made.\r\n" })
+        return if ok { 0 } else { 1 }
+    }
+    openxnode.win.set_open(program, file, rest)
+    if !openxnode.win.only_one(program) { return 0 }
+    if !silent { return window(program, false) }
+    let r = openxnode.win.open_now()
+    if r == openxnode.win.FAILED { window(program, true) } else { r }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Task, openxnode.win.Session, openxnode.win.Opener, openxnode.win.Desk, openxnode.win.Run } {
+            let _ = openxnode.win.Api.safe_dlls(0x800) // only Windows' own folder
+            openxnode.win.ready()
+            run().to_u8()
+        }
+    }
+}

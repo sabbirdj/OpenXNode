@@ -1,0 +1,56 @@
+/// For the real VPN test (setup/try-shortcut.ps1): stands in for a program that people open through a VPN. It
+/// notes how much it may do, sends 400 KB, and stays open until it is told to close.
+namespace openxnode.guest
+
+pub shareable extern service Rights {
+    fn part(sid: u64, which: u32) -> u64 = "GetSidSubAuthority"
+}
+
+fn stage(what: str) needs { std.Unsafe, openxnode.win.Api } {
+    let t = "${openxnode.win.Api.tick()}"
+    let zeros = "00000000000000000000"
+    let _ = openxnode.win.write_all("stage-${zeros[0..20 - t.len()]}$t-$what.txt", std.bytes.of_str(what).view_of())
+}
+/// 8192 for normal programs, 12288 for administrator.
+fn level() -> u32 needs { std.Unsafe, Rights, openxnode.win.Api, openxnode.win.Task } {
+    let token: u64 = 0
+    if openxnode.win.Task.open_token(openxnode.win.Task.my_process(), 8, mut token) == 0 { return 99999 }
+    let m = openxnode.win.alloc(200)
+    let need: u32 = 0
+    let out: u32 = 99999
+    if openxnode.win.Task.token_info(token, 25, m, 200, mut need) != 0 { out = openxnode.win.r32(Rights.part(openxnode.win.r64(m), 0)) }
+    openxnode.win.free(m)
+    let _ = openxnode.win.Api.close_handle(token)
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, Rights, openxnode.win.Api, openxnode.win.Task, openxnode.win.Net } {
+        stage("started")
+        let m = openxnode.win.alloc(2048)
+        let _ = openxnode.win.Net.startup(0x0202, m)
+        let _ = openxnode.win.Api.fill(m, 0, 2048)
+        stage("network")
+        let s = openxnode.win.Net.socket(2, 2, 0)
+        openxnode.win.w16(m, 2)
+        openxnode.win.put_net16(m + 2, 9999)
+        openxnode.win.w32(m + 4, 0x057100CB) // 203.0.113.5, which nobody has
+        for i in 0..400u64 {
+            let _ = openxnode.win.Net.send_to(s, m + 1000, 1000, 0, m, 16)
+            if i % 10 == 9 { openxnode.win.Api.sleep(5) }
+        }
+        stage("sent")
+        let me = openxnode.win.my_path()
+        let name = me[openxnode.win.parent(me).len() + 1..].clone()
+        let args = openxnode.win.arguments()
+        let first = if args.is_empty() { "" } else { args[0].clone() }
+        let t = "${openxnode.win.Api.tick()}"
+        let zeros = "00000000000000000000"
+        // A new file each time: one from an earlier run may belong to an administrator.
+        let note = std.bytes.of_str("$name level ${level()} args ${args.len() + 1} $first\r\n")
+        if !openxnode.win.write_all("notes-${zeros[0..20 - t.len()]}$t.txt", note.view_of()) { return 80 }
+        if name.starts_with("other") { return 0 }
+        for _ in 0..600u64 { if openxnode.win.exists("close") { break }; openxnode.win.Api.sleep(100) }
+        0
+    }
+}

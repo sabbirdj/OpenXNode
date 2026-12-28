@@ -1,5 +1,5 @@
-# Draws native\app.ico: two nodes joined by a wire, like the app's canvas.
-# Run: pwsh -File native\make-icon.ps1
+# Draws icon\app.ico: two nodes joined by a wire, like the app's canvas.
+# Run: pwsh -File icon\make-icon.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 function Get-Color($hex) { [Drawing.ColorTranslator]::FromHtml("#$hex") }

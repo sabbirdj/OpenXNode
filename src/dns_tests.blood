@@ -1,0 +1,53 @@
+namespace openxnode.win
+
+test "a name is read from a question, and only from a whole one" {
+    provide { std.Unsafe, Api } {
+        let q: Vec<u8> = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'W', 'w', 'W', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1]
+        let at = alloc(256)
+        let out = alloc(256)
+        for i in 0..q.len() { w8(at + i, q[i]) }
+        assert read_name(at, q.len(), out)
+        assert len8(out) == 15
+        for i in 0..15u64 { assert r8(out + i) == "www.example.com".byte(i) }
+        for n in 0..q.len() { assert !read_name(at, n, out) } // cut short
+        w8(at + 12, 0xC0) // a pointer where a label belongs
+        assert !read_name(at, q.len(), out)
+        free(at)
+        free(out)
+    }
+}
+
+test "names of the home network stay at home" {
+    provide { std.Unsafe, Api } {
+        let at = alloc(256)
+        for (name, home) in [("nas", true), ("tv.local", true), ("a.home.arpa", true), ("local.example.com", false), ("example.com", false), (".local", false)] {
+            for i in 0..name.len() { w8(at + i, name.byte(i)) }
+            w8(at + name.len(), 0)
+            assert is_home_name(at) == home
+        }
+        free(at)
+    }
+}
+
+test "the newest asker wins, and nobody is not the same as another app" {
+    provide { std.Unsafe, Api } {
+        ready()
+        let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
+        let at = alloc(256)
+        let write = 0u64
+        for i in 0..7u64 { w8(at + i, "a.b.com".byte(i)) }
+        assert who_asked(at) == NOBODY
+        remember(at, NO_VPN)
+        assert who_asked(at) == NO_VPN
+        remember(at, 2)
+        assert who_asked(at) == 2
+        // "nas" is sent as "nas.example.com", but "a.b" is not "a.b.com".
+        let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
+        w8(at + 3, 0)
+        remember(at, 1)
+        w8(at + 3, '.')
+        assert who_asked(at) == NOBODY
+        free(at)
+        assert write == 0
+    }
+}

@@ -36,54 +36,10 @@ Set-Content test.ovpn ("client", "dev tun", "proto udp4", "remote 127.0.0.1 5199
     "<cert>", (Get-Content client.crt -Raw).Trim(), "</cert>", "<key>", (Get-Content client.key -Raw).Trim(), "</key>")
 $server = Start-Process $ovpn '--config server.conf --log server.log' -WindowStyle Hidden -PassThru
 
-# The program: notes how much it may do, sends 400 KB, and stays open until it is told to close.
-Set-Content guest.c @'
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <stdio.h>
-static void stage(const char *what) { char name[60]; snprintf(name, sizeof name, "stage-%020llu-%s.txt", GetTickCount64(), what); FILE *f = fopen(name, "w"); if (f) fclose(f); }
-int main(int n, char **a) {
-    stage("started");
-    BYTE room[100]; DWORD got; HANDLE t; WSADATA w; char data[1000] = { 0 };
-    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t);
-    GetTokenInformation(t, TokenIntegrityLevel, room, sizeof room, &got);
-    DWORD level = *GetSidSubAuthority(((TOKEN_MANDATORY_LABEL *)room)->Label.Sid, 0);
-    WSAStartup(MAKEWORD(2, 2), &w);
-    stage("network");
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9999) };
-    inet_pton(AF_INET, "203.0.113.5", &to.sin_addr);
-    for (int i = 0; i < 400; i++) { sendto(s, data, sizeof data, 0, (struct sockaddr *)&to, sizeof to); if (i % 10 == 9) Sleep(5); }
-    stage("sent");
-    char name[60]; // a new file each time: one from an earlier run may belong to an administrator
-    snprintf(name, sizeof name, "notes-%020llu.txt", GetTickCount64());
-    FILE *f = fopen(name, "w");
-    if (!f) return 80;
-    fprintf(f, "%s level %lu args %d %s\n", strrchr(a[0], '\\') + 1, level, n, n > 1 ? a[1] : "");
-    fclose(f);
-    for (int i = 0; i < 600 && GetFileAttributesA("close") == INVALID_FILE_ATTRIBUTES && !strstr(a[0], "other"); i++) Sleep(100);
-}
-'@
-& "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -D_CRT_SECURE_NO_WARNINGS guest.c -lws2_32 -ladvapi32 -fuse-ld=lld '-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup' -o guest.exe # without a terminal, like most apps
+. "$PSScriptRoot\tools.ps1"
+Build-Program openxnode.guest.main "$dir\guest.exe" # the program: notes how much it may do, sends 400 KB, and stays open until it is told to close
 Copy-Item guest.exe other.exe
-# Starts a program with the rights that people normally have: what Windows itself does for an administrator who hasn't approved anything.
-Set-Content lower.c @'
-#include <windows.h>
-#include <sddl.h>
-int wmain(int n, wchar_t **a) {
-    HANDLE me, low; PSID medium; STARTUPINFOW si = { .cb = sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &me) || !CreateRestrictedToken(me, LUA_TOKEN, 0, NULL, 0, NULL, 0, NULL, &low)) return 91;
-    ConvertStringSidToSidW(L"S-1-16-8192", &medium);
-    TOKEN_MANDATORY_LABEL label = { { medium, SE_GROUP_INTEGRITY } };
-    if (!SetTokenInformation(low, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(medium))) return 92;
-    if (!CreateProcessAsUserW(low, NULL, a[1], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 93;
-    WaitForSingleObject(pi.hProcess, 90000);
-    GetExitCodeProcess(pi.hProcess, &code);
-    return code;
-}
-'@
-& "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -municode lower.c -ladvapi32 -fuse-ld=lld -o lower.exe
-if ($LASTEXITCODE) { throw 'lower.c could not be compiled' }
+Build-Program openxnode.lower.main "$dir\lower.exe" # starts a program with the rights that people normally have
 function Get-Arrived { $l = Select-String -Path server.status -Pattern '^client,' -ErrorAction Ignore | Select-Object -First 1; if ($l) { [int64]$l.Line.Split(',')[2] } else { 0 } }
 # The server counts once a second, so this waits until the number stands still.
 function Get-Settled { $was = -1; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 1300; $now = Get-Arrived; if ($now -eq $was) { break }; $was = $now }; $now }

@@ -1,0 +1,526 @@
+/// What Setup does: copies the files that it carries, adds shortcuts, PATH and OpenVPN, and takes it all away again.
+///
+/// The build puts the files inside Setup as resources (src/pack.blood). One called TEST_MARK is only in the Setup
+/// that tests use: that one installs into %AT_ROOT% for this user only and needs no administrator, so the whole
+/// thing can be tried without changing the PC.
+namespace openxnode.win
+
+pub shareable extern service Installer {
+    fn find_resource(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    fn load_resource(module: u64, r: u64) -> u64 = "LoadResource"
+    fn lock_resource(r: u64) -> u64 = "LockResource"
+    fn resource_size(module: u64, r: u64) -> u32 = "SizeofResource"
+    fn env(@ptr name: [u16], to: u64, cap: u32) -> u32 = "GetEnvironmentVariableW"
+    fn make_folders(window: u64, @ptr path: [u16], security: u64) -> i32 = "SHCreateDirectoryExW"
+    fn remove_folder(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    fn remove_later(@ptr path: [u16], zero: u64, flags: u32) -> i32 = "MoveFileExW"
+    fn file_info(@ptr path: [u16], what: i32, out: u64) -> i32 = "GetFileAttributesExW"
+    fn first(@ptr pattern: [u16], out: u64) -> u64 = "FindFirstFileW"
+    fn next(search: u64, out: u64) -> i32 = "FindNextFileW"
+    fn end_search(search: u64) -> i32 = "FindClose"
+    fn open_key(root: u64, @ptr path: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW"
+    fn create_key(root: u64, @ptr path: [u16], zero: u32, class: u64, options: u32, access: u32, security: u64, mut key: u64, was: u64) -> i32 = "RegCreateKeyExW"
+    fn get_value(key: u64, @ptr name: [u16], zero: u64, mut kind: u32, to: u64, mut size: u32) -> i32 = "RegQueryValueExW"
+    fn set_value(key: u64, @ptr name: [u16], zero: u32, kind: u32, from: u64, size: u32) -> i32 = "RegSetValueExW"
+    fn close_key(key: u64) -> i32 = "RegCloseKey"
+    fn delete_key(root: u64, @ptr path: [u16]) -> i32 = "RegDeleteTreeW"
+    fn tell_all(w: u64, m: u32, a: u64, @ptr text: [u16], flags: u32, ms: u32, out: u64) -> i64 = "SendMessageTimeoutW"
+    fn download(caller: u64, @ptr address: [u16], @ptr path: [u16], zero: u32, progress: u64) -> i32 = "URLDownloadToFileW"
+    fn services(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW"
+    fn service(manager: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW"
+    fn service_config(service: u64, to: u64, cap: u32, mut need: u32) -> i32 = "QueryServiceConfigW"
+    fn control_service(service: u64, what: u32, out: u64) -> i32 = "ControlService"
+    fn close_service(h: u64) -> i32 = "CloseServiceHandle"
+    fn sign_ins(@ptr filter: [u16], flags: u32, mut n: u32, mut all: u64) -> i32 = "CredEnumerateW"
+    fn delete_sign_in(name: u64, kind: u32, flags: u32) -> i32 = "CredDeleteW"
+    fn free_sign_ins(all: u64) = "CredFree"
+    @c_symbol("install_main") fn install_main() -> std.ffi.CFn<u64>
+}
+
+const OPENVPN_URL: str = "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-amd64.msi"
+const OPENVPN_SHA256: str = "77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3"
+const UNINSTALL_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenXNode"
+const FOR_USER: u64 = 0xFFFFFFFF80000001
+const FOR_PC: u64 = 0xFFFFFFFF80000002
+const START_MENU: i32 = 0x17
+
+const TEST_MARK: u64 = 900
+/// The files that Setup carries, by the number of their resource. xnode.exe has a folder of its own, because that
+/// one can go on PATH: nobody wants "uninstall" there.
+fn carried() -> Vec<(u64, str)> {
+    [(101, "OpenXNode.exe"), (102, "bin\\xnode.exe"), (103, "WinDivert.dll"), (104, "WinDivert64.sys"), (105, "WinDivert-LICENSE.txt")]
+}
+
+// What is where in this file's part of the shared memory.
+const SETUP: u64 = TOOL + 0x10000
+const I_LOCK: u64 = SETUP // guards the texts
+const I_PROGRESS: u64 = SETUP + 0x08 // 0 to 1000
+const I_DONE: u64 = SETUP + 0x0C // the work has ended: 1 well, 2 badly
+const I_REMOVED: u64 = SETUP + 0x10
+pub const REMOVING: u64 = SETUP + 0x20
+pub const FORGET: u64 = SETUP + 0x24 // also delete the canvas and saved sign-ins
+pub const DESKTOP_LINK: u64 = SETUP + 0x28 // for an update: whether there is one now
+pub const ON_PATH: u64 = SETUP + 0x2C // whether people can type "xnode" anywhere; for an update: whether they can now
+const I_DIR: u64 = SETUP + 0x100 // where OpenXNode lives
+pub const DOING: u64 = SETUP + 0x800
+pub const PROBLEM: u64 = SETUP + 0x1000 // why it failed
+pub const REMARK: u64 = SETUP + 0x1800 // it worked, but
+
+pub fn is_on(what: u64) -> bool needs { std.Unsafe } { r32(what) != 0 }
+pub fn turn(what: u64, on: bool) needs { std.Unsafe } { w32(what, if on { 1 } else { 0 }) }
+fn set_words(at: u64, text: str) needs { std.Unsafe, Api } { Api.lock(I_LOCK); put_text(at, 1900, text); Api.unlock(I_LOCK) }
+pub fn setup_words(at: u64) -> str needs { std.Unsafe, Api } { Api.lock(I_LOCK); let t = get_text(at); Api.unlock(I_LOCK); t }
+fn give_up(text: str) -> bool needs { std.Unsafe, Api } { set_words(PROBLEM, text); false }
+fn step(text: str, at: u32) needs { std.Unsafe, Api } { set_words(DOING, text); w32(I_PROGRESS, at) }
+pub fn setup_progress() -> f32 needs { std.Unsafe } { r32(I_PROGRESS).to_f32() / 1000.0 }
+pub fn setup_done() -> u32 needs { std.Unsafe } { r32(I_DONE) }
+
+// ---- places ----
+
+fn env(name: str) -> str needs { std.Unsafe, Api, Installer } {
+    let m = alloc(4096)
+    let out = if Installer.env(wide(name), m, 2000) > 0 { text_at(m) } else { "" }
+    free(m)
+    out
+}
+/// A file that this program carries: its address and size, or zeros.
+fn resource(number: u64) -> (u64, u64) needs { Installer } {
+    let r = Installer.find_resource(0, number, 10)
+    if r == 0 { return (0, 0) }
+    (Installer.lock_resource(Installer.load_resource(0, r)), Installer.resource_size(0, r).to_u64())
+}
+fn is_test() -> bool needs { Installer } { resource(TEST_MARK).1 != 0 }
+fn root_key() -> u64 needs { Installer } { if is_test() { FOR_USER } else { FOR_PC } }
+
+/// One of Windows' folders, or the test's own.
+fn place(id: i32, test_name: str) -> str needs { std.Unsafe, Api, Installer } {
+    if !is_test() { return folder(id) }
+    let root = env("AT_ROOT")
+    if root.is_empty() { return "" }
+    let at = "$root\\$test_name"
+    let _ = Installer.make_folders(0, wide(at), 0)
+    if exists(at) { at } else { "" }
+}
+pub fn in_dir(name: str) -> str needs { std.Unsafe } { "${get_text(I_DIR)}\\$name" }
+fn link_path(on_desktop: bool) -> str needs { std.Unsafe, Api, Installer } {
+    let at = place(if on_desktop { DESKTOP } else { START_MENU }, if on_desktop { "Desktop" } else { "StartMenu" })
+    if at.is_empty() { "" } else { "$at\\OpenXNode.lnk" }
+}
+
+// ---- programs ----
+
+/// Runs one of Windows' own programs without a window. Gives its exit code; with `ms` 0 it doesn't wait.
+fn run_hidden(name: str, args: str, ms: u32) -> Option<u32> needs { std.Unsafe, Api, Run } {
+    let m = alloc(128 + 1024)
+    defer free(m)
+    let _ = Api.system_folder(m + 128, 500)
+    let exe = "${text_at(m + 128)}\\$name"
+    let line = wide("\"$exe\" $args")
+    w32(m, 104)
+    if Api.create_process(wide(exe), mut line, 0, 0, 0, 0x8000000, 0, m + 128, m, m + 104) == 0 { return .None }
+    let code: u32 = 0
+    if ms != 0 { let _ = Api.wait(r64(m + 104), ms); let _ = Run.exit_code(r64(m + 104), mut code) }
+    let _ = Api.close_handle(r64(m + 104))
+    let _ = Api.close_handle(r64(m + 112))
+    .Some(code)
+}
+fn app_window() -> u64 needs { std.Unsafe, Api, Installer, Desk } { Desk.find(wide(if is_test() { "OpenXNodeTest" } else { "OpenXNode" }), 0) }
+pub fn app_is_open() -> bool needs { std.Unsafe, Api, Installer, Desk } { app_window() != 0 }
+/// Closes OpenXNode the normal way, so that it can disconnect its VPNs and remove their adapters.
+fn close_app() -> bool needs { std.Unsafe, Api, Installer, Desk } {
+    let w = app_window()
+    if w == 0 { return true }
+    step("Closing OpenXNode and disconnecting its VPNs", 250)
+    let pid: u32 = 0
+    let _ = Desk.window_pid(w, mut pid)
+    let p = Api.open_process(0x100000, 0, pid)
+    let _ = Desk.post(w, Desk.named_message(wide("OpenXNode.quit")), 0, 0) // closing the window alone may only hide it in the tray
+    let _ = Desk.post(w, 0x10, 0, 0)
+    if p == 0 { Api.sleep(5000); return app_window() == 0 }
+    let gone = Api.wait(p, 75000) == 0
+    let _ = Api.close_handle(p)
+    gone
+}
+
+// ---- files ----
+
+/// Writes beside the old file and then swaps, so that a failure never leaves half a file.
+fn put_file(name: str, at: u64, size: u64) -> bool needs { std.Unsafe, Api } {
+    let path = in_dir(name)
+    let old = read_all(path, 200_000_000)
+    let same = size > 0 && old.len() == size && Api.compare(addr_of(old.view_of()), at, size) == 0
+    keep(old)
+    if same { return true }
+    let fresh = "$path.new"
+    let f = Api.create_file(wide(fresh), 0x40000000, 0, 0, 2, 0, 0)
+    let ok = f != INVALID
+    let error = Api.get_last_error()
+    if ok {
+        let put: u32 = 0
+        ok = Api.write_file(f, at, size.to_u32(), mut put, 0) != 0 && put.to_u64() == size
+        error = Api.get_last_error()
+        let _ = Api.close_handle(f)
+    }
+    if ok {
+        for _ in 0..20u64 { // antivirus or a driver on its way out may hold it for a moment
+            if Api.move_file(wide(fresh), wide(path), 9) != 0 { return true }
+            error = Api.get_last_error()
+            Api.sleep(300)
+        }
+    }
+    let _ = delete(fresh)
+    give_up("Couldn't write $path (error $error). Antivirus may be blocking it, or another program is using it.")
+}
+fn remove_file(path: str) -> bool needs { std.Unsafe, Api, Installer } {
+    for _ in 0..10u64 {
+        if delete(path) || !exists(path) { return true }
+        Api.sleep(300)
+    }
+    Installer.remove_later(wide(path), 0, 4) != 0 // still in use: Windows removes it at the next start
+}
+fn new_link() -> u64 needs { Api } {
+    let link: u64 = 0
+    if Api.com_create(SHELL_LINK, 0, 1, I_SHELL_LINK, mut link) < 0 { 0 } else { link }
+}
+fn make_app_link(at: str) -> bool needs { std.Unsafe, Api, Com } {
+    let link = new_link()
+    if link == 0 { return false }
+    let exe = wide(in_dir("OpenXNode.exe"))
+    let home = wide(get_text(I_DIR))
+    let about = wide("Choose which apps use which VPN")
+    let _ = Com.m1(method(link, 20), link, addr_of16(exe.view_of()))
+    let _ = Com.m1(method(link, 9), link, addr_of16(home.view_of()))
+    let _ = Com.m1(method(link, 7), link, addr_of16(about.view_of()))
+    let ok = save_link(link, wide(at))
+    keep(exe)
+    keep(home)
+    keep(about)
+    release(link)
+    ok
+}
+/// The program that a shortcut opens, or nothing.
+fn link_target(at: str) -> str needs { std.Unsafe, Api, Com } {
+    let link = new_link()
+    if link == 0 { return "" }
+    let out: str = ""
+    let file = file_part(link)
+    if file != 0 {
+        let path = wide(at)
+        let m = alloc(2048)
+        if Com.m2(method(file, 5), file, addr_of16(path.view_of()), 0) >= 0 { let _ = Com.m4(method(link, 3), link, m, 1000, 0, 0); out = text_at(m) }
+        free(m)
+        keep(path)
+        release(file)
+    }
+    release(link)
+    out
+}
+/// What is in a folder with names like `pattern`.
+fn names_in(at: str, pattern: str) -> Vec<str> needs { std.Unsafe, Api, Installer } {
+    let out: Vec<str> = []
+    let m = alloc(600)
+    let search = Installer.first(wide("$at\\$pattern"), m)
+    if search != INVALID {
+        loop { out.push(text_at(m + 44)); if Installer.next(search, m) == 0 { break } }
+        let _ = Installer.end_search(search)
+    }
+    free(m)
+    out
+}
+
+// ---- PATH ----
+
+/// Finds a folder in a PATH: where it starts and how long it is there, with or without a last "\".
+pub fn find_in_path(all: Vec<u16>, ours: Vec<u16>) -> Option<(u64, u64)> needs { Api } {
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < all.len() { if all[end] == ';' { break }; end += 1 }
+        let k = end
+        if k > at { if all[k - 1] == '\\' { k -= 1 } }
+        if k - at == ours.len() && k > at {
+            if Api.same_text(addr_of16(all.view_of()) + at * 2, (k - at).to_i32(), addr_of16(ours.view_of()), ours.len().to_i32(), 1) == 2 { return .Some((at, end - at)) }
+        }
+        if end >= all.len() { return .None }
+        at = end + 1
+    }
+}
+/// A PATH with a folder added or taken out. Everything else stays exactly as it is.
+pub fn changed_path(all: Vec<u16>, ours: Vec<u16>, want: bool) -> Vec<u16> needs { Api } {
+    let out: Vec<u16> = []
+    match find_in_path(all, ours) {
+        .None => {
+            for i in 0..all.len() { out.push(all[i]) }
+            if want {
+                if all.len() > 0 { if all[all.len() - 1] != ';' { out.push(';') } }
+                for i in 0..ours.len() { out.push(ours[i]) }
+            }
+        }
+        .Some(found) => {
+            let from = found.0
+            let to = found.0 + found.1
+            if want { to = from } else if to < all.len() { to += 1 } else if from > 0 { from -= 1 }
+            for i in 0..all.len() { if i < from || i >= to { out.push(all[i]) } }
+        }
+    }
+    out
+}
+/// A text's 16-bit characters, without a 0 at the end.
+fn letters_of(s: str) -> Vec<u16> needs { std.Unsafe, Api } {
+    let w = wide(s)
+    let out: Vec<u16> = []
+    for i in 0..w.len() { if w[i] == 0 { break }; out.push(w[i]) }
+    out
+}
+enum PathWish { Look, Add, Remove }
+/// Whether xnode.exe's folder is in PATH afterwards, or nothing if PATH can't be read or written.
+fn set_path(wish: PathWish) -> Option<bool> needs { std.Unsafe, Api, Installer } {
+    let k: u64 = 0
+    let look = wish is .Look
+    let want = wish is .Add
+    let key = if is_test() { "Software\\OpenXNodeTest" } else { "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment" }
+    if Installer.open_key(root_key(), wide(key), 0, if look { 0x20019 } else { 0x2001F }, mut k) != 0 { return .None }
+    defer { let _ = Installer.close_key(k) }
+    let was = read_path(k) ?? return .None
+    let ours = letters_of(in_dir("bin"))
+    let now = find_in_path(was.1, ours) is .Some(_)
+    if look || want == now { return .Some(now) }
+    if !write_path(k, was.0, changed_path(was.1, ours, want)) { return .None }
+    let _ = Installer.tell_all(0xFFFF, 0x1A, 0, wide("Environment"), 2, 1000, 0) // for programs opened from now on
+    .Some(want)
+}
+/// The PATH in a key of Windows' settings, and its kind: 1 is plain, 2 may have names like %SystemRoot% in it.
+fn read_path(k: u64) -> Option<(u32, Vec<u16>)> needs { std.Unsafe, Api, Installer } {
+    let kind: u32 = 0
+    let size: u32 = 0
+    if Installer.get_value(k, wide("Path"), 0, mut kind, 0, mut size) != 0 || (kind != 1 && kind != 2) { return .None }
+    let m = alloc(size.to_u64() + 8)
+    defer free(m)
+    if Installer.get_value(k, wide("Path"), 0, mut kind, m, mut size) != 0 { return .None }
+    let all: Vec<u16> = []
+    for i in 0..wide_len(m) { all.push(r16(m + i * 2)) }
+    .Some((kind, all))
+}
+/// Writes it and reads it back: PATH matters to the whole PC, so nothing but exactly this may be there.
+fn write_path(k: u64, kind: u32, all: Vec<u16>) -> bool needs { std.Unsafe, Api, Installer } {
+    let m = alloc(all.len() * 2 + 2)
+    defer free(m)
+    for i in 0..all.len() { w16(m + i * 2, all[i]) }
+    if Installer.set_value(k, wide("Path"), 0, kind, m, (all.len() * 2 + 2).to_u32()) != 0 { return false }
+    match read_path(k) { .Some(now) => now.0 == kind && now.1 == all, .None => false }
+}
+
+// ---- OpenVPN ----
+
+/// 0: ready. 1: missing. 2: an older version is there.
+pub fn openvpn_needed() -> u32 needs { std.Unsafe, Api, Installer, Http } {
+    if is_test() { return if env("AT_VPN").is_empty() { 0 } else { 1 } }
+    let bin = "${folder(PROGRAM_FILES)}\\OpenVPN\\bin"
+    if !exists("$bin\\openvpn.exe") { return 1 }
+    if file_version("$bin\\openvpn.exe") < (2u64 << 32 | 7 << 16) || !exists("$bin\\tapctl.exe") { return 2 }
+    let m = alloc(1024)
+    let _ = Api.system_folder(m, 500)
+    let store = "${text_at(m)}\\DriverStore\\FileRepository"
+    free(m)
+    for name in names_in(store, "oemvista.inf_amd64_*") { if exists("$store\\$name\\tap0901.sys") { return 0 } }
+    2
+}
+/// OpenXNode is still installed if this fails: REMARK then says what to do.
+fn add_openvpn(needed: u32) needs { std.Unsafe, Api, Installer, Run } {
+    let problem: str = ""
+    if is_test() { problem = "OpenVPN could not be downloaded." } else {
+        // Only administrators can write in this folder, so nobody can swap the file after it is checked.
+        let msi = in_dir("openvpn.msi")
+        step("Downloading OpenVPN from openvpn.net", 700)
+        if Installer.download(0, wide(OPENVPN_URL), wide(msi), 0, 0) != 0 { problem = "OpenVPN could not be downloaded." } else {
+            let data = read_all(msi, 200_000_000)
+            let h = std.crypto.Sha256.new()
+            h.update(data.view_of())
+            if std.enc.hex_32(h.finish()) != OPENVPN_SHA256 { problem = "The OpenVPN download was not the expected file, so it was not used." } else {
+                step("Installing OpenVPN", 850)
+                // A new install gets only what OpenXNode needs. An older one is updated with the parts it already has.
+                let parts = if needed == 1 { " ADDLOCAL=OpenVPN,Drivers,Drivers.TAPWindows6" } else { "" }
+                let code = run_hidden("msiexec.exe", "/i \"$msi\" /qn /norestart$parts", 600000) ?? 1
+                if code == 3010 { set_words(REMARK, "Restart Windows once, to finish installing OpenVPN.") } else if code != 0 { problem = "OpenVPN could not be installed (error $code)." }
+            }
+        }
+        let _ = delete(msi)
+    }
+    if !problem.is_empty() { set_words(REMARK, "$problem\n\nOpenXNode needs OpenVPN 2.7. You can get it from openvpn.net/community.") }
+}
+
+// ---- installing ----
+
+fn set_text(k: u64, name: str, value: str) needs { std.Unsafe, Api, Installer } {
+    let v = wide(value)
+    let size = (wide_len(addr_of16(v.view_of())) + 1) * 2
+    let _ = Installer.set_value(k, wide(name), 0, 1, addr_of16(v.view_of()), size.to_u32())
+    keep(v)
+}
+fn set_number(k: u64, name: str, value: u32) needs { std.Unsafe, Api, Installer } {
+    let m = alloc(8)
+    w32(m, value)
+    let _ = Installer.set_value(k, wide(name), 0, 4, m, 4)
+    free(m)
+}
+/// This Setup's version, such as "1.2.3".
+pub fn setup_version() -> str needs { std.Unsafe, Api, Http } { let v = file_version(my_path()); "${v >> 32}.${v >> 16 & 0xFFFF}.${v & 0xFFFF}" }
+
+fn install() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk } {
+    let vpn = openvpn_needed()
+    if !close_app() { return give_up("OpenXNode is still closing. Wait a moment, then run Setup again.") }
+    step("Copying files", 500)
+    let made = Installer.make_folders(0, wide(get_text(I_DIR)), 0)
+    if made != 0 && made != 183 && made != 80 { return give_up("Couldn't create the OpenXNode folder.") }
+    let _ = Api.create_folder(wide(in_dir("bin")), 0)
+    let size: u64 = 0
+    for file in carried() {
+        let r = resource(file.0)
+        if r.1 == 0 { return give_up("This Setup is damaged. Download it again.") }
+        if !put_file(file.1, r.0, r.1) { return false }
+        size += r.1
+    }
+    let me = my_path()
+    let remover = in_dir("Uninstall.exe")
+    if !std.text.eq_ignore_ascii_case(me, remover) { if Api.copy_file(wide(me), wide(remover), 0) == 0 { return give_up("Couldn't write the uninstaller.") } }
+    let info = alloc(40)
+    if Installer.file_info(wide(remover), 0, info) != 0 { size += r32(info + 32).to_u64() }
+    free(info)
+
+    if vpn != 0 { add_openvpn(vpn) }
+
+    step("Adding shortcuts", 950)
+    let start = link_path(false)
+    if start.is_empty() || !make_app_link(start) { return give_up("Couldn't add OpenXNode to the Start menu.") }
+    let desktop = link_path(true)
+    if !desktop.is_empty() { if is_on(DESKTOP_LINK) { let _ = make_app_link(desktop) } else { let _ = delete(desktop) } }
+
+    let there = set_path(if is_on(ON_PATH) { .Add } else { .Remove }) ?? false
+    if is_on(ON_PATH) && !there { set_words(REMARK, "Everything is installed, but xnode couldn't be added to PATH.") }
+
+    let k: u64 = 0
+    if Installer.create_key(root_key(), wide(UNINSTALL_KEY), 0, 0, 0, 0x20006, 0, mut k, 0) != 0 { return give_up("Couldn't add OpenXNode to Installed apps.") }
+    set_text(k, "DisplayName", "OpenXNode")
+    set_text(k, "DisplayVersion", setup_version())
+    set_text(k, "Publisher", "OpenXNode")
+    set_text(k, "InstallLocation", get_text(I_DIR))
+    set_text(k, "DisplayIcon", in_dir("OpenXNode.exe"))
+    set_text(k, "UninstallString", "\"$remover\"")
+    set_text(k, "QuietUninstallString", "\"$remover\" /S")
+    set_number(k, "EstimatedSize", (size / 1024).to_u32())
+    set_number(k, "NoModify", 1)
+    set_number(k, "NoRepair", 1)
+    let _ = Installer.close_key(k)
+    true
+}
+
+// ---- uninstalling ----
+
+/// The driver keeps its file open while it runs. Stops it only if it is the copy in our folder.
+fn stop_our_driver() needs { std.Unsafe, Api, Installer } {
+    let all = Installer.services(0, 0, 1)
+    if all == 0 { return }
+    let s = Installer.service(all, wide("WinDivert"), 0x21)
+    if s != 0 {
+        let m = alloc(8192)
+        let need: u32 = 0
+        if Installer.service_config(s, m, 8000, mut need) != 0 && r64(m + 16) != 0 {
+            if std.text.lower(text_at(r64(m + 16))).contains(std.text.lower(get_text(I_DIR))) { let _ = Installer.control_service(s, 1, m + 8100) }
+        }
+        free(m)
+        let _ = Installer.close_service(s)
+    }
+    let _ = Installer.close_service(all)
+}
+fn forget_settings() needs { std.Unsafe, Api, Installer } {
+    let at = place(APPDATA, "AppData")
+    if !at.is_empty() {
+        for name in ["settings.txt", "settings.txt.old", "options.txt"] { let _ = delete("$at\\OpenXNode\\$name") }
+        let _ = Installer.remove_folder(wide("$at\\OpenXNode"))
+    }
+    if is_test() { return }
+    let n: u32 = 0
+    let all: u64 = 0
+    if Installer.sign_ins(wide("OpenXNode/*"), 0, mut n, mut all) != 0 {
+        for i in 0..n.to_u64() { let c = r64(all + i * 8); let _ = Installer.delete_sign_in(r64(c + 8), r32(c + 4), 0) }
+        Installer.free_sign_ins(all)
+    }
+}
+/// The desktop shortcuts that open apps through a VPN: those that lead to our xnode.exe.
+fn remove_app_links() needs { std.Unsafe, Api, Com, Installer } {
+    let at = place(DESKTOP, "Desktop")
+    if at.is_empty() { return }
+    let ours = std.text.lower(in_dir("bin\\xnode.exe"))
+    for name in names_in(at, "* (VPN).lnk") {
+        if std.text.lower(link_target("$at\\$name")) == ours { let _ = delete("$at\\$name") }
+    }
+}
+fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk } {
+    if !close_app() { return give_up("OpenXNode is still closing. Wait a moment, then try again.") }
+    step("Removing files", 800)
+    if !is_test() { stop_our_driver() }
+    remove_app_links()
+    let _ = set_path(.Remove)
+    for file in carried() { if !remove_file(in_dir(file.1)) { return give_up("Some files couldn't be removed. Restart Windows, then try again.") } }
+    let _ = Installer.remove_folder(wide(in_dir("bin")))
+    for name in ["Update.exe", "Update.exe.part"] { let _ = remove_file(in_dir(name)) } // a downloaded update that was not installed
+    for desktop in [false, true] { let link = link_path(desktop); if !link.is_empty() { let _ = delete(link) } }
+    if !is_test() {
+        let _ = run_hidden("schtasks.exe", "/Delete /F /TN OpenXNode", 10000) // "Start with Windows"
+        let _ = run_hidden("schtasks.exe", "/Delete /F /TN \"OpenXNode shortcuts\"", 10000)
+        let _ = run_hidden("netsh.exe", "advfirewall firewall delete rule name=\"OpenXNode relay\"", 10000) // only there after a crash
+    }
+    if is_on(FORGET) { forget_settings() }
+    let _ = Installer.delete_key(root_key(), wide(UNINSTALL_KEY))
+    w32(I_REMOVED, 1)
+    true
+}
+/// Installs or removes, on the thread that calls it.
+pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk } {
+    let _ = Api.com_start(0, 2)
+    let ok = if is_on(REMOVING) { uninstall() } else { install() }
+    Api.com_end()
+    ok
+}
+@c_fn("install_main")
+pub fn install_main(unused: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, Com, Installer, Http, Run, Desk } {
+        let began = Api.tick()
+        let ok = setup_now()
+        w32(I_PROGRESS, 1000)
+        let took = age(Api.tick(), began)
+        if took < 1500 { Api.sleep((1500 - took).to_u32()) } // long enough to see what happened
+        w32(I_DONE, if ok { 1 } else { 2 })
+    } }
+    0
+}
+pub fn begin_setup() needs { Api, Installer } {
+    let t = Api.create_thread(0, 0, Installer.install_main().raw(), 0, 0, 0)
+    if t != 0 { let _ = Api.close_handle(t) }
+}
+/// After a silent update, even if it failed: the old version still works, and says so.
+pub fn open_updated(in_tray: bool) needs { std.Unsafe, Api, Installer } {
+    let exe = in_dir("OpenXNode.exe")
+    let args = if in_tray { "--updated --tray" } else { "--updated" }
+    if is_test() { let _ = write_all("${place(0, "AppData")}\\opened.txt", std.bytes.of_str("$exe $args").view_of()) } // the real app would ask for administrator
+    else { let _ = shell_run("open", exe, args, get_text(I_DIR), 1) }
+}
+/// A program can't delete itself, so as it exits it leaves that to a hidden command, which waits 2 seconds first.
+/// `rd` only removes an empty folder.
+pub fn finish_removing() needs { std.Unsafe, Api, Run } {
+    if r32(I_REMOVED) == 0 { return }
+    let _ = run_hidden("cmd.exe", "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"${in_dir("Uninstall.exe")}\" & rd \"${get_text(I_DIR)}\"", 0)
+}
+/// Finds out what is there already. False if Setup can't run, for example because it is open already.
+pub fn prepare_setup() -> bool needs { std.Unsafe, Api, Installer, Desk } {
+    let programs = place(PROGRAM_FILES, "Programs")
+    if programs.is_empty() { return false }
+    put_text(I_DIR, 1000, "$programs\\OpenXNode")
+    set_words(DOING, "Getting ready")
+    if exists(in_dir("OpenXNode.exe")) {
+        if is_on(DESKTOP_LINK) { turn(DESKTOP_LINK, exists(link_path(true))) }
+        if is_on(ON_PATH) { turn(ON_PATH, set_path(.Look) ?? false) }
+    }
+    let _ = Desk.new_mutex(0, 0, wide("Local\\OpenXNode.setup"))
+    Api.get_last_error() != 183
+}

@@ -1,0 +1,279 @@
+/// Windows, called directly: its functions, and plain memory.
+///
+/// Everything here works on addresses, the way Windows does. Only the files that talk to Windows use it, and
+/// all of them say so with `needs { std.Unsafe, win.Api }`. The rest of the app never sees an address.
+namespace openxnode.win
+
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+pub shareable extern service Api {
+    // memory
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree"
+    fn virtual_alloc(at: u64, n: u64, kind: u32, access: u32) -> u64 = "VirtualAlloc"
+    fn copy(to: u64, from: u64, n: u64) -> u64 = "memmove"
+    fn addr8(@ptr of: [u8], byte: i32, n: u64) -> u64 = "memset"
+    fn addr16(@ptr of: [u16], byte: i32, n: u64) -> u64 = "memset"
+    fn fill(at: u64, byte: i32, n: u64) -> u64 = "memset"
+    fn compare(a: u64, b: u64, n: u64) -> i32 = "memcmp"
+    // threads and locks
+    fn create_thread(security: u64, stack: u64, entry: u64, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn sleep(ms: u32) = "Sleep"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn lock(l: u64) = "AcquireSRWLockExclusive"
+    fn unlock(l: u64) = "ReleaseSRWLockExclusive"
+    fn lock_shared(l: u64) = "AcquireSRWLockShared"
+    fn unlock_shared(l: u64) = "ReleaseSRWLockShared"
+    fn wait_changed(cond: u64, lock: u64, ms: u32, flags: u32) -> i32 = "SleepConditionVariableSRW"
+    fn wake_all(cond: u64) = "WakeAllConditionVariable"
+    fn tls_alloc() -> u32 = "TlsAlloc"
+    fn tls_get(index: u32) -> u64 = "TlsGetValue"
+    fn tls_set(index: u32, value: u64) -> i32 = "TlsSetValue"
+    fn tick() -> u64 = "GetTickCount64"
+    fn get_last_error() -> u32 = "GetLastError"
+    // programs
+    fn my_pid() -> u32 = "GetCurrentProcessId"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn process_times(p: u64, mut born: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn process_path(p: u64, flags: u32, path: u64, mut cap: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn module_path(module: u64, path: u64, cap: u32) -> u32 = "GetModuleFileNameW"
+    fn snapshot(what: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first_process(snap: u64, entry: u64) -> i32 = "Process32FirstW"
+    fn next_process(snap: u64, entry: u64) -> i32 = "Process32NextW"
+    // text
+    fn same_text(a: u64, a_len: i32, b: u64, b_len: i32, ignore_case: i32) -> i32 = "CompareStringOrdinal"
+    fn to_wide(page: u32, flags: u32, from: u64, from_len: i32, to: u64, cap: i32) -> i32 = "MultiByteToWideChar"
+    fn from_wide(page: u32, flags: u32, from: u64, from_len: i32, to: u64, cap: i32, instead: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    // files and folders
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW"
+    fn read_file(file: u64, to: u64, n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(file: u64, from: u64, n: u32, mut put: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn file_size(file: u64, mut size: u64) -> i32 = "GetFileSizeEx"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn copy_file(@ptr from: [u16], @ptr to: [u16], unless_there: i32) -> i32 = "CopyFileW"
+    fn create_folder(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn known_folder(window: u64, id: i32, token: u64, flags: u32, path: u64) -> i32 = "SHGetFolderPathW"
+    fn system_folder(path: u64, cap: u32) -> u32 = "GetSystemDirectoryW"
+    fn windows_folder(path: u64, cap: u32) -> u32 = "GetWindowsDirectoryW"
+    // starting programs
+    fn create_process(@ptr exe: [u16], @ptr mut line: [u16], security: u64, thread_security: u64, inherit: i32, flags: u32, env: u64, folder: u64, startup: u64, out: u64) -> i32 = "CreateProcessW"
+    fn shell_execute(window: u64, @ptr verb: [u16], @ptr file: [u16], args: u64, folder: u64, show: i32) -> i64 = "ShellExecuteW"
+    fn shell_execute_info(at: u64) -> i32 = "ShellExecuteExW"
+    fn command_line() -> u64 = "GetCommandLineW"
+    fn split_line(line: u64, mut n: i32) -> u64 = "CommandLineToArgvW"
+    fn local_free(at: u64) -> u64 = "LocalFree"
+    fn safe_dlls(flags: u32) -> i32 = "SetDefaultDllDirectories"
+    // COM
+    fn com_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx"
+    fn com_end() = "CoUninitialize"
+    fn com_create(class: Guid, outer: u64, context: u32, id: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn new_bstr(@ptr text: [u16]) -> u64 = "SysAllocString"
+    fn free_bstr(b: u64) = "SysFreeString"
+    // connections
+    fn tcp_table(at: u64, mut n: u32, sorted: i32, family: u32, kind: i32, zero: u32) -> u32 = "GetExtendedTcpTable"
+    fn udp_table(at: u64, mut n: u32, sorted: i32, family: u32, kind: i32, zero: u32) -> u32 = "GetExtendedUdpTable"
+}
+
+/// The methods of Windows' COM objects, which are called by address. Every argument takes 8 bytes.
+pub shareable extern service Com {
+    @indirect fn m0(fp: u64, me: u64) -> i32
+    @indirect fn m1(fp: u64, me: u64, a: u64) -> i32
+    @indirect fn m2(fp: u64, me: u64, a: u64, b: u64) -> i32
+    @indirect fn m4(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64) -> i32
+    @indirect fn m8(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> i32
+}
+/// The method at a position of an object, counted from 0.
+pub fn method(object: u64, slot: u64) -> u64 needs { std.Unsafe } { r64(r64(object) + slot * 8) }
+pub fn release(object: u64) needs { std.Unsafe, Com } { if object != 0 { let _ = Com.m0(method(object, 2), object) } }
+
+pub const INFINITE: u32 = 0xFFFFFFFF
+pub const INVALID: u64 = 0xFFFFFFFFFFFFFFFF
+pub const TIMED_OUT: u32 = 258
+
+// ---- plain memory ----
+
+pub fn r8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+pub fn r16(a: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(a).read() }
+pub fn r32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+pub fn r64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+pub fn w8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+pub fn w16(a: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(a).write(v) }
+pub fn w32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+pub fn w64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+pub fn rf(a: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(a).read() }
+pub fn wf(a: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(a).write(v) }
+pub fn wf32(a: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f32>(a).write(v) }
+
+/// Zeroed memory from Windows' own heap, or 0. It stays until `free`, whichever thread asked for it.
+pub fn alloc(n: u64) -> u64 needs { Api } { Api.heap_alloc(Api.get_process_heap(), 8, n) }
+pub fn free(a: u64) needs { Api } { if a != 0 { let _ = Api.heap_free(Api.get_process_heap(), 0, a) } }
+
+// ---- what the whole program shares ----
+
+/// Blood has no variables that the whole program shares, but Windows' callbacks and threads need some. They are
+/// in one block of memory at a fixed address, far from where Windows puts anything itself. Each file has its own
+/// part of it. `ready` makes the block, zeroed, the first time.
+pub const SHARED: u64 = 0x3000_0000_0000
+const SHARED_SIZE: u64 = 0x400000
+pub const MATCH: u64 = SHARED
+pub const DNS: u64 = SHARED + 0x20000
+pub const UPDATE: u64 = SHARED + 0x70000
+pub const REMOTE: u64 = SHARED + 0x71000
+pub const ENGINE: u64 = SHARED + 0x80000
+pub const ROUTE: u64 = SHARED + 0x100000 // 2 MB: a place for every port
+pub const WINDOW: u64 = SHARED + 0x300000
+pub const TOOL: u64 = SHARED + 0x380000 // for xnode.exe and Setup
+
+pub fn ready() needs { Api } {
+    // Making it a second time fails and changes nothing.
+    let _ = Api.virtual_alloc(SHARED, SHARED_SIZE, 0x3000, 4)
+}
+
+// ---- text ----
+
+/// The length of a text of 16-bit characters that ends in 0.
+pub fn wide_len(a: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    while r16(a + n * 2) != 0 { n += 1 }
+    n
+}
+/// Text the way Windows wants it: 16-bit characters with a 0 at the end. Pass it to a `@ptr [u16]`.
+pub fn wide(s: str) -> Vec<u16> needs { std.Unsafe, Api } {
+    let from = std.bytes.of_str(s)
+    let out = Vec.filled<u16>(s.len() + 1, 0)
+    if s.len() > 0 { let _ = Api.to_wide(65001, 0, addr_of(from.view_of()), s.len().to_i32(), addr_of16(out.view_of()), s.len().to_i32()) }
+    keep(from)
+    out
+}
+/// Reads a text of 16-bit characters that ends in 0.
+pub fn text_at(a: u64) -> str needs { std.Unsafe, Api } {
+    let n = wide_len(a)
+    if n == 0 { return "" }
+    let out = Vec.filled<u8>(n * 3, 0)
+    let got = Api.from_wide(65001, 0, a, n.to_i32(), addr_of(out.view_of()), (n * 3).to_i32(), 0, 0)
+    std.text.from_utf8_lossy(out.view_of()[0..got.to_u64()])
+}
+
+/// A short text in the shared memory: its length, then its letters. `cap` counts the letters.
+pub fn put_text(at: u64, cap: u64, s: str) needs { std.Unsafe } {
+    let n = std.num.min(s.len(), cap)
+    w64(at, n)
+    for i in 0..n { w8(at + 8 + i, s.byte(i)) }
+}
+pub fn get_text(at: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    for i in 0..r64(at) { out.push(r8(at + 8 + i)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Gives as much of a text as fits to someone who asked for it, and says how much that was.
+pub fn hand_over(s: str, mut out: [u8]) -> u64 {
+    let n = std.num.min(s.len(), out.len())
+    for i in 0..n { out[i] = s.byte(i) }
+    n
+}
+
+// ---- files and folders ----
+
+pub const DESKTOP: i32 = 0x10
+pub const APPDATA: i32 = 0x1A
+pub const PROGRAM_FILES: i32 = 0x26
+
+/// One of the user's or Windows' folders, or nothing.
+pub fn folder(id: i32) -> str needs { std.Unsafe, Api } {
+    let at = alloc(1024)
+    let out = if Api.known_folder(0, id, 0, 0, at) == 0 { text_at(at) } else { "" }
+    free(at)
+    out
+}
+pub fn my_path() -> str needs { std.Unsafe, Api } {
+    let at = alloc(2048)
+    let _ = Api.module_path(0, at, 1000)
+    let out = text_at(at)
+    free(at)
+    out
+}
+pub fn exists(path: str) -> bool needs { std.Unsafe, Api } { Api.attributes(wide(path)) != 0xFFFFFFFF }
+pub fn delete(path: str) -> bool needs { std.Unsafe, Api } { Api.delete_file(wide(path)) != 0 }
+/// The folder that a path is in, without the last "\".
+pub fn parent(path: str) -> str { let at = path.rfind("\\") ?? 0; path[0..at].clone() }
+
+/// A whole file, or nothing if it isn't there or is larger than `most`.
+pub fn read_all(path: str, most: u64) -> Vec<u8> needs { std.Unsafe, Api } {
+    let none: Vec<u8> = []
+    let f = Api.create_file(wide(path), 0x80000000, 1, 0, 3, 0, 0)
+    if f == INVALID { return none }
+    defer { let _ = Api.close_handle(f) }
+    let size: u64 = 0
+    if Api.file_size(f, mut size) == 0 || size == 0 || size > most { return none }
+    let out = Vec.filled<u8>(size, 0)
+    let got: u32 = 0
+    if Api.read_file(f, addr_of(out.view_of()), size.to_u32(), mut got, 0) == 0 || got.to_u64() != size { return none }
+    out
+}
+pub fn write_all(path: str, data: [u8]) -> bool needs { std.Unsafe, Api } {
+    let f = Api.create_file(wide(path), 0x40000000, 0, 0, 2, 0, 0)
+    if f == INVALID { return false }
+    let put: u32 = 0
+    let ok = Api.write_file(f, addr_of(data), data.len().to_u32(), mut put, 0) != 0 && put.to_u64() == data.len()
+    let _ = Api.close_handle(f)
+    ok
+}
+
+/// Opens a file the way a double-click does. Empty texts are left out. Returns whether Windows accepted it.
+pub fn shell_run(verb: str, file: str, args: str, folder: str, show: i32) -> bool needs { std.Unsafe, Api } {
+    let m = alloc(112)
+    defer free(m)
+    let v = wide(verb)
+    let f = wide(file)
+    let a = wide(args)
+    let d = wide(folder)
+    w32(m, 112)
+    w32(m + 4, 0x400) // no message boxes
+    if !verb.is_empty() { w64(m + 16, addr_of16(v.view_of())) }
+    w64(m + 24, addr_of16(f.view_of()))
+    if !args.is_empty() { w64(m + 32, addr_of16(a.view_of())) }
+    if !folder.is_empty() { w64(m + 40, addr_of16(d.view_of())) }
+    w32(m + 48, show.to_u32())
+    let ok = Api.shell_execute_info(m) != 0
+    keep(v)
+    keep(f)
+    keep(a)
+    keep(d)
+    ok
+}
+/// What this program was started with, without its own name.
+pub fn arguments() -> Vec<str> needs { std.Unsafe, Api } {
+    let n: i32 = 0
+    let out: Vec<str> = []
+    let all = Api.split_line(Api.command_line(), mut n)
+    if all == 0 { return out }
+    for i in 1..n.to_u64() { out.push(text_at(r64(all + i * 8))) }
+    let _ = Api.local_free(all)
+    out
+}
+
+/// Starts a program and doesn't wait for it. `line` is the whole command line. Returns whether it started.
+pub fn start_program(exe: str, line: str) -> bool needs { std.Unsafe, Api } {
+    let at = alloc(128 + 1024)
+    defer free(at)
+    let _ = Api.system_folder(at + 128, 500)
+    w32(at, 104)
+    let text = wide(line)
+    if Api.create_process(wide(exe), mut text, 0, 0, 0, 0, 0, at + 128, at, at + 104) == 0 { return false }
+    let _ = Api.close_handle(r64(at + 104))
+    let _ = Api.close_handle(r64(at + 112))
+    true
+}
+
+/// Where a list keeps its items. Only good until the list changes or goes away.
+/// Windows gives an address back unchanged when it copies nothing to it.
+pub fn addr_of(v: [u8]) -> u64 needs { Api } { Api.addr8(v, 0, 0) }
+pub fn addr_of16(v: [u16]) -> u64 needs { Api } { Api.addr16(v, 0, 0) }
+/// Keeps a value alive up to this point, after Windows has used its address.
+pub fn keep<T>(_v: T) {}

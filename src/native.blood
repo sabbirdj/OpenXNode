@@ -1,4 +1,4 @@
-/// The C side: `native/engine.c` does the networking and `native/window.c` the drawing.
+/// What the canvas uses from the Windows side: src/engine.blood does the networking and src/window.blood the drawing.
 namespace openxnode
 
 const KIND_PROFILE: u32 = 0
@@ -42,7 +42,7 @@ const UP_READY: u32 = 5
 const UP_FAILED: u32 = 6
 
 @repr(C) @derive(Copy)
-struct Event { kind: i32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, amount: i32 = 0 }
+pub struct Event { kind: i32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, amount: i32 = 0 }
 
 extern service Engine {
     fn boot() -> u32 = "at_boot"
@@ -78,7 +78,7 @@ extern service Engine {
     fn shortcut(path: [u8]) -> u32 = "at_shortcut"
 }
 
-extern service Window {
+pub extern service Window {
     fn open(title: [u8], w: i32, h: i32) -> u32 = "wn_open"
     fn show() = "wn_show"
     fn hide() = "wn_hide"

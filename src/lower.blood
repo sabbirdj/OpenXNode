@@ -1,0 +1,36 @@
+/// For the real VPN test (setup/try-shortcut.ps1): starts a command line with the rights that people normally
+/// have. It does what Windows itself does for an administrator who hasn't approved anything.
+namespace openxnode.lower
+
+pub shareable extern service Tokens {
+    fn open(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn restrict(token: u64, how: u32, n1: u32, sids: u64, n2: u32, rights: u64, n3: u32, only: u64, mut out: u64) -> i32 = "CreateRestrictedToken"
+    fn sid(@ptr text: [u16], mut out: u64) -> i32 = "ConvertStringSidToSidW"
+    fn sid_size(sid: u64) -> u32 = "GetLengthSid"
+    fn set(token: u64, what: i32, from: u64, n: u32) -> i32 = "SetTokenInformation"
+    fn start(token: u64, exe: u64, @ptr mut line: [u16], a: u64, b: u64, inherit: i32, flags: u32, env: u64, folder: u64, how: u64, out: u64) -> i32 = "CreateProcessAsUserW"
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, Tokens, openxnode.win.Api, openxnode.win.Task, openxnode.win.Run } {
+        let args = openxnode.win.arguments()
+        if args.is_empty() { return 90 }
+        let me: u64 = 0
+        let low: u64 = 0
+        let medium: u64 = 0
+        if Tokens.open(openxnode.win.Task.my_process(), 0xF01FF, mut me) == 0 { return 91 }
+        if Tokens.restrict(me, 4, 0, 0, 0, 0, 0, 0, mut low) == 0 { return 91 }
+        if Tokens.sid(openxnode.win.wide("S-1-16-8192"), mut medium) == 0 { return 92 }
+        let m = openxnode.win.alloc(256)
+        openxnode.win.w64(m, medium)
+        openxnode.win.w32(m + 8, 0x20)
+        if Tokens.set(low, 25, m, 16 + Tokens.sid_size(medium)) == 0 { return 92 }
+        openxnode.win.w32(m + 32, 104)
+        let line = openxnode.win.wide(args[0])
+        if Tokens.start(low, 0, mut line, 0, 0, 0, 0, 0, 0, m + 32, m + 160) == 0 { return 93 }
+        let _ = openxnode.win.Api.wait(openxnode.win.r64(m + 160), 90000)
+        let code: u32 = 99
+        let _ = openxnode.win.Run.exit_code(openxnode.win.r64(m + 160), mut code)
+        code.to_u8()
+    }
+}

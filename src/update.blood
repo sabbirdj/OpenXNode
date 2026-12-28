@@ -1,0 +1,278 @@
+/// Updates from GitHub. A release holds OpenXNode-Setup.exe and latest.txt, which gives its version and SHA-256
+/// (the build writes it). Both are plain downloads: GitHub's API refuses busy addresses.
+///
+/// Only a copy that Setup installed updates itself. Its folder can be written by administrators only, so nobody
+/// can swap the file between the check and the moment it runs.
+namespace openxnode.win
+
+const UPDATE_SITE: str = "https://github.com/sabbirdj/OpenXNode/releases"
+const SETUP_NAME: str = "OpenXNode-Setup.exe"
+const MOST_BYTES: u64 = 67_108_864
+/// The folder of an installed copy. Tests put their own here.
+const TEST_HOME: str = ""
+
+const UP_IDLE: u32 = 0
+const UP_CHECKING: u32 = 1
+const UP_CURRENT: u32 = 2
+const UP_FOUND: u32 = 3
+const UP_DOWNLOADING: u32 = 4
+const UP_READY: u32 = 5
+const UP_FAILED: u32 = 6
+
+shareable extern service Http {
+    fn open(@ptr agent: [u16], how: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn timeouts(net: u64, find: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn connect(net: u64, @ptr host: [u16], port: u16, zero: u32) -> u64 = "WinHttpConnect"
+    fn request(con: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, types: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn send(req: u64, headers: u64, headers_len: u32, body: u64, body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(req: u64, zero: u64) -> i32 = "WinHttpReceiveResponse"
+    fn header(req: u64, what: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(req: u64, to: u64, cap: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+    fn version_size(@ptr path: [u16], mut junk: u32) -> u32 = "GetFileVersionInfoSizeW"
+    fn version_info(@ptr path: [u16], zero: u32, n: u32, out: u64) -> i32 = "GetFileVersionInfoW"
+    fn version_value(info: u64, @ptr what: [u16], mut at: u64, mut len: u32) -> i32 = "VerQueryValueW"
+    @c_symbol("update_main") fn update_main() -> std.ffi.CFn<u64>
+}
+
+// What is where in this file's part of the shared memory.
+const UP_LOCK: u64 = UPDATE
+const UP_STATE: u64 = UPDATE + 0x08
+const UP_BUSY: u64 = UPDATE + 0x0C
+const UP_RESULT: u64 = UPDATE + 0x10
+const UP_NEWEST: u64 = UPDATE + 0x100
+const UP_SUM: u64 = UPDATE + 0x200
+const UP_PROBLEM: u64 = UPDATE + 0x300
+
+// ---- versions ----
+
+/// "1.2.3" as one number that can be compared, or 0 for anything else.
+pub fn version_number(s: str) -> u64 {
+    let part = s.split(".")
+    if part.len() != 3 { return 0 }
+    let v: u64 = 0
+    for p in part {
+        if p.is_empty() || p.len() > 4 { return 0 }
+        for i in 0..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return 0 } }
+        v = v << 16 | (std.num.parse_u64(p) ?? 0)
+    }
+    v
+}
+/// The version that a program says it has, or 0.
+pub fn file_version(path: str) -> u64 needs { std.Unsafe, Api, Http } {
+    let junk: u32 = 0
+    let n = Http.version_size(wide(path), mut junk)
+    if n == 0 { return 0 }
+    let info = alloc(n.to_u64())
+    defer free(info)
+    let at: u64 = 0
+    let len: u32 = 0
+    if Http.version_info(wide(path), 0, n, info) == 0 { return 0 }
+    if Http.version_value(info, wide("\\"), mut at, mut len) == 0 || len < 16 { return 0 }
+    (r32(at + 8) >> 16).to_u64() << 32 | (r32(at + 8) & 0xFFFF).to_u64() << 16 | (r32(at + 12) >> 16).to_u64()
+}
+fn my_version() -> u64 needs { std.Unsafe, Api, Http } { file_version(my_path()) }
+
+/// Reads latest.txt: "version=1.2.3" and "sha256=<64 hex digits>".
+pub fn read_latest(text: str) -> Option<(str, str)> {
+    let version: str = ""
+    let sum: str = ""
+    for line in text.replace("\r", "").split("\n") {
+        if line.starts_with("version=") { version = line[8..].clone() }
+        if line.starts_with("sha256=") { sum = line[7..].clone() }
+    }
+    if version_number(version) == 0 || sum.len() != 64 || !std.enc.is_lower_hex(sum) { return .None }
+    .Some((version, sum))
+}
+
+// ---- where things are ----
+
+/// The app's folder, if Setup put it there, or nothing.
+pub fn home() -> str needs { std.Unsafe, Api } {
+    if !TEST_HOME.is_empty() { return TEST_HOME }
+    let programs = folder(PROGRAM_FILES)
+    if programs.is_empty() { return "" }
+    let at = "$programs\\OpenXNode"
+    if std.text.eq_ignore_ascii_case(my_path(), "$at\\OpenXNode.exe") { at } else { "" }
+}
+/// A checked Setup, newer than this program, that has not been run yet, or nothing.
+fn waiting_setup() -> str needs { std.Unsafe, Api, Http } {
+    let at = home()
+    if at.is_empty() { return "" }
+    let path = "$at\\Update.exe"
+    if file_version(path) > my_version() { path } else { "" }
+}
+
+// ---- downloading ----
+
+/// Gets a file from the web. Nothing if it isn't there, is larger than `most`, or stops halfway.
+fn fetch(address: str, most: u64) -> Vec<u8> needs { std.Unsafe, Api, Http } {
+    let none: Vec<u8> = []
+    let secure = address.starts_with("https://")
+    let rest = address[(if secure { 8 } else { 7 })..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest[0..slash].clone()
+    let port: u16 = if secure { 443 } else { 80 }
+    let colon = host.find(":") ?? host.len()
+    if colon < host.len() { port = (std.num.parse_u64(host[colon + 1..].clone()) ?? 0).to_u16(); host = host[0..colon].clone() }
+    let net = Http.open(wide("OpenXNode"), 4, 0, 0, 0)
+    if net == 0 { return none }
+    defer { let _ = Http.close(net) }
+    let _ = Http.timeouts(net, 15000, 15000, 15000, 30000)
+    let con = Http.connect(net, wide(host), port, 0)
+    if con == 0 { return none }
+    defer { let _ = Http.close(con) }
+    let req = Http.request(con, wide("GET"), wide(rest[slash..].clone()), 0, 0, 0, 0x100 | (if secure { 0x800000 } else { 0 }))
+    if req == 0 { return none }
+    defer { let _ = Http.close(req) }
+    if Http.send(req, 0, 0, 0, 0, 0, 0) == 0 { return none }
+    if Http.receive(req, 0) == 0 { return none }
+    let code: u32 = 0
+    let size: u32 = 4
+    if Http.header(req, 0x20000013, 0, mut code, mut size, 0) == 0 || code != 200 { return none }
+    let out: Vec<u8> = []
+    let chunk = Vec.filled<u8>(65536, 0)
+    loop {
+        let got: u32 = 0
+        if Http.read(req, addr_of(chunk.view_of()), 65536, mut got) == 0 { return none }
+        if got == 0 { break }
+        if out.len() + got.to_u64() > most { return none }
+        out.push_bytes(chunk.view_of()[0..got.to_u64()])
+    }
+    out
+}
+
+fn set_state(v: u32) needs { std.Unsafe, Api } { Api.lock(UP_LOCK); w32(UP_STATE, v); Api.unlock(UP_LOCK) }
+fn get_state() -> u32 needs { std.Unsafe, Api } { Api.lock_shared(UP_LOCK); let v = r32(UP_STATE); Api.unlock_shared(UP_LOCK); v }
+fn failed(why: str) -> bool needs { std.Unsafe, Api } {
+    Api.lock(UP_LOCK)
+    put_text(UP_PROBLEM, 200, why)
+    w32(UP_STATE, UP_FAILED)
+    Api.unlock(UP_LOCK)
+    false
+}
+
+fn check_update() -> bool needs { std.Unsafe, Api, Http } {
+    set_state(UP_CHECKING)
+    let text = fetch("$UPDATE_SITE/latest/download/latest.txt", 1024)
+    if text.is_empty() { return failed("Couldn't reach GitHub, or there is no release yet.") }
+    let .Some(it) = read_latest(std.text.from_utf8_lossy(text.view_of())) else { return failed("The newest release has no usable version file.") }
+    if version_number(it.0) <= my_version() { set_state(UP_CURRENT); return false }
+    Api.lock(UP_LOCK)
+    put_text(UP_NEWEST, 40, it.0)
+    put_text(UP_SUM, 64, it.1)
+    w32(UP_STATE, UP_FOUND)
+    Api.unlock(UP_LOCK)
+    true
+}
+fn download_update() -> bool needs { std.Unsafe, Api, Http } {
+    let at = home()
+    if at.is_empty() { return false } // not installed: the user gets it from the web page
+    let version = get_text(UP_NEWEST)
+    let path = "$at\\Update.exe"
+    if file_version(path) == version_number(version) { set_state(UP_READY); return true }
+    set_state(UP_DOWNLOADING)
+    let data = fetch("$UPDATE_SITE/download/v$version/$SETUP_NAME", MOST_BYTES)
+    if data.is_empty() { return failed("The update didn't finish downloading.") }
+    let h = std.crypto.Sha256.new()
+    h.update(data.view_of())
+    let sum = std.enc.hex_32(h.finish())
+    if sum != get_text(UP_SUM) { return failed("The update was not the expected file, so it was not used.") }
+    let part = "$path.part"
+    if !write_all(part, data.view_of()) { let _ = delete(part); return failed("Couldn't write the update to disk.") }
+    if file_version(part) != version_number(version) { let _ = delete(part); return failed("The update was not the expected file, so it was not used.") }
+    if Api.move_file(wide(part), wide(path), 1) == 0 { let _ = delete(part); return failed("Couldn't write the update to disk.") }
+    set_state(UP_READY)
+    true
+}
+@c_fn("update_main")
+pub fn update_main(what: u64) -> u32 {
+    provide { std.Unsafe, Api, Http } {
+        let found = if what == 2 { !get_text(UP_NEWEST).is_empty() } else { check_update() }
+        if found && what != 0 { let _ = download_update() }
+        Api.lock(UP_LOCK)
+        w32(UP_BUSY, 0)
+        Api.unlock(UP_LOCK)
+    }
+    0
+}
+
+// ---- called by the app ----
+
+/// 0: look for a new version. 1: and download it. 2: download the one that was found.
+@export("at_update")
+pub fn at_update(what: u32) {
+    provide { std.Unsafe, Api, Http } {
+        ready()
+        Api.lock(UP_LOCK)
+        let free_now = r32(UP_STATE) != UP_READY && r32(UP_BUSY) == 0
+        if free_now { w32(UP_BUSY, 1) }
+        Api.unlock(UP_LOCK)
+        if !free_now { return }
+        let t = Api.create_thread(0, 0, Http.update_main().raw(), what.to_u64(), 0, 0)
+        if t != 0 { let _ = Api.close_handle(t) } else { w32(UP_BUSY, 0) }
+    }
+}
+@export("at_update_state")
+pub fn at_update_state() -> u32 { provide { std.Unsafe, Api } { ready(); get_state() } }
+/// The new version, or what went wrong.
+@export("at_update_text")
+pub fn at_update_text(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        ready()
+        Api.lock_shared(UP_LOCK)
+        let s = get_text(if r32(UP_STATE) == UP_FAILED { UP_PROBLEM } else { UP_NEWEST })
+        Api.unlock_shared(UP_LOCK)
+        hand_over(s, mut out)
+    }
+}
+@export("at_version")
+pub fn at_version(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Http } {
+        let v = my_version()
+        hand_over("${v >> 32}.${v >> 16 & 65535}.${v & 65535}", mut out)
+    }
+}
+/// Installs a waiting update; this program must exit right after. Returns 0 if there is none.
+/// 0: only install. 1: and open the app again. 2: and open it in the tray.
+@export("at_update_run")
+pub fn at_update_run(then: u32) -> u32 {
+    provide { std.Unsafe, Api, Http } {
+        if run_update(then) { 1 } else { 0 }
+    }
+}
+fn run_update(then: u32) -> bool needs { std.Unsafe, Api, Http } {
+    let path = waiting_setup()
+    if path.is_empty() { return false }
+    let more = if then == 2 { " /open /tray" } else if then != 0 { " /open" } else { "" }
+    start_program(path, "\"$path\" /S$more")
+}
+/// The release page. Explorer opens it, so that the browser doesn't run as administrator.
+@export("at_update_page")
+pub fn at_update_page() {
+    provide { std.Unsafe, Api } {
+        let at = alloc(1024)
+        let _ = Api.windows_folder(at, 500)
+        let explorer = "${text_at(at)}\\explorer.exe"
+        free(at)
+        let page = wide("\"$UPDATE_SITE/latest\"")
+        let _ = Api.shell_execute(0, wide("open"), wide(explorer), addr_of16(page.view_of()), 0, 1)
+        keep(page)
+    }
+}
+/// 0: not just updated. 1: updated. 2: the update didn't go in.
+@export("at_updated")
+pub fn at_updated() -> u32 { provide { std.Unsafe, Api } { ready(); r32(UP_RESULT) } }
+
+/// Before the window opens: whether Setup has just run, and the update it leaves behind.
+fn note_update(just_ran: bool) needs { std.Unsafe, Api, Http } { if just_ran { w32(UP_RESULT, if waiting_setup().is_empty() { 1 } else { 2 }) } }
+/// Setup may still be on its way out, so this tries for a while. Not for the window's thread.
+fn clean_update() needs { std.Unsafe, Api, Http } {
+    let at = home()
+    if at.is_empty() { return }
+    if r32(UP_RESULT) == 0 && !waiting_setup().is_empty() { return }
+    for _ in 0..20u64 {
+        if delete("$at\\Update.exe") || Api.get_last_error() == 2 { return }
+        Api.sleep(500)
+    }
+}

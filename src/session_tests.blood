@@ -1,0 +1,51 @@
+namespace openxnode.win
+
+test "only our own adapters are cleaned up" {
+    let list = "{11111111-2222-3333-4444-555555555555}\tOpenXNode 1\troot\\tap0901\r\n{11111111-2222-3333-4444-555555555556}\tOpenXNode mine\troot\\tap0901\r\n{11111111-2222-3333-4444-555555555557}\tOpenVPN TAP\troot\\tap0901\r\nOpenXNode 2\r\n{11111111-2222-3333-4444-555555555558}\tOpenXNode 12\n{11111111-2222-3333-4444-555555555559}\tOpenXNode \n"
+    assert ours_in(list) == ["{11111111-2222-3333-4444-555555555555}", "{11111111-2222-3333-4444-555555555558}"]
+    assert ours_in("").is_empty()
+}
+
+test "the VPN's DNS server is found in what the server sends" {
+    assert pushed_dns("PUSH_REPLY,dhcp-option DNS 10.8.0.1,route-gateway 10.8.0.5") == 0x0100080A
+    assert pushed_dns("PUSH_REPLY,dns server 0 address 1.2.3.4,x") == 0x04030201
+    assert pushed_dns("PUSH_REPLY,dhcp-option DNS ::1,dhcp-option DNS 9.9.9.9") == 0x09090909
+    assert pushed_dns("PUSH_REPLY,route 1.2.3.4") == 0
+    for bad in ["", "1.2.3", "1.2.3.256", "1.2.3.4.5", "a.b.c.d", "1..2.3"] { assert parse_ip(bad) == 0 }
+}
+
+test "a log line counts as bad news only when it is" {
+    assert bad_news("2026-12-28 12:00:00 Options error: Unrecognized option") == "Options error: Unrecognized option"
+    assert bad_news("2026-12-28 12:00:00 WARNING: something failed") == ""
+    assert bad_news("2026-12-28 12:00:00 Exiting due to fatal error") == ""
+    assert bad_news("TLS handshake ok") == ""
+    assert bad_news("Cannot resolve host") == "Cannot resolve host"
+}
+
+test "a password reaches OpenVPN exactly, whatever is in it" {
+    assert secret_line("password", "Auth", "a\"b\\c d") == "password \"Auth\" \"a\\\"b\\\\c d\"\n"
+    assert secret_line("username", "Auth", "J\u{fc}rgen") == "username \"Auth\" \"J\u{fc}rgen\"\n"
+}
+
+test "a program runs hidden, and what it prints comes back" {
+    provide { std.Unsafe, Api, Run } {
+        ready()
+        let at = alloc(1024)
+        let _ = Api.system_folder(at, 500)
+        let cmd = "${text_at(at)}\\cmd.exe"
+        free(at)
+        assert run_tool(cmd, "/d /c echo hello& exit 3") == (3, "hello\r\n")
+        assert run_tool("C:\\nowhere.exe", "").0 == -1
+    }
+}
+
+test "lists of file kinds end with two zeros" {
+    provide { std.Unsafe, Api } { assert wide_list(["a", "bc"]) == [97, 0, 98, 99, 0, 0] }
+}
+
+test "the settings survive being saved" {
+    provide { std.Unsafe, Api } {
+        assert asked(" --no-such-flag") == false
+        assert data_file("x.txt").ends_with("\\OpenXNode\\x.txt")
+    }
+}

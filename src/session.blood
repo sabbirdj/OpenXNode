@@ -1,0 +1,651 @@
+/// One VPN: its network adapter, its OpenVPN process, and the talk between them. Each has a thread of its own.
+///
+/// What the window asks about is in the shared memory. The rest is `Vpn`, which only that thread knows.
+namespace openxnode.win
+
+const ST_OFF: u32 = 0
+const ST_CONNECTING: u32 = 1
+const ST_ON: u32 = 2
+const ST_RECONNECTING: u32 = 3
+const ST_ERROR: u32 = 4
+const ST_STOPPING: u32 = 5
+const ST_LOST: u32 = 6
+
+pub shareable extern service Net {
+    fn startup(version: u16, data: u64) -> i32 = "WSAStartup"
+    fn socket(family: i32, kind: i32, proto: i32) -> u64 = "socket"
+    fn bind(s: u64, at: u64, len: i32) -> i32 = "bind"
+    fn listen(s: u64, most: i32) -> i32 = "listen"
+    fn name(s: u64, at: u64, mut len: i32) -> i32 = "getsockname"
+    fn accept(s: u64, at: u64, mut len: i32) -> u64 = "accept"
+    fn poll(at: u64, count: u32, ms: i32) -> i32 = "WSAPoll"
+    fn recv(s: u64, to: u64, n: i32, flags: i32) -> i32 = "recv"
+    fn send(s: u64, from: u64, n: i32, flags: i32) -> i32 = "send"
+    fn close(s: u64) -> i32 = "closesocket"
+    fn connect(s: u64, to: u64, len: i32) -> i32 = "connect"
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown"
+    fn send_to(s: u64, from: u64, n: i32, flags: i32, to: u64, to_len: i32) -> i32 = "sendto"
+    fn recv_from(s: u64, to: u64, n: i32, flags: i32, from: u64, mut from_len: i32) -> i32 = "recvfrom"
+    fn set_option(s: u64, level: i32, what: i32, value: u64, len: i32) -> i32 = "setsockopt"
+    fn control(s: u64, what: u32, mut value: u32) -> i32 = "ioctlsocket"
+    fn control2(s: u64, what: u32, value: u64, len: u32, out: u64, out_len: u32, mut got: u32, overlapped: u64, done: u64) -> i32 = "WSAIoctl"
+    fn error() -> i32 = "WSAGetLastError"
+    fn alias_to_luid(@ptr name: [u16], mut luid: u64) -> u32 = "ConvertInterfaceAliasToLuid"
+    fn luid_to_index(luid: u64, mut index: u32) -> u32 = "ConvertInterfaceLuidToIndex"
+    fn new_interface(row: u64) = "InitializeIpInterfaceEntry"
+    fn get_interface(row: u64) -> u32 = "GetIpInterfaceEntry"
+    fn set_interface(row: u64) -> u32 = "SetIpInterfaceEntry"
+    fn new_address(row: u64) = "InitializeUnicastIpAddressEntry"
+    fn get_address(row: u64) -> u32 = "GetUnicastIpAddressEntry"
+    fn best_route(luid: u64, index: u32, from: u64, to: u64, options: u32, row: u64, best: u64) -> u32 = "GetBestRoute2"
+    fn new_route(row: u64) = "InitializeIpForwardEntry"
+    fn add_route(row: u64) -> u32 = "CreateIpForwardEntry2"
+}
+pub shareable extern service Run {
+    fn pipe(mut r: u64, mut w: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    fn handle_info(h: u64, what: u32, value: u32) -> i32 = "SetHandleInformation"
+    fn new_attributes(list: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn set_attribute(list: u64, flags: u32, what: u64, value: u64, size: u64, before: u64, back: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn end_attributes(list: u64) = "DeleteProcThreadAttributeList"
+    fn new_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn set_job(job: u64, what: i32, info: u64, size: u32) -> i32 = "SetInformationJobObject"
+    fn assign_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn new_event(security: u64, manual: i32, on: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn reset_event(event: u64) -> i32 = "ResetEvent"
+    fn sign_in(ui: u64, @ptr target: [u16], reserved: u64, error: u32, user: u64, user_cap: u32, pass: u64, pass_cap: u32, mut save: i32, flags: u32) -> u32 = "CredUIPromptForCredentialsW"
+    fn sign_in_worked(@ptr target: [u16], yes: i32) -> u32 = "CredUIConfirmCredentialsW"
+    @c_symbol("session_main") fn session_main() -> std.ffi.CFn<u64>
+    @c_symbol("session_log_main") fn log_main() -> std.ffi.CFn<u64>
+}
+
+// What is where in this file's part of the shared memory.
+const ENGINE_LOCK: u64 = ENGINE       // messages, addresses and picked paths
+const ADAPTERS_LOCK: u64 = ENGINE + 8 // Windows sets up one network device at a time
+const VPN_JOB: u64 = ENGINE + 0x10
+/// For each VPN: its number on the canvas, its state, and what its thread was given.
+const SESSIONS: u64 = ENGINE + 0x1000
+const SESSION_SIZE: u64 = 0x1000
+const S_ID: u64 = 0
+const S_STATE: u64 = 8
+const S_RETRY: u64 = 12 // the last sign-in was wrong
+const S_THREAD: u64 = 16
+const S_STOP: u64 = 24
+const S_ADDRESS: u64 = 32
+const S_LOG: u64 = 40
+const S_CONFIG: u64 = 48
+const S_CONFIG_LEN: u64 = 56
+const S_PROBLEM: u64 = 0x100 // the last one that OpenVPN has printed
+const S_MESSAGE: u64 = 0x300
+const S_PATH: u64 = 0x600
+
+fn session(slot: u64) -> u64 { SESSIONS + slot * SESSION_SIZE }
+fn say(slot: u64, state: u32, text: str) needs { std.Unsafe, Api } {
+    let s = session(slot)
+    Api.lock(ENGINE_LOCK)
+    put_text(s + S_MESSAGE, 511, text)
+    w32(s + S_STATE, state)
+    Api.unlock(ENGINE_LOCK)
+}
+fn stopping(slot: u64, ms: u32) -> bool needs { std.Unsafe, Api } { Api.wait(r64(session(slot) + S_STOP), ms) == 0 }
+
+// ---- running programs ----
+
+/// Starts a hidden program that inherits only `inward` and `out`. Gives its process, or 0, and its number.
+fn spawn(exe: str, line: str, inward: u64, out: u64) -> (u64, u32) needs { std.Unsafe, Api, Run } {
+    let size: u64 = 0
+    let _ = Run.new_attributes(0, 1, 0, mut size)
+    let m = alloc(256 + size)
+    defer free(m)
+    w32(m, 112)
+    w32(m + 60, 0x100)
+    w64(m + 80, inward)
+    w64(m + 88, out)
+    w64(m + 96, out)
+    w64(m + 104, m + 256)
+    w64(m + 200, out)
+    w64(m + 208, inward)
+    if Run.new_attributes(m + 256, 1, 0, mut size) == 0 { return (0, 0) }
+    let _ = Run.set_attribute(m + 256, 0, 0x20002, m + 200, if inward != 0 { 16 } else { 8 }, 0, 0)
+    let text = wide(line)
+    let ok = Api.create_process(wide(exe), mut text, 0, 0, 1, 0x8080004, 0, 0, m, m + 120) != 0
+    let error = Api.get_last_error()
+    Run.end_attributes(m + 256)
+    if !ok { return (0, error) }
+    let _ = Run.assign_job(r64(VPN_JOB), r64(m + 120)) // if this app dies, it goes too
+    let _ = Run.resume(r64(m + 128))
+    let _ = Api.close_handle(r64(m + 128))
+    (r64(m + 120), r32(m + 136))
+}
+/// A pipe: the end to read from and the end to write to. The program gets the end that isn't ours.
+fn new_pipe(ours_is_read: bool) -> (u64, u64) needs { std.Unsafe, Api, Run } {
+    let m = alloc(24)
+    w32(m, 24)
+    w32(m + 16, 1)
+    let r: u64 = 0
+    let w: u64 = 0
+    let ok = Run.pipe(mut r, mut w, m, 0) != 0
+    free(m)
+    if !ok { return (0, 0) }
+    let _ = Run.handle_info(if ours_is_read { r } else { w }, 1, 0)
+    (r, w)
+}
+/// What comes out of a pipe until nobody writes to it any more, or `most` bytes of it.
+fn read_pipe(r: u64, most: u64) -> str needs { std.Unsafe, Api } {
+    let out: Vec<u8> = []
+    let m = alloc(4096)
+    let got: u32 = 0
+    while Api.read_file(r, m, 4096, mut got, 0) != 0 && got > 0 {
+        for i in 0..got.to_u64() { if out.len() < most { out.push(r8(m + i)) } }
+    }
+    free(m)
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Runs a program to its end. Gives its exit code, or -1, and what it printed.
+fn run_tool(exe: str, args: str) -> (i32, str) needs { std.Unsafe, Api, Run } {
+    let p = new_pipe(true)
+    if p.0 == 0 { return (-1, "") }
+    let it = spawn(exe, "\"$exe\" $args", 0, p.1)
+    let _ = Api.close_handle(p.1)
+    let text: str = if it.0 != 0 { read_pipe(p.0, 16000) } else { "" }
+    let _ = Api.close_handle(p.0)
+    if it.0 == 0 { return (-1, text) }
+    let code: u32 = 0xFFFFFFFF
+    let _ = Api.wait(it.0, 30000)
+    let _ = Run.exit_code(it.0, mut code)
+    let _ = Api.close_handle(it.0)
+    (code.to_i32(), text)
+}
+/// One of OpenVPN's programs, or nothing if it isn't installed.
+fn openvpn_tool(name: str) -> str needs { std.Unsafe, Api } {
+    let path = "${folder(PROGRAM_FILES)}\\OpenVPN\\bin\\$name"
+    if exists(path) { path } else { "" }
+}
+
+/// A VPN, as its own thread knows it.
+struct Vpn {
+    slot: u64
+    /// The profile's folder and file name.
+    dir: str
+    name: str
+    config: str
+    adapter: str = ""
+    index: u32 = 0
+    /// Commands for OpenVPN. It can lose some that arrive together, so each waits for the reply to the last one.
+    queue: Vec<str> = []
+    waiting: bool = false
+    /// Under which name Windows keeps the sign-in, and whether it was just used.
+    cred: str = ""
+    cred_used: bool = false
+    was_on: bool = false
+    /// Why it ended.
+    problem: str = ""
+}
+
+// ---- adapters: made for a session, and removed with it ----
+
+fn Vpn.make_adapter(mut v: Vpn) -> bool needs { std.Unsafe, Api, Net, Run } {
+    let tool = openvpn_tool("tapctl.exe")
+    if tool.is_empty() { v.problem = "OpenVPN 2.7 is not installed. Get it from openvpn.net/community, then try again."; return false }
+    v.adapter = "OpenXNode ${v.slot + 1}"
+    // The tap-windows6 kind works with every profile; OpenVPN's faster kind refuses older ciphers.
+    let args = "create --name \"${v.adapter}\" --hwid root\\tap0901"
+    Api.lock(ADAPTERS_LOCK)
+    let r = run_tool(tool, args)
+    if r.0 != 0 { // perhaps one was left behind
+        let _ = run_tool(tool, "delete \"${v.adapter}\"")
+        r = run_tool(tool, args)
+    }
+    Api.unlock(ADAPTERS_LOCK)
+    if r.0 != 0 {
+        let first = r.1.replace("\r", "").split("\n")
+        v.problem = "Could not create a VPN adapter (error ${r.0}). ${if first.is_empty() { "" } else { first[0].clone() }}"
+        return false
+    }
+    let index: u32 = 0
+    for _ in 0..50u64 {
+        let luid: u64 = 0
+        if Net.alias_to_luid(wide(v.adapter), mut luid) == 0 && luid_index(luid, mut index) { break }
+        index = 0
+        Api.sleep(100)
+    }
+    if index == 0 { v.problem = "Windows did not finish setting up the VPN adapter."; return false }
+    v.index = index
+    let row = alloc(168)
+    Net.new_interface(row)
+    w16(row, 2)
+    w32(row + 16, index)
+    if Net.get_interface(row) == 0 { // nothing else is on this link, so skip the wait for address conflicts
+        w32(row + 56, 0)
+        w32(row + 144, 0)
+        let _ = Net.set_interface(row)
+    }
+    free(row)
+    true
+}
+fn luid_index(luid: u64, mut index: u32) -> bool needs { std.Unsafe, Api, Net } {
+    let m = alloc(8)
+    w64(m, luid)
+    let ok = Net.luid_to_index(m, mut index) == 0
+    free(m)
+    ok && index != 0
+}
+fn Vpn.drop_adapter(mut v: Vpn) needs { std.Unsafe, Api, Run } {
+    let tool = openvpn_tool("tapctl.exe")
+    if v.adapter.is_empty() || tool.is_empty() { return }
+    Api.lock(ADAPTERS_LOCK)
+    let _ = run_tool(tool, "delete \"${v.adapter}\"")
+    Api.unlock(ADAPTERS_LOCK)
+    v.adapter = ""
+    v.index = 0
+}
+/// The adapters of ours in tapctl's list: lines of "{GUID}", the name and the kind, with tabs between them.
+fn ours_in(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in list.replace("\r", "").split("\n") {
+        let part = line.split("\t")
+        if part.len() < 2 || !part[0].starts_with("{") || part[0].len() != 38 { continue }
+        if !part[1].starts_with("OpenXNode ") { continue }
+        let number = part[1][10..].clone()
+        let ok = !number.is_empty()
+        for i in 0..number.len() { if !std.text.is_ascii_digit(number.byte(i)) { ok = false } }
+        if ok { out.push(part[0].clone()) }
+    }
+    out
+}
+/// After a crash or power cut: removes the adapters named "OpenXNode <number>", and no others.
+pub fn clean_adapters() needs { std.Unsafe, Api, Run } {
+    let tool = openvpn_tool("tapctl.exe")
+    if tool.is_empty() { return }
+    Api.lock(ADAPTERS_LOCK)
+    let r = run_tool(tool, "list")
+    if r.0 == 0 { for id in ours_in(r.1) { let _ = run_tool(tool, "delete $id") } }
+    Api.unlock(ADAPTERS_LOCK)
+}
+
+// ---- OpenVPN ----
+
+/// Finds "dhcp-option DNS 10.8.0.1" or "dns server 0 address 10.8.0.1" among the server's settings.
+/// Gives the address the way packets have it, or 0.
+fn pushed_dns(line: str) -> u32 {
+    for key in ["dhcp-option DNS ", " address "] {
+        let from: u64 = 0
+        loop {
+            let at = std.text.find_from(line, key, from) ?? line.len()
+            if at >= line.len() { break }
+            from = at + key.len()
+            let end = from
+            while end < line.len() && (std.text.is_ascii_digit(line.byte(end)) || line.byte(end) == '.') { end += 1 }
+            let ip = parse_ip(line[from..end].clone())
+            if ip != 0 { return ip }
+        }
+    }
+    0
+}
+/// "10.8.0.1" the way packets have it, or 0.
+fn parse_ip(s: str) -> u32 {
+    let part = s.split(".")
+    if part.len() != 4 { return 0 }
+    let out: u32 = 0
+    for i in 0..4u64 {
+        if part[i].is_empty() || part[i].len() > 3 { return 0 }
+        let n = std.num.parse_u64(part[i]) ?? 256
+        if n > 255 { return 0 }
+        out = out | n.to_u32() << (i.to_u32() * 8)
+    }
+    out
+}
+
+/// Whether a line of OpenVPN's log says what went wrong, and then without its date.
+fn bad_news(line: str) -> str {
+    for fine in [" Note:", "WARNING", "DEPRECATED", "cannot be used in this context", "Use --help", "Exiting due to fatal"] { if line.contains(fine) { return "" } }
+    let bad = false
+    for word in ["Options warning", "rror", "annot", "ailed", "FATAL"] { if line.contains(word) { bad = true } }
+    if !bad { return "" }
+    if line.len() > 20 && line.byte(4) == '-' && line.byte(13) == ':' { line[20..].clone() } else { line.clone() }
+}
+fn on_log(slot: u64, line: str) needs { std.Unsafe, Api } {
+    if line.contains("PUSH_REPLY") {
+        let dns = pushed_dns(line)
+        if dns != 0 { route_set_dns(slot, dns) }
+    }
+    let news = bad_news(line)
+    if news.is_empty() { return }
+    Api.lock(ENGINE_LOCK)
+    put_text(session(slot) + S_PROBLEM, 399, news)
+    Api.unlock(ENGINE_LOCK)
+}
+@c_fn("session_log_main")
+pub fn session_log_main(slot: u64) -> u32 {
+    provide { std.Unsafe, Api, Net } {
+        let log = r64(session(slot) + S_LOG)
+        let m = alloc(4096)
+        let line: Vec<u8> = []
+        let got: u32 = 0
+        while Api.read_file(log, m, 4096, mut got, 0) != 0 && got > 0 {
+            for i in 0..got.to_u64() {
+                let c = r8(m + i)
+                if c == '\n' { on_log(slot, std.text.from_utf8_lossy(line.view_of())); line.truncate(0) }
+                else if c != '\r' && line.len() < 8191 { line.push(c) }
+            }
+        }
+        free(m)
+    }
+    0
+}
+
+/// Starts OpenVPN. Gives its process, or 0, its number, and the thread that reads its log.
+fn Vpn.spawn_openvpn(mut v: Vpn, port: u16) -> (u64, u32, u64) needs { std.Unsafe, Api, Run } {
+    let exe = openvpn_tool("openvpn.exe")
+    if exe.is_empty() { v.problem = "OpenVPN is not installed. Get it from openvpn.net/community, then try again."; return (0, 0, 0) }
+    let slash = if v.dir.ends_with("\\") { "\\" } else { "" } // keeps "C:\" from escaping the quote
+    // The profile comes in on stdin. Later options win over it: use this session's adapter, ignore the server's
+    // routes and DNS, run no scripts, and add one low-priority route that only sockets on the VPN adapter will use.
+    let line = "\"$exe\" --cd \"${v.dir}$slash\" --config stdin --dev tun --dev-node \"${v.adapter}\" --disable-dco --ip-win32 netsh --route-nopull --pull-filter ignore redirect-gateway --pull-filter ignore block-outside-dns --pull-filter ignore ifconfig-ipv6 --pull-filter ignore route-ipv6 --route 0.0.0.0 0.0.0.0 vpn_gateway 9000 --script-security 1 --auth-retry none --verb 3 --management 127.0.0.1 $port --management-client --management-query-passwords"
+    let inward = new_pipe(false)
+    let out = new_pipe(true)
+    let it: (u64, u32) = if inward.0 != 0 && out.0 != 0 { spawn(exe, line, inward.0, out.1) } else { (0, Api.get_last_error()) }
+    if inward.0 != 0 { let _ = Api.close_handle(inward.0) }
+    if out.1 != 0 { let _ = Api.close_handle(out.1) }
+    let reader: u64 = 0
+    if it.0 != 0 {
+        let s = session(v.slot)
+        Api.lock(ENGINE_LOCK)
+        put_text(s + S_PROBLEM, 399, "")
+        Api.unlock(ENGINE_LOCK)
+        w64(s + S_LOG, out.0)
+        reader = Api.create_thread(0, 0, Run.log_main().raw(), v.slot, 0, 0)
+        let data = std.bytes.of_str(v.config)
+        let at: u64 = 0
+        while at < data.len() {
+            let put: u32 = 0
+            if Api.write_file(inward.1, addr_of(data.view_of()) + at, (data.len() - at).to_u32(), mut put, 0) == 0 || put == 0 { break }
+            at += put.to_u64()
+        }
+        data.truncate_zeroize(0)
+    } else {
+        if out.0 != 0 { let _ = Api.close_handle(out.0) }
+        v.problem = "OpenVPN could not start (error ${it.1})."
+    }
+    if inward.1 != 0 { let _ = Api.close_handle(inward.1) }
+    (it.0, it.1, reader)
+}
+
+fn Vpn.send_next(mut v: Vpn, sock: u64) needs { std.Unsafe, Api, Net } {
+    if v.waiting || v.queue.is_empty() { return }
+    let text = v.queue.remove(0) ?? ""
+    let data = std.bytes.of_str(text)
+    let _ = Net.send(sock, addr_of(data.view_of()), data.len().to_i32(), 0)
+    data.truncate_zeroize(0) // it may be a password
+    std.text.zeroize(mut text)
+    v.waiting = true
+}
+fn Vpn.tell(mut v: Vpn, sock: u64, move text: str) needs { std.Unsafe, Api, Net } {
+    if v.queue.len() < 8 { v.queue.push(move text) }
+    v.send_next(sock)
+}
+fn Vpn.forget_queue(mut v: Vpn) {
+    for i in 0..v.queue.len() { std.text.zeroize(mut v.queue[i]) }
+    v.queue = []
+    v.waiting = false
+}
+/// <what> "<realm>" "<value>", with the value quoted the way OpenVPN reads it.
+fn secret_line(what: str, realm: str, value: str) -> str { "$what \"$realm\" \"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n" }
+
+/// Windows' own sign-in box. It can remember the sign-in in Credential Manager, once it has worked.
+fn Vpn.ask_sign_in(mut v: Vpn, sock: u64, realm: str, password_only: bool) -> bool needs { std.Unsafe, Api, Net, Run } {
+    v.cred = "OpenXNode/${v.name}${if password_only { "/key" } else { "" }}"
+    let m = alloc(4096) // the box's settings, the user name at 1000 and the password at 2200
+    let title = wide("OpenXNode")
+    let text = wide(if password_only { "Password for the private key in ${v.name}" } else { "VPN sign-in for ${v.name}" })
+    w32(m, 40)
+    w64(m + 16, addr_of16(text.view_of()))
+    w64(m + 24, addr_of16(title.view_of()))
+    if password_only { let who = wide("private key"); let _ = Api.copy(m + 1000, addr_of16(who.view_of()), who.len() * 2); keep(who) }
+    let again = r32(session(v.slot) + S_RETRY) != 0
+    let save: i32 = 0
+    let r = Run.sign_in(m, wide(v.cred), 0, 0, m + 1000, 514, m + 2200, 257, mut save, 0x60040 | (if again { 0x81 } else { 0 }) | (if password_only { 0x100000 } else { 0 }))
+    if r == 0 {
+        v.cred_used = true
+        let user = text_at(m + 1000)
+        let pass = text_at(m + 2200)
+        if !password_only { v.tell(sock, secret_line("username", realm, user)) }
+        v.tell(sock, secret_line("password", realm, pass))
+        std.text.zeroize(mut pass)
+    }
+    let _ = Api.fill(m, 0, 4096)
+    free(m)
+    keep(title)
+    keep(text)
+    r == 0
+}
+fn Vpn.sign_in_result(mut v: Vpn, ok: bool) needs { std.Unsafe, Api, Run } {
+    if v.cred_used { let _ = Run.sign_in_worked(wide(v.cred), if ok { 1 } else { 0 }) }
+    v.cred_used = false
+    w32(session(v.slot) + S_RETRY, if ok { 0 } else { 1 })
+}
+
+/// Answers from before may name servers that suit the normal connection.
+fn forget_lookups() needs { std.Unsafe, Api, Run } {
+    let at = alloc(1024)
+    let _ = Api.system_folder(at, 500)
+    let exe = "${text_at(at)}\\ipconfig.exe"
+    free(at)
+    let _ = run_tool(exe, "/flushdns")
+}
+
+/// Windows allows an address on one adapter only.
+fn address_taken(slot: u64, address: u32) -> bool needs { std.Unsafe, Api } {
+    let taken = false
+    Api.lock(ENGINE_LOCK)
+    for i in 0..MAX_VPNS { if i != slot && r32(session(i) + S_ADDRESS) == address { taken = true } }
+    if !taken { w32(session(slot) + S_ADDRESS, address) }
+    Api.unlock(ENGINE_LOCK)
+    taken
+}
+fn Vpn.address_ready(v: Vpn, address: u32) -> bool needs { std.Unsafe, Api, Net } {
+    let row = alloc(80)
+    Net.new_address(row)
+    w32(row + 40, v.index)
+    w16(row, 2)
+    w32(row + 4, address)
+    let ok = Net.get_address(row) == 0 && r32(row + 64) == 4
+    free(row)
+    ok
+}
+/// Waits until Windows has the address and a way out through it, and then lets the apps through.
+/// Gives which step failed, or nothing.
+fn Vpn.connected(v: Vpn, address: u32) -> str needs { std.Unsafe, Api, Net } {
+    let ok = false
+    for _ in 0..80u64 {
+        ok = v.address_ready(address)
+        if ok || stopping(v.slot, 0) { break }
+        Api.sleep(100)
+    }
+    if !ok { return "no address" }
+    let m = alloc(256) // where to (28), the route (104) and the address it would use (28)
+    w16(m, 2)
+    w32(m + 4, 0x08080808)
+    let row = m + 64
+    let r: u32 = 1
+    for i in 0..50u64 {
+        r = Net.best_route(0, v.index, 0, m, 0, row, m + 200)
+        if r == 0 { break }
+        if i == 20 { // the server gave no usable gateway: send straight into the adapter instead
+            Net.new_route(row)
+            w32(row + 8, v.index)
+            w16(row + 12, 2)
+            w16(row + 44, 2)
+            w32(row + 84, 9000)
+            w32(row + 88, 3)
+            let _ = Net.add_route(row) // goes away with the adapter
+        }
+        Api.sleep(100)
+    }
+    free(m)
+    if r != 0 { return "no route, error $r" }
+    route_set_vpn(v.slot, address, v.index)
+    ""
+}
+
+/// One line from OpenVPN. Returns false when the session cannot go on.
+fn Vpn.on_line(mut v: Vpn, sock: u64, line: str) -> bool needs { std.Unsafe, Api, Net, Run, Log } {
+    if line.starts_with("SUCCESS:") || line.starts_with("ERROR:") {
+        v.waiting = false
+        v.send_next(sock)
+        return true
+    }
+    if line.starts_with(">PASSWORD:") {
+        let part = line.split("'")
+        if part.len() < 3 { return true }
+        if line.contains("Verification Failed") {
+            v.sign_in_result(false)
+            v.problem = "The VPN server rejected the username or password."
+            return false
+        }
+        if !v.ask_sign_in(sock, part[1].clone(), !part[2].contains("username")) { v.problem = "Sign-in was cancelled."; return false }
+        return true
+    }
+    if line.starts_with(">FATAL:") { v.problem = "OpenVPN: ${line[7..]}"; return false }
+    if !line.starts_with(">STATE:") { return true }
+    // time, state, detail, VPN address, ...
+    let f = line[7..].clone().split(",")
+    if f.len() < 2 { return true }
+    let state = f[1].clone()
+    let ip: str = if f.len() > 3 { f[3].clone() } else { "" }
+    let address = parse_ip(ip)
+    if address != 0 && (state == "ASSIGN_IP" || state == "CONNECTED") && address_taken(v.slot, address) {
+        v.problem = "This server gave the address $ip, which another line is using. Connect again to get a different one."
+        return false
+    }
+    if state == "CONNECTED" {
+        v.sign_in_result(true)
+        let why = v.connected(address)
+        if !why.is_empty() { v.problem = "The VPN connected, but Windows did not set up its adapter ($why)."; return false }
+        v.was_on = true
+        forget_lookups()
+        say(v.slot, ST_ON, "VPN address $ip${if lookups_watched() { "" } else { ". Site lookups still use your normal connection" }}")
+    } else if state == "RECONNECTING" || state == "EXITING" {
+        route_set_vpn(v.slot, 0, 0)
+        if v.was_on && state == "RECONNECTING" { say(v.slot, ST_RECONNECTING, "Connection lost. Its apps are paused until it is back.") }
+    } else if !v.was_on {
+        let doing = match state { "WAIT" => "Waiting for the server", "AUTH" => "Signing in", "GET_CONFIG" => "Getting settings", "ASSIGN_IP" => "Setting up the adapter", "RESOLVE" => "Finding the server", "TCP_CONNECT" => "Reaching the server", _ => "" }
+        if !doing.is_empty() { say(v.slot, ST_CONNECTING, doing) }
+    }
+    true
+}
+
+fn readable(sock: u64, ms: i32) -> bool needs { std.Unsafe, Api, Net } {
+    let m = alloc(16)
+    w64(m, sock)
+    w16(m + 8, 0x300)
+    let ok = Net.poll(m, 1, ms) > 0
+    free(m)
+    ok
+}
+
+/// Runs OpenVPN until it ends, fails or is told to stop.
+fn Vpn.run(mut v: Vpn) needs { std.Unsafe, Api, Net, Run, Log } {
+    let me = alloc(64)
+    defer free(me)
+    w16(me, 2)
+    w32(me + 4, 0x0100007F)
+    let len: i32 = 16
+    let door = Net.socket(2, 1, 6)
+    if door == INVALID { v.problem = "Could not open a local control connection."; return }
+    defer { let _ = Net.close(door) }
+    if Net.bind(door, me, 16) != 0 || Net.listen(door, 1) != 0 || Net.name(door, me, mut len) != 0 { v.problem = "Could not open a local control connection."; return }
+    let port = std.u16.swap_bytes(r16(me + 2))
+    let it = v.spawn_openvpn(port)
+    if it.0 == 0 { return }
+    vpn_pid(v.slot, it.1)
+
+    let sock = INVALID
+    let end = Api.tick() + 20000
+    while sock == INVALID && Api.tick() < end && !stopping(v.slot, 0) && Api.wait(it.0, 0) == TIMED_OUT {
+        if !readable(door, 200) { continue }
+        len = 16
+        sock = Net.accept(door, me + 32, mut len)
+        // Only this session's OpenVPN may control it.
+        if sock != INVALID && tcp_owner(2, std.u16.swap_bytes(r16(me + 34)), 0x0100007F, port) != it.1 { let _ = Net.close(sock); sock = INVALID }
+    }
+    if sock != INVALID {
+        let chunk = alloc(2048)
+        let line: Vec<u8> = []
+        let ok = true
+        v.tell(sock, "state on\n") // its earlier states are only progress text, so missing them is fine
+        while ok && !stopping(v.slot, 0) {
+            if !readable(sock, 200) { if Api.wait(it.0, 0) != TIMED_OUT { break }; continue }
+            let got = Net.recv(sock, chunk, 2048, 0)
+            if got <= 0 { break }
+            for i in 0..got.to_u64() {
+                let c = r8(chunk + i)
+                if c == '\n' {
+                    if ok { ok = v.on_line(sock, std.text.from_utf8_lossy(line.view_of())) }
+                    line.truncate(0)
+                } else if c != '\r' && line.len() < 4095 { line.push(c) }
+            }
+        }
+        free(chunk)
+        route_set_vpn(v.slot, 0, 0)
+        v.forget_queue()
+        v.tell(sock, "signal SIGTERM\n")
+        v.forget_queue()
+    }
+    if Api.wait(it.0, 6000) == TIMED_OUT { let _ = Run.terminate(it.0, 1); let _ = Api.wait(it.0, 3000) }
+    if it.2 != 0 { let _ = Api.wait(it.2, 3000); let _ = Api.close_handle(it.2) }
+    let _ = Api.close_handle(r64(session(v.slot) + S_LOG))
+    let _ = Api.close_handle(it.0)
+    if v.problem.is_empty() {
+        Api.lock(ENGINE_LOCK)
+        let printed = get_text(session(v.slot) + S_PROBLEM)
+        Api.unlock(ENGINE_LOCK)
+        v.problem = if printed.is_empty() { "OpenVPN stopped unexpectedly." } else { "OpenVPN stopped: $printed." }
+    }
+    vpn_pid(v.slot, 0)
+    if sock != INVALID { let _ = Net.close(sock) }
+}
+
+@c_fn("session_main")
+pub fn session_main(slot: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, Net, Run, Log, Divert, Setup } {
+        let s = session(slot)
+        let path = get_text(s + S_PATH)
+        let config: Vec<u8> = []
+        for i in 0..r64(s + S_CONFIG_LEN) { config.push(r8(r64(s + S_CONFIG) + i)) }
+        let _ = Api.fill(r64(s + S_CONFIG), 0, r64(s + S_CONFIG_LEN)) // it may hold keys
+        free(r64(s + S_CONFIG))
+        w64(s + S_CONFIG, 0)
+        let cut = path.rfind("\\") ?? 0
+        let v = Vpn {
+            slot
+            dir: if cut == 2 { path[0..3].clone() } else { path[0..cut].clone() } // keep the slash in "C:\"
+            name: path[cut + 1..].clone()
+            config: std.text.from_utf8_lossy(config.view_of())
+        }
+        v.problem = route_join(slot)
+        if v.problem.is_empty() { // its apps are blocked from here until the VPN is up
+            say(slot, ST_CONNECTING, "Making an adapter")
+            if v.make_adapter() && !stopping(slot, 0) { v.run() }
+            Api.lock(ENGINE_LOCK)
+            w32(s + S_ADDRESS, 0)
+            Api.unlock(ENGINE_LOCK)
+            if v.was_on && !stopping(slot, 0) { // keep its apps blocked rather than letting them slip onto the normal connection
+                say(slot, ST_LOST, "${v.problem} Its apps stay blocked until you turn it off.")
+                let _ = stopping(slot, INFINITE)
+            }
+            vpn_apps(slot, "")
+            route_leave(slot)
+            v.drop_adapter()
+        }
+        vpn_apps(slot, "")
+        forget_table()
+        std.text.zeroize(mut v.config)
+        config.truncate_zeroize(0)
+        if stopping(slot, 0) { say(slot, ST_OFF, "") } else { say(slot, ST_ERROR, v.problem) }
+    } }
+    0
+}

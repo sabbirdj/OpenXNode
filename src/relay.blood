@@ -1,0 +1,291 @@
+/// The relay: takes the connections of chosen apps, makes the same ones through their VPN, and copies bytes both
+/// ways. Answers to datagrams go back to their apps here too. One thread does it all.
+namespace openxnode.win
+
+const BUF: u64 = 32768
+const MOST_CONNS: u64 = 4096
+const MOST_WATCHED: u64 = 12290
+
+const POLL_IN: u32 = 0x300
+const POLL_OUT: u32 = 0x10
+const POLL_ERR: u32 = 1
+const POLL_HUP: u32 = 2
+const POLL_BAD: u32 = 4
+const WOULD_BLOCK: i32 = 10035
+
+// A connection has two sides: 0 is the app, 1 the server. Its two sockets (8 each); whether the server's side is
+// still connecting (4); for each side, whether it has finished and whether the other was told (4 each); broken;
+// the flow it belongs to: address, generation (4 each), port (2); VPN, epoch, whose it is (4 each). Then for each
+// side where its waiting bytes begin and how many there are (8 each), and then room for them.
+const C_CONNECTING: u64 = 16
+const C_EOF: u64 = 20
+const C_TOLD: u64 = 28
+const C_DEAD: u64 = 36
+const C_ADDRESS: u64 = 40
+const C_GEN: u64 = 44
+const C_PORT: u64 = 48
+const C_SLOT: u64 = 52
+const C_EPOCH: u64 = 56
+const C_PID: u64 = 60
+const C_WAITING: u64 = 64
+const C_DATA: u64 = 96
+
+fn conn_socket(c: u64, side: u64) -> u64 needs { std.Unsafe } { r64(c + side * 8) }
+fn waiting(c: u64, side: u64) -> u64 needs { std.Unsafe } { r64(c + C_WAITING + side * 16 + 8) }
+
+fn hang_up(s: u64, rude: bool) needs { std.Unsafe, Api, Net } {
+    if s == INVALID { return }
+    if rude { // the other end hears at once that it is over
+        let m = alloc(8)
+        w16(m, 1)
+        let _ = Net.set_option(s, 0xFFFF, 0x80, m, 4)
+        free(m)
+    }
+    let _ = Net.close(s)
+}
+fn drop_conn(c: u64, rude: bool) needs { std.Unsafe, Api, Net } {
+    hang_up(conn_socket(c, 0), rude)
+    hang_up(conn_socket(c, 1), rude)
+    Api.lock(FLOW_LOCK)
+    let f = find_flow(r32(c + C_ADDRESS), r16(c + C_PORT))
+    if f != 0 { if r32(f + F_GEN) == r32(c + C_GEN) { w64(f + F_DEAD, Api.tick()) } }
+    Api.unlock(FLOW_LOCK)
+    free(c)
+}
+
+/// A chosen app has connected, and doesn't know that it is to the relay.
+fn accept_one() needs { std.Unsafe, Api, Net } {
+    let m = alloc(64) // who it is, then where to, then "yes"
+    defer free(m)
+    let len: i32 = 16
+    let a = Net.accept(r64(LISTENER) - 1, m, mut len)
+    if a == INVALID { return }
+    let from = r32(m + 4)
+    let to_port: u16 = 0
+    let via: u32 = 0
+    let c = if r64(CONN_COUNT) < MOST_CONNS { alloc(C_DATA + 2 * BUF) } else { 0 }
+    if c != 0 {
+        Api.lock(FLOW_LOCK)
+        let f = find_flow(from, net16(m + 2))
+        if f != 0 && r32(f + F_ACCEPTED) == 0 && r64(f + F_DEAD) == 0 {
+            w32(f + F_ACCEPTED, 1)
+            to_port = r16(f + F_TO_PORT)
+            via = r32(f + F_VIA)
+            w32(c + C_GEN, r32(f + F_GEN))
+            w32(c + C_ADDRESS, r32(f + F_ADDRESS))
+            w16(c + C_PORT, r16(f + F_PORT))
+            w32(c + C_SLOT, r32(f + F_SLOT))
+            w32(c + C_PID, r32(f + F_PID))
+            w32(c + C_EPOCH, r32(vpn(r32(f + F_SLOT).to_i32()) + V_EPOCH))
+        }
+        Api.unlock(FLOW_LOCK)
+    }
+    if to_port == 0 { hang_up(a, true); free(c); return }
+    let b = Net.socket(2, 1, 6)
+    w64(c, a)
+    w64(c + 8, b)
+    w32(c + C_CONNECTING, 1)
+    w16(m + 16, 2)
+    put_net16(m + 18, to_port)
+    w32(m + 20, if via != 0 { via } else { from })
+    w32(m + 40, 1)
+    let _ = no_waiting(a)
+    let _ = Net.set_option(a, 6, 1, m + 40, 4)
+    if b == INVALID { drop_conn(c, true); return }
+    if !bind_to_vpn(b, r32(c + C_SLOT).to_i32()) || !no_waiting(b) { drop_conn(c, true); return }
+    let _ = Net.set_option(b, 6, 1, m + 40, 4)
+    if Net.connect(b, m + 16, 16) != 0 { if Net.error() != WOULD_BLOCK { drop_conn(c, true); return } }
+    w64(CONNS + r64(CONN_COUNT) * 8, c)
+    w64(CONN_COUNT, r64(CONN_COUNT) + 1)
+}
+
+/// Reads what a side has sent. It waits in that side's room until the other side takes it.
+fn conn_read(c: u64, side: u64) needs { std.Unsafe, Api, Net } {
+    let w = c + C_WAITING + side * 16
+    let data = c + C_DATA + side * BUF
+    let at = r64(w)
+    let len = r64(w + 8)
+    if len == 0 { at = 0 } else if at + len == BUF { let _ = Api.copy(data, data + at, len); at = 0 }
+    w64(w, at)
+    let room = BUF - at - len
+    if room == 0 { return }
+    let n = Net.recv(conn_socket(c, side), data + at + len, room.to_i32(), 0)
+    if n > 0 { w64(w + 8, len + n.to_u64()); add64(vpn(r32(c + C_SLOT).to_i32()) + V_BYTES, n.to_u64()) }
+    else if n == 0 { w32(c + C_EOF + side * 4, 1) }
+    else if Net.error() != WOULD_BLOCK { w32(c + C_DEAD, 1) }
+}
+/// Gives a side what waits for it.
+fn conn_write(c: u64, side: u64) needs { std.Unsafe, Net } {
+    let w = c + C_WAITING + (1 - side) * 16
+    let len = r64(w + 8)
+    if len == 0 { return }
+    let n = Net.send(conn_socket(c, side), c + C_DATA + (1 - side) * BUF + r64(w), len.to_i32(), 0)
+    if n > 0 { w64(w, r64(w) + n.to_u64()); w64(w + 8, len - n.to_u64()) }
+    else if Net.error() != WOULD_BLOCK { w32(c + C_DEAD, 1) }
+}
+/// What a side is waited for: something to read, room to write, or nothing.
+fn conn_wants(c: u64, side: u64) -> u32 needs { std.Unsafe } {
+    if side == 1 && r32(c + C_CONNECTING) != 0 { return POLL_OUT }
+    let read = r32(c + C_EOF + side * 4) == 0 && waiting(c, side) < BUF
+    (if read { POLL_IN } else { 0 }) | (if waiting(c, 1 - side) > 0 { POLL_OUT } else { 0 })
+}
+fn conn_event(c: u64, side: u64, what: u32) needs { std.Unsafe, Api, Net } {
+    if r32(c + C_DEAD) != 0 { return }
+    if side == 1 && r32(c + C_CONNECTING) != 0 {
+        if what & (POLL_ERR | POLL_HUP | POLL_BAD) != 0 { w32(c + C_DEAD, 1); return }
+        if what & POLL_OUT != 0 { w32(c + C_CONNECTING, 0) }
+    }
+    if what & (POLL_IN | POLL_HUP | POLL_ERR) != 0 && r32(c + C_EOF + side * 4) == 0 { conn_read(c, side) }
+    if r32(c + C_CONNECTING) != 0 { return }
+    conn_write(c, 1 - side)
+    if what & POLL_OUT != 0 { conn_write(c, side) }
+    for k in 0..2u64 { // a side that has finished, once everything it sent has gone out
+        if r32(c + C_EOF + k * 4) != 0 && waiting(c, k) == 0 && r32(c + C_TOLD + k * 4) == 0 {
+            let _ = Net.shutdown(conn_socket(c, 1 - k), 1)
+            w32(c + C_TOLD + k * 4, 1)
+        }
+    }
+}
+
+/// Hands answers that came in on a VPN socket back to its app.
+fn udp_reply(a: u64) needs { std.Unsafe, Api, Net, Divert } {
+    let v6 = r32(a + A_V6) != 0
+    let v = vpn(r32(a + A_SLOT).to_i32())
+    let head = (if v6 { IP6 } else { IP4 }) + UDP
+    let from = REPLY + 0x10100
+    for _ in 0..64u64 {
+        let len: i32 = 16
+        let got = Net.recv_from(r64(a + A_SOCKET), REPLY + head, (65535 - head).to_i32(), 0, from, mut len)
+        if got < 0 { return }
+        let n = got.to_u64()
+        if r32(a + A_DNS) != 0 {
+            if r32(from + 4) != r32(a + A_SERVER) || r16(from + 2) != 0x3500 || n < 12 { continue }
+            if r8(REPLY + head + 2) & 2 != 0 { w32(DNS_TCP_SLOT, r32(a + A_SLOT)); w64(DNS_TCP_UNTIL, Api.tick() + 5000) } // cut short: Windows asks again over TCP
+            w32(v + V_DNS_WAITING, 0)
+            if v6 {
+                ip6_head(REPLY, UDP + n, 17, a + A_THEM, a + A_ME)
+                let u = REPLY + IP6
+                put_net16(u, 53)
+                put_net16(u + 2, r16(a + A_PORT))
+                put_net16(u + 4, (UDP + n).to_u16())
+                w16(u + 6, 0)
+                deliver(REPLY, (head + n).to_u32(), r32(a + A_INDEX), r32(a + A_SUB), true)
+                continue
+            }
+            w32(from + 4, r32(a + A_THEM))
+            w32(a + A_ADDRESS, r32(a + A_ME))
+        }
+        w64(a + A_SEEN, Api.tick())
+        ip4_head(REPLY, head + n, 17, r32(from + 4), r32(a + A_ADDRESS))
+        let u = REPLY + IP4
+        w16(u, r16(from + 2))
+        put_net16(u + 2, r16(a + A_PORT))
+        put_net16(u + 4, (UDP + n).to_u16())
+        w16(u + 6, 0)
+        deliver(REPLY, (head + n).to_u32(), r32(a + A_INDEX), r32(a + A_SUB), false)
+        add64(v + V_BYTES, n)
+    }
+}
+/// Closes VPN sockets that nobody uses any more, or whose VPN has changed. `all`: every one.
+fn sweep_assocs(all: bool) needs { std.Unsafe, Api, Net } {
+    let now = Api.tick()
+    Api.lock(ASSOC_LOCK)
+    let link = ASSOCS
+    while r64(link) != 0 {
+        let a = r64(link)
+        let most: u64 = if r32(a + A_DNS) != 0 { 15000 } else { 120000 }
+        if all || r32(a + A_EPOCH) != r32(vpn(r32(a + A_SLOT).to_i32()) + V_EPOCH) || age(now, r64(a + A_SEEN)) > most {
+            w64(link, r64(a))
+            let _ = Net.close(r64(a + A_SOCKET))
+            free(a)
+        } else { link = a }
+    }
+    Api.unlock(ASSOC_LOCK)
+}
+
+/// Takes the connection at a place in the list off it. The last one moves there.
+fn take_conn(i: u64) -> u64 needs { std.Unsafe } {
+    let c = r64(CONNS + i * 8)
+    let last = r64(CONN_COUNT) - 1
+    w64(CONNS + i * 8, r64(CONNS + last * 8))
+    w64(CONN_COUNT, last)
+    c
+}
+
+const WHO_WAKE: u64 = 0
+const WHO_LISTEN: u64 = 1
+const WHO_UDP: u64 = 2
+const WHO_CONN: u64 = 3 // and 4 for the server's side
+
+fn watch(n: u64, s: u64, what: u32, who: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let f = FDS + n * 16
+    w64(f, s)
+    w32(f + 8, what) // and nothing has happened yet
+    w64(WHO + n * 16, who)
+    w64(WHO + n * 16 + 8, at)
+    n + 1
+}
+
+@c_fn("relay_main")
+pub fn relay_main(unused: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, Net, Divert } {
+        let seen = r32(CHANGES)
+        let swept = Api.tick()
+        let junk = alloc(64)
+        while r32(ROUTE_RUNNING) != 0 {
+            if seen != r32(CHANGES) { // a VPN's address changed or went away: nothing may outlive it
+                seen = r32(CHANGES)
+                let moved = r32(MOVED) != 0
+                w32(MOVED, 0)
+                let i: u64 = 0
+                while i < r64(CONN_COUNT) {
+                    let c = r64(CONNS + i * 8)
+                    let slot = r32(c + C_SLOT).to_i32()
+                    let gone = r32(c + C_EPOCH) != r32(vpn(slot) + V_EPOCH)
+                    if !gone && moved { gone = vpn_of(r32(c + C_PID)) != slot }
+                    if gone { drop_conn(take_conn(i), true) } else { i += 1 }
+                }
+                sweep_assocs(false)
+            }
+            let n = watch(0, r64(WAKE_RX) - 1, POLL_IN, WHO_WAKE, 0)
+            n = watch(n, r64(LISTENER) - 1, POLL_IN, WHO_LISTEN, 0)
+            Api.lock_shared(ASSOC_LOCK)
+            let a = r64(ASSOCS)
+            while a != 0 && n < 4098 { n = watch(n, r64(a + A_SOCKET), POLL_IN, WHO_UDP, a); a = r64(a) }
+            Api.unlock_shared(ASSOC_LOCK)
+            for i in 0..r64(CONN_COUNT) {
+                let c = r64(CONNS + i * 8)
+                for side in 0..2u64 {
+                    let what = conn_wants(c, side)
+                    if what != 0 && n < MOST_WATCHED { n = watch(n, conn_socket(c, side), what, WHO_CONN + side, c) }
+                }
+            }
+            let got = Net.poll(FDS, n.to_u32(), 1000)
+            if r32(ROUTE_RUNNING) == 0 { break }
+            if got > 0 {
+                for i in 0..n {
+                    let what = r16(FDS + i * 16 + 10).to_u32()
+                    if what == 0 { continue }
+                    let who = r64(WHO + i * 16)
+                    let at = r64(WHO + i * 16 + 8)
+                    if who == WHO_WAKE { while Net.recv(r64(WAKE_RX) - 1, junk, 64, 0) > 0 {} }
+                    else if who == WHO_LISTEN { accept_one() }
+                    else if who == WHO_UDP { udp_reply(at) } // only this thread closes them
+                    else { conn_event(at, who - WHO_CONN, what) }
+                }
+            }
+            let i: u64 = 0
+            while i < r64(CONN_COUNT) {
+                let c = r64(CONNS + i * 8)
+                let dead = r32(c + C_DEAD) != 0
+                let done = r32(c + C_EOF) != 0 && r32(c + C_EOF + 4) != 0 && waiting(c, 0) == 0 && waiting(c, 1) == 0
+                if dead || done { drop_conn(take_conn(i), dead) } else { i += 1 }
+            }
+            if age(Api.tick(), swept) > 10000 { swept = Api.tick(); sweep_assocs(false); sweep_flows(false) }
+        }
+        while r64(CONN_COUNT) > 0 { drop_conn(take_conn(0), true) }
+        sweep_assocs(true)
+        free(junk)
+    } }
+    0
+}

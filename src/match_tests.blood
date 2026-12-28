@@ -1,0 +1,36 @@
+namespace openxnode.win
+
+fn same(a: str, b: str) -> bool needs { std.Unsafe, Api } {
+    let x = wide(a)
+    let y = wide(b)
+    let r = same_path(addr_of16(x.view_of()), wide_len(addr_of16(x.view_of())), addr_of16(y.view_of()), false)
+    keep(x)
+    keep(y)
+    r
+}
+
+test "an app is known by its path, also after it updates itself" {
+    provide { std.Unsafe, Api } {
+        assert same("C:\\A\\x.exe", "c:\\a\\X.EXE")
+        assert !same("C:\\A\\x.exe", "C:\\B\\x.exe")
+        assert !same("C:\\A\\x.exe", "C:\\A\\x.exe2")
+        assert !same("C:\\A\\x.exe2", "C:\\A\\x.exe")
+        assert same("C:\\D\\app-1.0.9\\D.exe", "C:\\D\\app-1.0.10\\D.exe")
+        assert !same("C:\\D\\app-1.0.9\\D.exe", "C:\\D\\app-1.0.10\\E.exe")
+        assert !same("C:\\D\\app-store\\D.exe", "C:\\D\\app-other\\D.exe")
+        assert same("C:\\P\\WindowsApps\\X_1.2.12.0_x64__abc\\X.exe", "C:\\P\\WindowsApps\\X_1.10.0.0_x64__abc\\X.exe")
+        assert !same("C:\\P\\WindowsApps\\X_1.2.12.0_x64__abc\\X.exe", "C:\\P\\WindowsApps\\X_1.2.12.0_x64__evil\\X.exe")
+        assert !same("C:\\P\\X_1\\X.exe", "C:\\P\\X_2\\X.exe")
+        assert same("C:\\\u{c4}\u{d6}\\x.exe", "C:\\\u{e4}\u{f6}\\x.exe")
+    }
+}
+
+test "a program never routes itself, and a chosen one is found" {
+    provide { std.Unsafe, Api } {
+        ready()
+        vpn_apps(3, my_path())
+        assert vpn_of(Api.my_pid()) == NO_VPN
+        assert vpn_of(0) == NO_VPN && vpn_of(4) == NO_VPN
+        vpn_apps(3, "")
+    }
+}

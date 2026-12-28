@@ -1,0 +1,934 @@
+/// The window: its messages, the drawing, and the tray icon. The app, xnode.exe and Setup all use it.
+///
+/// It is drawn with GDI and GDI+, which need no graphics driver (that alone costs about 90 MB). The window has a
+/// thread of its own, so it can be moved or resized while the program draws.
+///
+/// Nodes are drawn once into a "card" and then only copied, so a frame of moving wires is cheap. Sizes are in
+/// 96-dpi units, moved and zoomed by `wn_view`; this file scales them to the screen.
+namespace openxnode.win
+
+pub shareable extern service Ui {
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn load_icon(module: u64, name: u64) -> u64 = "LoadIconW"
+    fn load_cursor(module: u64, name: u64) -> u64 = "LoadCursorW"
+    fn load_image(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn register(class: u64) -> u16 = "RegisterClassW"
+    fn create(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, arg: u64) -> u64 = "CreateWindowExW"
+    fn destroy(w: u64) -> i32 = "DestroyWindow"
+    fn default(w: u64, m: u32, a: u64, b: i64) -> i64 = "DefWindowProcW"
+    fn call_proc(proc: u64, w: u64, m: u32, a: u64, b: i64) -> i64 = "CallWindowProcW"
+    fn set_long(w: u64, what: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn get_message(at: u64, w: u64, from: u32, to: u32) -> i32 = "GetMessageW"
+    fn translate(at: u64) -> i32 = "TranslateMessage"
+    fn dispatch(at: u64) -> i64 = "DispatchMessageW"
+    fn send(w: u64, m: u32, a: u64, b: u64) -> i64 = "SendMessageW"
+    fn show(w: u64, how: i32) -> i32 = "ShowWindow"
+    fn front(w: u64) -> i32 = "SetForegroundWindow"
+    fn get_front() -> u64 = "GetForegroundWindow"
+    fn focus(w: u64) -> u64 = "SetFocus"
+    fn capture(w: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn track(at: u64) -> i32 = "TrackMouseEvent"
+    fn set_cursor(c: u64) -> u64 = "SetCursor"
+    fn to_client(w: u64, point: u64) -> i32 = "ScreenToClient"
+    fn key_state(key: i32) -> i16 = "GetKeyState"
+    fn client(w: u64, rect: u64) -> i32 = "GetClientRect"
+    fn move_to(w: u64, after: u64, x: i32, y: i32, wide: i32, high: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn window_text(w: u64, to: u64, cap: i32) -> i32 = "GetWindowTextW"
+    fn minimized(w: u64) -> i32 = "IsIconic"
+    fn maximized(w: u64) -> i32 = "IsZoomed"
+    fn invalidate(w: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn update(w: u64) -> i32 = "UpdateWindow"
+    fn begin_paint(w: u64, at: u64) -> u64 = "BeginPaint"
+    fn end_paint(w: u64, at: u64) -> i32 = "EndPaint"
+    fn thread_dpi(context: i64) -> i64 = "SetThreadDpiAwarenessContext"
+    fn system_dpi() -> u32 = "GetDpiForSystem"
+    fn window_dpi(w: u64) -> u32 = "GetDpiForWindow"
+    fn frame_for(rect: u64, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi"
+    fn metric(what: i32) -> i32 = "GetSystemMetrics"
+    fn system_setting(what: u32, arg: u32, out: u64, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn set_dwm(w: u64, what: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn allow_message(w: u64, m: u32, how: u32, out: u64) -> i32 = "ChangeWindowMessageFilterEx"
+    fn new_menu() -> u64 = "CreatePopupMenu"
+    fn add_item(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn default_item(menu: u64, id: u32, by_place: u32) -> i32 = "SetMenuDefaultItem"
+    fn show_menu(menu: u64, flags: u32, x: i32, y: i32, zero: i32, w: u64, rect: u64) -> i32 = "TrackPopupMenu"
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn tray(what: u32, at: u64) -> i32 = "Shell_NotifyIconW"
+    fn program_icon(@ptr path: [u16], index: i32, flags: u32, mut large: u64, small: u64, size: u32) -> i32 = "SHDefExtractIconW"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn draw_text(dc: u64, text: u64, n: i32, rect: u64, how: u32) -> i32 = "DrawTextW"
+    fn fill_rect(dc: u64, rect: u64, brush: u64) -> i32 = "FillRect"
+    fn get_dc(w: u64) -> u64 = "GetDC"
+    fn drop_dc(w: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn new_timer(security: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW"
+    fn set_timer(timer: u64, due: u64, period: i32, done: u64, arg: u64, wake: i32) -> i32 = "SetWaitableTimer"
+    fn wait_any(count: u32, handles: u64, all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    fn counter(mut t: u64) -> i32 = "QueryPerformanceCounter"
+    fn counter_speed(mut f: u64) -> i32 = "QueryPerformanceFrequency"
+    @c_symbol("window_proc") fn window_proc() -> std.ffi.CFn<u64>
+    @c_symbol("window_edit_proc") fn edit_proc() -> std.ffi.CFn<u64>
+    @c_symbol("window_main") fn window_main() -> std.ffi.CFn<u64>
+}
+pub shareable extern service Gdi {
+    fn font(h: i32, w: i32, slant: i32, turn: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr name: [u16]) -> u64 = "CreateFontW"
+    fn solid(color: u32) -> u64 = "CreateSolidBrush"
+    fn pattern(bitmap: u64) -> u64 = "CreatePatternBrush"
+    fn drop(object: u64) -> i32 = "DeleteObject"
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn stock(what: i32) -> u64 = "GetStockObject"
+    fn new_dc(like: u64) -> u64 = "CreateCompatibleDC"
+    fn drop_dc(dc: u64) -> i32 = "DeleteDC"
+    fn new_bitmap(like: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap"
+    fn plain_bitmap(w: i32, h: i32, planes: u32, bits: u32, data: u64) -> u64 = "CreateBitmap"
+    fn copy(to: u64, x: i32, y: i32, w: i32, h: i32, from: u64, fx: i32, fy: i32, how: u32) -> i32 = "BitBlt"
+    fn blend(to: u64, x: i32, y: i32, w: i32, h: i32, from: u64, fx: i32, fy: i32, fw: i32, fh: i32, how: u32) -> i32 = "AlphaBlend"
+    fn brush_color(dc: u64, color: u32) -> u32 = "SetDCBrushColor"
+    fn text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn back_color(dc: u64, color: u32) -> u32 = "SetBkColor"
+    fn back_mode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn brush_origin(dc: u64, x: i32, y: i32, old: u64) -> i32 = "SetBrushOrgEx"
+    fn round_region(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> u64 = "CreateRoundRectRgn"
+    fn clip(dc: u64, shape: u64) -> i32 = "SelectClipRgn"
+}
+/// GDI+: smooth edges.
+pub shareable extern service Smooth {
+    fn start(mut token: u64, how: u64, out: u64) -> i32 = "GdiplusStartup"
+    fn from_dc(dc: u64, mut g: u64) -> i32 = "GdipCreateFromHDC"
+    fn drop(g: u64) -> i32 = "GdipDeleteGraphics"
+    fn smoothing(g: u64, how: i32) -> i32 = "GdipSetSmoothingMode"
+    fn pixel_offset(g: u64, how: i32) -> i32 = "GdipSetPixelOffsetMode"
+    fn flush(g: u64, how: i32) -> i32 = "GdipFlush"
+    fn new_brush(color: u32, mut b: u64) -> i32 = "GdipCreateSolidFill"
+    fn drop_brush(b: u64) -> i32 = "GdipDeleteBrush"
+    fn new_pen(color: u32, width: f32, unit: i32, mut p: u64) -> i32 = "GdipCreatePen1"
+    fn pen_dashes(p: u64, at: u64, n: i32) -> i32 = "GdipSetPenDashArray"
+    fn pen_dash_from(p: u64, at: f32) -> i32 = "GdipSetPenDashOffset"
+    fn pen_caps(p: u64, start: i32, end: i32, dash: i32) -> i32 = "GdipSetPenLineCap197819"
+    fn drop_pen(p: u64) -> i32 = "GdipDeletePen"
+    fn new_path(mode: i32, mut p: u64) -> i32 = "GdipCreatePath"
+    fn drop_path(p: u64) -> i32 = "GdipDeletePath"
+    fn arc(p: u64, x: f32, y: f32, w: f32, h: f32, from: f32, sweep: f32) -> i32 = "GdipAddPathArc"
+    fn close(p: u64) -> i32 = "GdipClosePathFigure"
+    fn fill_path(g: u64, b: u64, p: u64) -> i32 = "GdipFillPath"
+    fn draw_path(g: u64, pen: u64, p: u64) -> i32 = "GdipDrawPath"
+    fn curve(g: u64, pen: u64, at: u64, n: i32) -> i32 = "GdipDrawCurve"
+    fn ellipse(g: u64, b: u64, x: f32, y: f32, w: f32, h: f32) -> i32 = "GdipFillEllipse"
+}
+
+/// What happened in the window. The same as the app's `Event`.
+@repr(C) @derive(Copy)
+pub struct Happened { kind: i32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, amount: i32 = 0 }
+const H_CLOSE: i32 = 1
+const H_SIZE: i32 = 2
+const H_DOWN: i32 = 3
+const H_MOVE: i32 = 4
+const H_UP: i32 = 5
+const H_WHEEL: i32 = 6
+const H_TICK: i32 = 7
+const H_EDITED: i32 = 8
+const H_LEAVE: i32 = 9
+const H_RIGHT: i32 = 10
+const H_DOUBLE: i32 = 11
+const H_KEY: i32 = 12
+const H_ZOOM: i32 = 13
+const H_TRAY: i32 = 14
+
+const ASK_EDIT: u32 = 0x8002
+const FROM_TRAY: u32 = 0x8003
+
+// What is where in this file's part of the shared memory.
+const W_LOCK: u64 = WINDOW // guards the queue, the picture and the edited text
+const W_MAIN: u64 = WINDOW + 0x08
+const W_EDIT: u64 = WINDOW + 0x10
+const W_EDIT_PROC: u64 = WINDOW + 0x18
+const W_SCALE: u64 = WINDOW + 0x20
+const W_ARRIVED: u64 = WINDOW + 0x28
+const W_TIMER: u64 = WINDOW + 0x30
+const W_QUEUED: u64 = WINDOW + 0x38
+const W_CURSOR: u64 = WINDOW + 0x40
+const W_BACK_BRUSH: u64 = WINDOW + 0x48
+const W_EDIT_BRUSH: u64 = WINDOW + 0x50
+const W_EDIT_FONT: u64 = WINDOW + 0x58
+const W_STYLE: u64 = WINDOW + 0x60
+const W_CLASS: u64 = WINDOW + 0x68
+const W_BACK: u64 = WINDOW + 0x80 // the picture on the screen: its DC, bitmap, width and height (8 each)
+const W_NEXT: u64 = WINDOW + 0xA0 // and the one being drawn
+const W_CARD_DC: u64 = WINDOW + 0xC0
+const W_DC: u64 = WINDOW + 0xC8 // where drawing goes: the next picture or a card
+const W_GFX: u64 = WINDOW + 0xD0
+const W_FRAME: u64 = WINDOW + 0xD8
+const W_VIEW: u64 = WINDOW + 0xE0 // x, y, zoom
+const W_KEPT: u64 = WINDOW + 0xF8
+const W_TILE: u64 = WINDOW + 0x110 // the dots' bitmap, brush and size
+const W_NOTHING: u64 = WINDOW + 0x128
+const W_CAN_DISCONNECT: u64 = WINDOW + 0x130
+const W_ASKED_QUIT: u64 = WINDOW + 0x138
+const W_ASKED_SHOW: u64 = WINDOW + 0x13C
+const W_NEW_TASKBAR: u64 = WINDOW + 0x140
+const W_EDITED: u64 = WINDOW + 0x200
+const W_TRAY: u64 = WINDOW + 0x800  // Windows' own description of the icon
+const QUEUE: u64 = WINDOW + 0x1000  // 256 of 24 bytes
+const CARDS: u64 = WINDOW + 0x3000  // 160 of 48: id, what is on it, bitmap, width, height, last used
+const FONTS: u64 = WINDOW + 0x5000  // 48 of 32: size, weight, font, last used
+const ICONS: u64 = WINDOW + 0x6000  // 128 of 24: path, size, icon
+const PICK_ROOM: u64 = WINDOW + 0x7000 // points of a wire
+const CARD_COUNT: u64 = 160
+
+// ---- from canvas to screen ----
+
+fn sx(v: f64) -> f64 needs { std.Unsafe } { (rf(W_VIEW) + v * rf(W_VIEW + 16)) * rf(W_SCALE) }
+fn sy(v: f64) -> f64 needs { std.Unsafe } { (rf(W_VIEW + 8) + v * rf(W_VIEW + 16)) * rf(W_SCALE) }
+fn ss(v: f64) -> f64 needs { std.Unsafe } { v * rf(W_VIEW + 16) * rf(W_SCALE) }
+fn px(v: f64) -> i32 { std.f64.floor(v + 0.5).to_i32() }
+fn unit(v: i32) -> i32 needs { std.Unsafe } { (v.to_f64() / rf(W_SCALE)).to_i32() }
+/// GDI has red and blue the other way around.
+fn gdi(c: u32) -> u32 { c >> 16 & 255 | c & 0xFF00 | (c & 255) << 16 }
+/// 0xRRGGBB is solid; 0xAARRGGBB is see-through.
+fn argb(c: u32) -> u32 { if c >> 24 != 0 { c } else { c | 0xFF000000 } }
+fn low(l: i64) -> i32 { (l & 0xFFFF).to_u16().to_i16().to_i32() }
+fn high(l: i64) -> i32 { (l >> 16 & 0xFFFF).to_u16().to_i16().to_i32() }
+/// Four numbers for Windows: left, top, right, bottom.
+fn rect(at: u64, l: i32, t: i32, r: i32, b: i32) needs { std.Unsafe } { w32(at, l.to_u32()); w32(at + 4, t.to_u32()); w32(at + 8, r.to_u32()); w32(at + 12, b.to_u32()) }
+
+fn push_event(e: Happened) needs { std.Unsafe, Api, Run } {
+    Api.lock(W_LOCK)
+    let n = r64(W_QUEUED)
+    let last = QUEUE + (if n > 0 { n - 1 } else { 0 }) * 24
+    let same = n > 0 && r32(last).to_i32() == e.kind
+    let at = last
+    let amount = e.amount
+    if same && (e.kind == H_MOVE || e.kind == H_SIZE) {}
+    else if same && (e.kind == H_WHEEL || e.kind == H_ZOOM) { amount += r32(last + 20).to_i32() }
+    else if n < 256 { at = QUEUE + n * 24; w64(W_QUEUED, n + 1) }
+    else { at = 0 }
+    if at != 0 { rect(at, e.kind, e.x, e.y, e.w); w32(at + 16, e.h.to_u32()); w32(at + 20, amount.to_u32()) }
+    Api.unlock(W_LOCK)
+    let _ = Run.set_event(r64(W_ARRIVED))
+}
+
+// ---- the tray icon ----
+
+fn add_tray() needs { std.Unsafe, Ui } {
+    w32(W_TRAY + 20, 0x87)
+    let _ = Ui.tray(0, W_TRAY)
+    let _ = Ui.tray(4, W_TRAY)
+}
+fn tray_menu(w: u64, x: i32, y: i32) needs { std.Unsafe, Api, Run, Ui, Desk } {
+    let m = Ui.new_menu()
+    let _ = Ui.add_item(m, 0, 1, wide("Open OpenXNode"))
+    let _ = Ui.add_item(m, if r32(W_CAN_DISCONNECT) != 0 { 0 } else { 1 }, 2, wide("Disconnect all"))
+    let _ = Ui.add_item(m, 0, 3, wide("Settings"))
+    let _ = Ui.add_item(m, 0x800, 0, wide(""))
+    let _ = Ui.add_item(m, 0, 4, wide("Quit"))
+    let _ = Ui.default_item(m, 1, 0)
+    let _ = Ui.front(w) // so that a click elsewhere closes the menu
+    let pick = Ui.show_menu(m, 0x102, x, y, 0, w, 0)
+    let _ = Desk.post(w, 0, 0, 0)
+    let _ = Ui.destroy_menu(m)
+    if pick != 0 { push_event(Happened { kind: H_TRAY, amount: pick }) }
+}
+
+// ---- editing a text in place ----
+
+fn make_font(size: i32, weight: i32) -> u64 needs { std.Unsafe, Api, Gdi } {
+    // Semibold is its own family; asking Segoe UI for 600 gives full bold.
+    let half = weight == 600
+    Gdi.font(-size, 0, 0, 0, if half { 400 } else { weight }, 0, 0, 0, 1, 0, 0, 5, 0, wide(if half { "Segoe UI Semibold" } else { "Segoe UI" }))
+}
+fn end_edit(keep_it: bool) needs { std.Unsafe, Api, Run, Ui } {
+    let e = r64(W_EDIT)
+    if e == 0 { return }
+    w64(W_EDIT, 0) // destroying it takes the focus away, which would come back here
+    if keep_it {
+        let m = alloc(1024)
+        let _ = Ui.window_text(e, m, 256)
+        let text = text_at(m)
+        free(m)
+        Api.lock(W_LOCK)
+        put_text(W_EDITED, 1000, text)
+        Api.unlock(W_LOCK)
+    }
+    let _ = Ui.destroy(e)
+    push_event(Happened { kind: H_EDITED, amount: if keep_it { 1 } else { 0 } })
+}
+@c_fn("window_edit_proc")
+pub fn window_edit_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
+    provide { std.Unsafe, Api, Run, Ui } {
+        if m == 0x100 && (a == 13 || a == 27) { end_edit(a == 13); return 0 }
+        if m == 0x102 && (a == 13 || a == 27) { return 0 } // no beep
+        let r = Ui.call_proc(r64(W_EDIT_PROC), w, m, a, b)
+        if m == 8 { end_edit(true) }
+        r
+    }
+}
+/// `at`: x, y, width, height and letter size (4 bytes each), then the address of the text at 24.
+fn start_edit(w: u64, at: u64) -> i64 needs { std.Unsafe, Api, Run, Ui, Gdi } {
+    end_edit(true)
+    let class = wide("EDIT")
+    let e = Ui.create(0, addr_of16(class.view_of()), r64(at + 24), 0x50000080, r32(at).to_i32(), r32(at + 4).to_i32(), r32(at + 8).to_i32(), r32(at + 12).to_i32(), w, 0, 0, 0)
+    keep(class)
+    w64(W_EDIT, e)
+    if e == 0 { return 0 }
+    w64(W_EDIT_PROC, Ui.set_long(e, -4, Ui.edit_proc().raw()))
+    if r64(W_EDIT_FONT) != 0 { let _ = Gdi.drop(r64(W_EDIT_FONT)) }
+    w64(W_EDIT_FONT, make_font(r32(at + 16).to_i32(), 600))
+    let _ = Ui.send(e, 0x30, r64(W_EDIT_FONT), 0)
+    let _ = Ui.send(e, 0xC5, 40, 0)
+    let _ = Ui.send(e, 0xB1, 0, INVALID)
+    let _ = Ui.focus(e)
+    1
+}
+
+// ---- the window's own thread ----
+
+fn paint(w: u64) needs { std.Unsafe, Api, Ui, Gdi } {
+    let m = alloc(160)
+    let to = Ui.begin_paint(w, m)
+    let r = m + 80
+    let _ = Ui.client(w, r)
+    Api.lock(W_LOCK)
+    let bw = r64(W_BACK + 16).to_i32()
+    let bh = r64(W_BACK + 24).to_i32()
+    if r64(W_BACK) != 0 { let _ = Gdi.copy(to, 0, 0, bw, bh, r64(W_BACK), 0, 0, 0xCC0020) }
+    Api.unlock(W_LOCK)
+    // The window may have grown since that picture.
+    let right = r32(r + 8).to_i32()
+    let bottom = r32(r + 12).to_i32()
+    if bw < right { rect(m + 100, bw, 0, right, bottom); let _ = Ui.fill_rect(to, m + 100, r64(W_BACK_BRUSH)) }
+    if bh < bottom { rect(m + 100, 0, bh, right, bottom); let _ = Ui.fill_rect(to, m + 100, r64(W_BACK_BRUSH)) }
+    let _ = Ui.end_paint(w, m)
+    free(m)
+}
+
+@c_fn("window_proc")
+pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
+    provide { std.Unsafe, Api, Run, Ui, Gdi, Desk } {
+        if m >= 0xC000 { // registered by name
+            if m == r32(W_ASKED_QUIT) { push_event(Happened { kind: H_TRAY, amount: 4 }) }
+            if m == r32(W_ASKED_SHOW) { push_event(Happened { kind: H_TRAY, amount: 1 }) }
+            if m == r32(W_NEW_TASKBAR) && r64(W_TRAY + 8) != 0 { add_tray() } // Explorer restarted
+        }
+        match m {
+            0x8003 => {
+                let what = (b & 0xFFFF).to_u32()
+                if what == 0x400 || what == 0x401 || what == 0x405 { push_event(Happened { kind: H_TRAY, amount: 1 }) }
+                if what == 0x7B { tray_menu(w, low(a.to_i64()), high(a.to_i64())) }
+                return 0
+            }
+            0x10 => { push_event(Happened { kind: H_CLOSE }); return 0 }
+            0x14 => return 1
+            0x05 => { if a != 1 { push_event(Happened { kind: H_SIZE, w: unit((b & 0xFFFF).to_i32()), h: unit((b >> 16 & 0xFFFF).to_i32()) }) }; return 0 }
+            0x24 => {
+                if r32(W_STYLE) & 0x40000 != 0 { w32(b.to_u64() + 24, (460.0 * rf(W_SCALE)).to_u32()); w32(b.to_u64() + 28, (340.0 * rf(W_SCALE)).to_u32()) }
+                return 0
+            }
+            0x0F => { paint(w); return 0 }
+            0x200 => {
+                let t = alloc(24)
+                w32(t, 24)
+                w32(t + 4, 2)
+                w64(t + 8, w)
+                let _ = Ui.track(t)
+                free(t)
+                push_event(Happened { kind: H_MOVE, x: unit(low(b)), y: unit(high(b)) })
+                return 0
+            }
+            0x201 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOWN, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            0x203 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOUBLE, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            0x202 => { let _ = Ui.release_capture(); push_event(Happened { kind: H_UP, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            0x204 => { let _ = Ui.focus(w); push_event(Happened { kind: H_RIGHT, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            0x215 => { if b.to_u64() != w { push_event(Happened { kind: H_UP, amount: 1 }) }; return 0 }
+            0x2A3 => { push_event(Happened { kind: H_LEAVE }); return 0 }
+            0x20A => {
+                let p = alloc(8)
+                w32(p, low(b).to_u32())
+                w32(p + 4, high(b).to_u32())
+                let _ = Ui.to_client(w, p)
+                let _ = Ui.focus(w)
+                push_event(Happened { kind: if a & 8 != 0 { H_ZOOM } else { H_WHEEL }, x: unit(r32(p).to_i32()), y: unit(r32(p + 4).to_i32()), w: if a & 4 != 0 { 1 } else { 0 }, amount: high(a.to_i64()) })
+                free(p)
+                return 0
+            }
+            0x100 => { push_event(Happened { kind: H_KEY, amount: a.to_i32(), w: if Ui.key_state(17) < 0 { 1 } else { 0 } }); return 0 }
+            0x20 => {
+                if b & 0xFFFF == 1 && a == w {
+                    let kind = r32(W_CURSOR)
+                    let _ = Ui.set_cursor(Ui.load_cursor(0, if kind == 1 { 32649 } else if kind == 2 { 32646 } else { 32512 }))
+                    return 1
+                }
+            }
+            0x2E0 => {
+                let r = b.to_u64()
+                wf(W_SCALE, (a & 0xFFFF).to_f64() / 96.0)
+                let l = r32(r).to_i32()
+                let t = r32(r + 4).to_i32()
+                let _ = Ui.move_to(w, 0, l, t, r32(r + 8).to_i32() - l, r32(r + 12).to_i32() - t, 0x14)
+                return 0
+            }
+            0x133 => { let _ = Gdi.text_color(a, 0xF2F0F0); let _ = Gdi.back_color(a, 0x2C2727); return r64(W_EDIT_BRUSH).to_i64() }
+            0x8002 => return start_edit(w, b.to_u64())
+            _ => {}
+        }
+        Ui.default(w, m, a, b)
+    }
+}
+
+/// `opening`: the title's address, the event to set once the window is there (8 each), the width and height (4 each).
+@c_fn("window_main")
+pub fn window_main(opening: u64) -> u32 {
+    provide { std.Unsafe, Api, Run, Ui, Gdi, Desk } {
+        let _ = Ui.thread_dpi(-4)
+        let me = Ui.module(0)
+        let style = r32(W_STYLE)
+        let c = alloc(256)
+        w32(c, 8)
+        w64(c + 8, Ui.window_proc().raw())
+        w64(c + 24, me)
+        w64(c + 32, Ui.load_icon(me, 1))
+        if r64(c + 32) == 0 { w64(c + 32, Ui.load_icon(0, 32512)) }
+        w64(c + 64, r64(W_CLASS))
+        let _ = Ui.register(c)
+        let dpi = Ui.system_dpi()
+        let scale = dpi.to_f64() / 96.0
+        wf(W_SCALE, scale)
+        let r = c + 128
+        rect(r, 0, 0, (r32(opening + 16).to_f64() * scale).to_i32(), (r32(opening + 20).to_f64() * scale).to_i32())
+        let _ = Ui.frame_for(r, style, 0, 0, dpi)
+        let wide_px = r32(r + 8).to_i32() - r32(r).to_i32()
+        let high_px = r32(r + 12).to_i32() - r32(r + 4).to_i32()
+        let x: i32 = -2147483648
+        let y: i32 = -2147483648
+        if style & 0x40000 == 0 { x = (Ui.metric(0) - wide_px) / 2; y = (Ui.metric(1) - high_px) / 2 } // one that keeps its size opens in the middle
+        let w = Ui.create(0, r64(W_CLASS), r64(opening), style | 0x2000000, x, y, wide_px, high_px, 0, 0, me, 0)
+        w64(W_MAIN, w)
+        if w != 0 {
+            w32(c + 200, 1)
+            let _ = Ui.set_dwm(w, 20, c + 200, 4) // a dark title bar
+            w32(c + 200, 0x131111)
+            let _ = Ui.set_dwm(w, 35, c + 200, 4) // its color, on Windows 11
+            wf(W_SCALE, Ui.window_dpi(w).to_f64() / 96.0)
+        }
+        let _ = Run.set_event(r64(opening + 8))
+        if w == 0 { return 0 }
+        while Ui.get_message(c, 0, 0, 0) > 0 { let _ = Ui.translate(c); let _ = Ui.dispatch(c) }
+    }
+    0
+}
+
+// ---- called by the program ----
+
+/// What kind of window `wn_open` makes. `class`: the name that other programs find it by. The app's can change its size.
+pub fn window_kind(class: str, sizable: bool, can_minimize: bool) needs { std.Unsafe, Api } {
+    ready()
+    let name = wide(class)
+    let at = alloc(name.len() * 2)
+    let _ = Api.copy(at, addr_of16(name.view_of()), name.len() * 2)
+    keep(name)
+    w64(W_CLASS, at)
+    w32(W_STYLE, if sizable { 0xCF0000 } else if can_minimize { 0xCA0000 } else { 0xC80000 })
+}
+
+@export("wn_open")
+pub fn wn_open(title: [u8], w: i32, h: i32) -> u32 {
+    provide { std.Unsafe, Api, Run, Ui, Gdi, Smooth } {
+        ready()
+        if r64(W_CLASS) == 0 { window_kind("OpenXNode", true, true) }
+        wf(W_VIEW + 16, 1.0)
+        w64(W_ARRIVED, Run.new_event(0, 0, 0, 0))
+        w64(W_TIMER, Ui.new_timer(0, 0, 2, 0x1F0003)) // high resolution
+        if r64(W_TIMER) == 0 { w64(W_TIMER, Ui.new_timer(0, 0, 0, 0x1F0003)) }
+        w64(W_BACK_BRUSH, Gdi.solid(0x131111))
+        w64(W_EDIT_BRUSH, Gdi.solid(0x2C2727))
+        let m = alloc(64)
+        w32(m, 1)
+        let token: u64 = 0
+        if Smooth.start(mut token, m, 0) != 0 { return 0 }
+        let name = wide(std.text.from_utf8_lossy(title))
+        let there = Run.new_event(0, 1, 0, 0)
+        w64(m, addr_of16(name.view_of()))
+        w64(m + 8, there)
+        w32(m + 16, w.to_u32())
+        w32(m + 20, h.to_u32())
+        let t = Api.create_thread(0, 0, Ui.window_main().raw(), m, 0, 0)
+        if t == 0 { return 0 }
+        let _ = Api.wait(there, INFINITE)
+        let _ = Api.close_handle(there)
+        let _ = Api.close_handle(t)
+        keep(name)
+        if r64(W_MAIN) != 0 { 1 } else { 0 }
+    }
+}
+@export("wn_show")
+pub fn wn_show() {
+    provide { std.Unsafe, Ui, Desk } {
+        let w = r64(W_MAIN)
+        if Desk.is_visible(w) != 0 || Ui.maximized(w) != 0 { let _ = Ui.show(w, if Ui.minimized(w) != 0 { 9 } else { 5 }) } // keeps a maximized window that way
+        else { let _ = Ui.show(w, 1) }
+        let _ = Ui.front(w)
+    }
+}
+@export("wn_hide")
+pub fn wn_hide() { provide { std.Unsafe, Ui } { let _ = Ui.show(r64(W_MAIN), 0) } }
+@export("wn_now")
+pub fn wn_now() -> f64 {
+    provide { Ui } {
+        let t: u64 = 0
+        let f: u64 = 0
+        let _ = Ui.counter(mut t)
+        let _ = Ui.counter_speed(mut f)
+        t.to_f64() / f.to_f64()
+    }
+}
+@export("wn_hidden")
+pub fn wn_hidden() -> u32 { provide { std.Unsafe, Ui, Desk } { if Ui.minimized(r64(W_MAIN)) != 0 || Desk.is_visible(r64(W_MAIN)) == 0 { 1 } else { 0 } } }
+/// Windows' "Animation effects" setting.
+@export("wn_motion")
+pub fn wn_motion() -> u32 {
+    provide { std.Unsafe, Api, Ui } {
+        let m = alloc(8)
+        w32(m, 1)
+        let _ = Ui.system_setting(0x1042, 0, m, 0)
+        let on = r32(m)
+        free(m)
+        if on != 0 { 1 } else { 0 }
+    }
+}
+
+/// The next thing that happened, or a tick once `ms` have passed.
+@export("wn_next")
+pub fn wn_next(mut e: Happened, ms: f64) {
+    provide { std.Unsafe, Api, Run, Ui } {
+        for tries in 0..2u64 {
+            Api.lock(W_LOCK)
+            let n = r64(W_QUEUED)
+            if n > 0 {
+                e = Happened { kind: r32(QUEUE).to_i32(), x: r32(QUEUE + 4).to_i32(), y: r32(QUEUE + 8).to_i32(), w: r32(QUEUE + 12).to_i32(), h: r32(QUEUE + 16).to_i32(), amount: r32(QUEUE + 20).to_i32() }
+                let _ = Api.copy(QUEUE, QUEUE + 24, (n - 1) * 24)
+                w64(W_QUEUED, n - 1)
+                if n > 1 { let _ = Run.set_event(r64(W_ARRIVED)) }
+            }
+            Api.unlock(W_LOCK)
+            if n > 0 { return }
+            if tries > 0 || ms <= 0.0 { break }
+            let m = alloc(32)
+            w64(m, (0 - (ms * 10000.0).to_i64()).to_u64())
+            let _ = Ui.set_timer(r64(W_TIMER), m, 0, 0, 0, 0)
+            w64(m + 8, r64(W_ARRIVED))
+            w64(m + 16, r64(W_TIMER))
+            let which = Ui.wait_any(2, m + 8, 0, INFINITE)
+            free(m)
+            if which != 0 { break }
+        }
+        e = Happened { kind: H_TICK }
+    }
+}
+
+// ---- drawing ----
+
+fn start_gfx(dc: u64) needs { std.Unsafe, Gdi, Smooth } {
+    w64(W_DC, dc)
+    let _ = Gdi.back_mode(dc, 1)
+    let g: u64 = 0
+    let _ = Smooth.from_dc(dc, mut g)
+    let _ = Smooth.smoothing(g, 4)
+    let _ = Smooth.pixel_offset(g, 4)
+    w64(W_GFX, g)
+}
+/// Gives a picture its size. False if Windows had no room for it.
+fn size_picture(p: u64, w: i32, h: i32) -> bool needs { std.Unsafe, Ui, Gdi } {
+    if r64(p) != 0 && r64(p + 16) == w.to_u64() && r64(p + 24) == h.to_u64() { return true }
+    let screen = Ui.get_dc(r64(W_MAIN))
+    let bitmap = Gdi.new_bitmap(screen, w, h)
+    if r64(p) == 0 { w64(p, Gdi.new_dc(screen)) }
+    let _ = Ui.drop_dc(r64(W_MAIN), screen)
+    if bitmap == 0 { return false }
+    let _ = Gdi.select(r64(p), bitmap)
+    if r64(p + 8) != 0 { let _ = Gdi.drop(r64(p + 8)) }
+    w64(p + 8, bitmap)
+    w64(p + 16, w.to_u64())
+    w64(p + 24, h.to_u64())
+    true
+}
+fn fill_all(dc: u64, w: i32, h: i32, color: u32) needs { std.Unsafe, Api, Ui, Gdi } {
+    let r = alloc(16)
+    rect(r, 0, 0, w, h)
+    let _ = Gdi.brush_color(dc, gdi(color))
+    let _ = Ui.fill_rect(dc, r, Gdi.stock(18))
+    free(r)
+}
+
+/// Starts a picture; 0 while there is nothing to draw on, such as when minimized.
+@export("wn_begin")
+pub fn wn_begin(color: u32) -> u32 {
+    provide { std.Unsafe, Api, Ui, Gdi, Smooth } {
+        let r = alloc(16)
+        let _ = Ui.client(r64(W_MAIN), r)
+        let w = r32(r + 8).to_i32()
+        let h = r32(r + 12).to_i32()
+        free(r)
+        if w <= 0 || h <= 0 || !size_picture(W_NEXT, w, h) { return 0 }
+        w64(W_FRAME, r64(W_FRAME) + 1)
+        wf(W_VIEW, 0.0)
+        wf(W_VIEW + 8, 0.0)
+        wf(W_VIEW + 16, 1.0)
+        fill_all(r64(W_NEXT), w, h, color)
+        start_gfx(r64(W_NEXT))
+        1
+    }
+}
+@export("wn_end")
+pub fn wn_end() {
+    provide { std.Unsafe, Api, Ui, Smooth } {
+        let _ = Smooth.drop(r64(W_GFX))
+        w64(W_GFX, 0)
+        Api.lock(W_LOCK)
+        for i in 0..4u64 { let v = r64(W_BACK + i * 8); w64(W_BACK + i * 8, r64(W_NEXT + i * 8)); w64(W_NEXT + i * 8, v) }
+        Api.unlock(W_LOCK)
+        let _ = Ui.invalidate(r64(W_MAIN), 0, 0)
+        let _ = Ui.update(r64(W_MAIN))
+    }
+}
+/// Everything after this is moved by x, y and zoomed by z.
+@export("wn_view")
+pub fn wn_view(x: f32, y: f32, z: f32) { provide { std.Unsafe } { wf(W_VIEW, x.to_f64()); wf(W_VIEW + 8, y.to_f64()); wf(W_VIEW + 16, z.to_f64()) } }
+
+fn round_path(x: f64, y: f64, w: f64, h: f64, radius: f64) -> u64 needs { Smooth } {
+    let d = std.f64.min(std.f64.min(std.f64.max(radius * 2.0, 1.0), w), h).to_f32()
+    let l = x.to_f32()
+    let t = y.to_f32()
+    let r = (x + w).to_f32()
+    let b = (y + h).to_f32()
+    let p: u64 = 0
+    let _ = Smooth.new_path(0, mut p)
+    let _ = Smooth.arc(p, l, t, d, d, 180.0, 90.0)
+    let _ = Smooth.arc(p, r - d, t, d, d, 270.0, 90.0)
+    let _ = Smooth.arc(p, r - d, b - d, d, d, 0.0, 90.0)
+    let _ = Smooth.arc(p, l, b - d, d, d, 90.0, 90.0)
+    let _ = Smooth.close(p)
+    p
+}
+fn outline(path: u64, color: u32, width: f64) needs { std.Unsafe, Smooth } {
+    let pen: u64 = 0
+    let _ = Smooth.new_pen(color, width.to_f32(), 2, mut pen)
+    let _ = Smooth.draw_path(r64(W_GFX), pen, path)
+    let _ = Smooth.drop_pen(pen)
+}
+@export("wn_box")
+pub fn wn_box(x: f32, y: f32, w: f32, h: f32, radius: f32, fill: u32, border: u32, border_w: f32) {
+    provide { std.Unsafe, Smooth } {
+        if w <= 0.0 || h <= 0.0 { return }
+        let edge = ss(border_w.to_f64())
+        let inside = if border_w > 0.0 { 0.5 * edge } else { 0.0 }
+        let path = round_path(sx(x.to_f64()) + inside, sy(y.to_f64()) + inside, ss(w.to_f64()) - inside * 2.0, ss(h.to_f64()) - inside * 2.0, ss(radius.to_f64()))
+        let brush: u64 = 0
+        let _ = Smooth.new_brush(argb(fill), mut brush)
+        let _ = Smooth.fill_path(r64(W_GFX), brush, path)
+        let _ = Smooth.drop_brush(brush)
+        if border_w > 0.0 { outline(path, argb(border), edge) }
+        let _ = Smooth.drop_path(path)
+    }
+}
+@export("wn_dot")
+pub fn wn_dot(x: f32, y: f32, r: f32, color: u32) {
+    provide { std.Unsafe, Smooth } {
+        let brush: u64 = 0
+        let half = ss(r.to_f64())
+        let _ = Smooth.new_brush(argb(color), mut brush)
+        let _ = Smooth.ellipse(r64(W_GFX), brush, (sx(x.to_f64()) - half).to_f32(), (sy(y.to_f64()) - half).to_f32(), (half * 2.0).to_f32(), (half * 2.0).to_f32())
+        let _ = Smooth.drop_brush(brush)
+    }
+}
+/// A smooth curve through x, y pairs. dash 0 is solid; otherwise dashes this long flow along by `phase`.
+@export("wn_wire")
+pub fn wn_wire(xy: [f32], color: u32, width: f32, dash: f32, phase: f32) {
+    provide { std.Unsafe, Smooth } {
+        let count = std.num.min(xy.len() / 2, 64)
+        if count < 2 { return }
+        for i in 0..count {
+            wf32(PICK_ROOM + i * 8, sx(xy[i * 2].to_f64()).to_f32())
+            wf32(PICK_ROOM + i * 8 + 4, sy(xy[i * 2 + 1].to_f64()).to_f32())
+        }
+        let pen: u64 = 0
+        let _ = Smooth.new_pen(argb(color), ss(width.to_f64()).to_f32(), 2, mut pen)
+        if dash > 0.0 { // dashes are measured in pen widths
+            wf32(PICK_ROOM + 1024, dash / width)
+            wf32(PICK_ROOM + 1028, dash / width)
+            let _ = Smooth.pen_dashes(pen, PICK_ROOM + 1024, 2)
+            let _ = Smooth.pen_dash_from(pen, 0.0 - phase / width)
+        } else { let _ = Smooth.pen_caps(pen, 2, 2, 2) } // round ends
+        let _ = Smooth.curve(r64(W_GFX), pen, PICK_ROOM, count.to_i32())
+        let _ = Smooth.drop_pen(pen)
+    }
+}
+/// The canvas's dotted background, moving with it.
+@export("wn_dots")
+pub fn wn_dots(step: f32, color: u32, behind: u32) {
+    provide { std.Unsafe, Api, Ui, Gdi } {
+        let want = ss(step.to_f64())
+        let scale = rf(W_SCALE)
+        while want < 14.0 * scale { want *= 2.0 }
+        let size = px(want)
+        let to = r64(W_NEXT)
+        if size.to_u64() != r64(W_TILE + 16) || r64(W_TILE + 8) == 0 {
+            if r64(W_TILE + 8) != 0 { let _ = Gdi.drop(r64(W_TILE + 8)) }
+            if r64(W_TILE) != 0 { let _ = Gdi.drop(r64(W_TILE)) }
+            let mem = Gdi.new_dc(to)
+            let tile = Gdi.new_bitmap(to, size, size)
+            let old = Gdi.select(mem, tile)
+            fill_all(mem, size, size, behind)
+            let dot = std.num.max(1, px(1.5 * scale))
+            fill_all(mem, dot, dot, color)
+            let _ = Gdi.select(mem, old)
+            let _ = Gdi.drop_dc(mem)
+            w64(W_TILE, tile)
+            w64(W_TILE + 8, Gdi.pattern(tile))
+            w64(W_TILE + 16, size.to_u64())
+        }
+        let r = alloc(16)
+        rect(r, 0, 0, r64(W_NEXT + 16).to_i32(), r64(W_NEXT + 24).to_i32())
+        let _ = Gdi.brush_origin(to, (px(sx(0.0)) % size + size) % size, (px(sy(0.0)) % size + size) % size, 0)
+        let _ = Ui.fill_rect(to, r, r64(W_TILE + 8))
+        free(r)
+    }
+}
+
+fn font(size: i32, weight: i32) -> u64 needs { std.Unsafe, Api, Gdi } {
+    let at = FONTS
+    for i in 0..48u64 {
+        let f = FONTS + i * 32
+        if r64(f + 16) != 0 && r64(f) == size.to_u64() && r64(f + 8) == weight.to_u64() { w64(f + 24, r64(W_FRAME)); return r64(f + 16) }
+        if r64(f + 24) < r64(at + 24) { at = f }
+    }
+    if r64(at + 16) != 0 { let _ = Gdi.select(r64(W_DC), Gdi.stock(13)); let _ = Gdi.drop(r64(at + 16)) }
+    w64(at, size.to_u64())
+    w64(at + 8, weight.to_u64())
+    w64(at + 16, make_font(size, weight))
+    w64(at + 24, r64(W_FRAME))
+    r64(at + 16)
+}
+/// style: 0 left, 1 centered, 4 right; plus 2 to wrap from the top instead of one line that ends in "..."
+@export("wn_text")
+pub fn wn_text(x: f32, y: f32, w: f32, h: f32, s: [u8], size: f32, weight: i32, color: u32, style: u32) {
+    provide { std.Unsafe, Api, Ui, Gdi, Smooth } {
+        let high_px = px(ss(size.to_f64()))
+        if s.is_empty() || high_px < 3 { return }
+        let text = wide(std.text.from_utf8_lossy(s))
+        let r = alloc(16)
+        rect(r, px(sx(x.to_f64())), px(sy(y.to_f64())), px(sx((x + w).to_f64())), px(sy((y + h).to_f64())))
+        let _ = Smooth.flush(r64(W_GFX), 1)
+        let dc = r64(W_DC)
+        let _ = Gdi.select(dc, font(high_px, weight))
+        let _ = Gdi.text_color(dc, gdi(color))
+        let how: u32 = 0x8800 | (if style & 1 != 0 { 1 } else if style & 4 != 0 { 2 } else { 0 }) | (if style & 2 != 0 { 0x2010 } else { 0x24 })
+        let _ = Ui.draw_text(dc, addr_of16(text.view_of()), -1, r, how)
+        free(r)
+        keep(text)
+    }
+}
+/// A program's own icon. Returns 0 if it has none.
+@export("wn_icon")
+pub fn wn_icon(x: f32, y: f32, size: f32, path: [u8]) -> u32 {
+    provide { std.Unsafe, Api, Ui, Smooth } {
+        let name = wide(std.text.from_utf8_lossy(path))
+        let want = addr_of16(name.view_of())
+        let side = px(ss(size.to_f64()))
+        let at: u64 = 0
+        for i in 0..128u64 {
+            let k = ICONS + i * 24
+            if r64(k) == 0 { at = k; break }
+            if r64(k + 8) == side.to_u64() && Api.same_text(r64(k), -1, want, -1, 0) == 2 { at = k; break }
+        }
+        if at == 0 { // full: start again
+            for i in 0..128u64 { let k = ICONS + i * 24; free(r64(k)); if r64(k + 16) != 0 { let _ = Ui.destroy_icon(r64(k + 16)) } }
+            let _ = Api.fill(ICONS, 0, 128 * 24)
+            at = ICONS
+        }
+        if r64(at) == 0 {
+            let copy = alloc(name.len() * 2)
+            let _ = Api.copy(copy, want, name.len() * 2)
+            let icon: u64 = 0
+            if Ui.program_icon(name, 0, 0, mut icon, 0, side.to_u32()) != 0 { icon = 0 }
+            w64(at, copy)
+            w64(at + 8, side.to_u64())
+            w64(at + 16, icon)
+        }
+        keep(name)
+        if r64(at + 16) == 0 { return 0 }
+        let _ = Smooth.flush(r64(W_GFX), 1)
+        let _ = Ui.draw_icon(r64(W_DC), px(sx(x.to_f64())), px(sy(y.to_f64())), r64(at + 16), side, side, 0, 0, 3)
+        1
+    }
+}
+
+// ---- cards ----
+
+@overflow(wrap)
+fn fingerprint(s: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() { h = (h ^ s[i].to_u64()) * 1099511628211 }
+    if h == 0 { 1 } else { h }
+}
+fn find_card(id: u64) -> u64 needs { std.Unsafe } {
+    for i in 0..CARD_COUNT { let c = CARDS + i * 48; if r64(c + 16) != 0 && r64(c) == id { return c } }
+    0
+}
+/// Returns 1 if the card has to be drawn: `look` describes everything on it, so an unchanged one is kept.
+/// Drawing then goes to the card, from its own top left corner, until `wn_card_end`.
+@export("wn_card")
+pub fn wn_card(id: u64, look: [u8], w: f32, h: f32, fill: u32) -> u32 {
+    provide { std.Unsafe, Api, Ui, Gdi, Smooth } {
+        let what = fingerprint(look)
+        let pw = px(ss(w.to_f64()))
+        let ph = px(ss(h.to_f64()))
+        let c = find_card(id)
+        if c != 0 { w64(c + 40, r64(W_FRAME)) }
+        if pw < 1 || ph < 1 { return 0 }
+        let fits = c != 0 && r64(c + 24) == pw.to_u64() && r64(c + 32) == ph.to_u64()
+        if fits && r64(c + 8) == what { return 0 }
+        if c == 0 { // a free one, or the one that was used longest ago
+            c = CARDS
+            for i in 0..CARD_COUNT {
+                let k = CARDS + i * 48
+                if r64(k + 16) == 0 { c = k; break }
+                if r64(k + 40) < r64(c + 40) { c = k }
+            }
+            fits = r64(c + 16) != 0 && r64(c + 24) == pw.to_u64() && r64(c + 32) == ph.to_u64()
+        }
+        let next = r64(W_NEXT)
+        if !fits {
+            if r64(c + 16) != 0 { let _ = Gdi.drop(r64(c + 16)) }
+            w64(c + 16, Gdi.new_bitmap(next, pw, ph))
+            if r64(c + 16) == 0 { return 0 }
+        }
+        w64(c, id)
+        w64(c + 8, what)
+        w64(c + 24, pw.to_u64())
+        w64(c + 32, ph.to_u64())
+        w64(c + 40, r64(W_FRAME))
+        if r64(W_CARD_DC) == 0 { w64(W_CARD_DC, Gdi.new_dc(next)) }
+        let _ = Smooth.drop(r64(W_GFX))
+        let dc = r64(W_CARD_DC)
+        let _ = Gdi.select(dc, r64(c + 16))
+        fill_all(dc, pw, ph, fill)
+        for i in 0..3u64 { wf(W_KEPT + i * 8, rf(W_VIEW + i * 8)) }
+        wf(W_VIEW, 0.0)
+        wf(W_VIEW + 8, 0.0)
+        start_gfx(dc)
+        1
+    }
+}
+@export("wn_card_end")
+pub fn wn_card_end() {
+    provide { std.Unsafe, Gdi, Smooth } {
+        let _ = Smooth.drop(r64(W_GFX))
+        if r64(W_NOTHING) == 0 { w64(W_NOTHING, Gdi.plain_bitmap(1, 1, 1, 1, 0)) }
+        let _ = Gdi.select(r64(W_CARD_DC), r64(W_NOTHING))
+        for i in 0..3u64 { wf(W_VIEW + i * 8, rf(W_KEPT + i * 8)) }
+        start_gfx(r64(W_NEXT))
+    }
+}
+/// Copies a card to the picture. alpha runs from 0 to 1.
+@export("wn_put")
+pub fn wn_put(id: u64, x: f32, y: f32, radius: f32, alpha: f32, border: u32, border_w: f32) {
+    provide { std.Unsafe, Gdi, Smooth } {
+        let c = find_card(id)
+        if c == 0 || alpha <= 0.0 || r64(W_CARD_DC) == 0 { return }
+        w64(c + 40, r64(W_FRAME))
+        let l = px(sx(x.to_f64()))
+        let t = px(sy(y.to_f64()))
+        let w = r64(c + 24).to_i32()
+        let h = r64(c + 32).to_i32()
+        let round = px(ss(radius.to_f64()) * 2.0)
+        let from = r64(W_CARD_DC)
+        let to = r64(W_NEXT)
+        let _ = Smooth.flush(r64(W_GFX), 1)
+        let old = Gdi.select(from, r64(c + 16))
+        let shape = Gdi.round_region(l, t, l + w + 1, t + h + 1, round, round)
+        let _ = Gdi.clip(to, shape)
+        if alpha >= 1.0 { let _ = Gdi.copy(to, l, t, w, h, from, 0, 0, 0xCC0020) }
+        else { let _ = Gdi.blend(to, l, t, w, h, from, 0, 0, w, h, (alpha * 255.0).to_u32() << 16) }
+        let _ = Gdi.clip(to, 0)
+        let _ = Gdi.drop(shape)
+        let _ = Gdi.select(from, old)
+        if border_w > 0.0 {
+            let edge = ss(border_w.to_f64())
+            let half = 0.5 * edge
+            let path = round_path(l.to_f64() + half, t.to_f64() + half, w.to_f64() - edge, h.to_f64() - edge, ss(radius.to_f64()))
+            outline(path, border & 0xFFFFFF | (std.f32.min(alpha, 1.0) * 255.0).to_u32() << 24, edge)
+            let _ = Smooth.drop_path(path)
+        }
+    }
+}
+
+@export("wn_cursor")
+pub fn wn_cursor(kind: u32) { provide { std.Unsafe } { w32(W_CURSOR, kind) } }
+
+/// Lets the user edit a text in place. An "edited" event follows; its amount is 0 if they pressed Esc.
+@export("wn_edit")
+pub fn wn_edit(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32) {
+    provide { std.Unsafe, Api, Ui } {
+        let t = wide(std.text.from_utf8_lossy(text))
+        let m = alloc(32)
+        rect(m, px(sx(x.to_f64())), px(sy(y.to_f64())), px(ss(w.to_f64())), px(ss(h.to_f64())))
+        w32(m + 16, px(ss(size.to_f64())).to_u32())
+        w64(m + 24, addr_of16(t.view_of()))
+        let _ = Ui.send(r64(W_MAIN), ASK_EDIT, 0, m)
+        free(m)
+        keep(t)
+    }
+}
+@export("wn_edited")
+pub fn wn_edited(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        Api.lock(W_LOCK)
+        let text = get_text(W_EDITED)
+        Api.unlock(W_LOCK)
+        hand_over(text, mut out)
+    }
+}
+
+/// Copies a text into a place with room for `cap` characters of 16 bits, with a 0 at the end.
+fn place_wide(at: u64, cap: u64, s: str) needs { std.Unsafe, Api } {
+    let w = wide(s)
+    let n = std.num.min(wide_len(addr_of16(w.view_of())), cap - 1)
+    let _ = Api.copy(at, addr_of16(w.view_of()), n * 2)
+    w16(at + n * 2, 0)
+    keep(w)
+}
+/// Puts the icon in the tray, or changes its tip.
+@export("wn_tray")
+pub fn wn_tray(tip: [u8], vpns_on: u32) {
+    provide { std.Unsafe, Api, Ui, Desk } {
+        w32(W_CAN_DISCONNECT, vpns_on)
+        place_wide(W_TRAY + 40, 128, std.text.from_utf8_lossy(tip))
+        if r64(W_TRAY + 8) != 0 { w32(W_TRAY + 20, 0x84); let _ = Ui.tray(1, W_TRAY); return }
+        w32(W_ASKED_QUIT, Desk.named_message(wide("OpenXNode.quit"))) // from Setup, which has to close the app for real
+        w32(W_ASKED_SHOW, Desk.named_message(wide("OpenXNode.show"))) // from a second copy
+        w32(W_NEW_TASKBAR, Desk.named_message(wide("TaskbarCreated")))
+        let w = r64(W_MAIN)
+        let _ = Ui.allow_message(w, r32(W_NEW_TASKBAR), 1, 0) // Explorer has fewer rights than this window
+        let _ = Ui.allow_message(w, FROM_TRAY, 1, 0)
+        w32(W_TRAY, 976)
+        w32(W_TRAY + 16, 1)
+        w32(W_TRAY + 24, FROM_TRAY)
+        w32(W_TRAY + 816, 4)
+        w64(W_TRAY + 32, Ui.load_image(Ui.module(0), 1, 1, Ui.metric(49), Ui.metric(50), 0))
+        w64(W_TRAY + 8, w)
+        add_tray()
+    }
+}
+@export("wn_tray_end")
+pub fn wn_tray_end() { provide { std.Unsafe, Ui } { if r64(W_TRAY + 8) != 0 { let _ = Ui.tray(2, W_TRAY) } } }
+/// A Windows notification, unless the user is looking at the window already.
+@export("wn_notify")
+pub fn wn_notify(title: [u8], text: [u8]) {
+    provide { std.Unsafe, Api, Ui } {
+        if r64(W_TRAY + 8) == 0 || Ui.get_front() == r64(W_MAIN) { return }
+        place_wide(W_TRAY + 820, 64, std.text.from_utf8_lossy(title))
+        place_wide(W_TRAY + 304, 256, std.text.from_utf8_lossy(text))
+        w32(W_TRAY + 20, 0x10)
+        let _ = Ui.tray(1, W_TRAY)
+    }
+}

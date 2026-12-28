@@ -1,0 +1,147 @@
+/// Requests from xnode.exe. It has no administrator rights, so it asks this app over a pipe: one message there,
+/// one back. Only the user who runs the app, and administrators, can connect. All they can do is what they can do
+/// on the canvas: switch VPNs on and off, and add an app with its profile.
+namespace openxnode.win
+
+shareable extern service Pipe {
+    fn create(@ptr name: [u16], how: u32, mode: u32, most: u32, out: u32, inward: u32, ms: u32, security: u64) -> u64 = "CreateNamedPipeW"
+    fn connect(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe"
+    fn disconnect(pipe: u64) -> i32 = "DisconnectNamedPipe"
+    fn flush(pipe: u64) -> i32 = "FlushFileBuffers"
+    fn new_event(security: u64, manual: i32, on: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn rights(@ptr text: [u16], revision: u32, mut out: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    @c_symbol("remote_line_main") fn line_main() -> std.ffi.CFn<u64>
+}
+
+const LINES: u64 = 4
+const MOST: u64 = 8192
+const FREE: u32 = 0
+const WAITING: u32 = 1
+const TAKEN: u32 = 2
+
+// What is where in this file's part of the shared memory.
+const PIPE_LOCK: u64 = REMOTE
+const PIPE_ACCESS: u64 = REMOTE + 0x10 // who may connect, the way CreateNamedPipe wants it
+/// For each line: its state (8), the length (8), the event that says it is answered (8), and the text.
+const CALLS: u64 = REMOTE + 0x100
+const CALL_SIZE: u64 = 0x2100
+
+fn call_state(c: u64) -> u32 needs { std.Unsafe, Api } { Api.lock_shared(PIPE_LOCK); let v = r32(c); Api.unlock_shared(PIPE_LOCK); v }
+/// Changes the state if it is still `from`. Returns whether it was.
+fn move_call(c: u64, from: u32, to: u32) -> bool needs { std.Unsafe, Api } {
+    Api.lock(PIPE_LOCK)
+    let ok = r32(c) == from
+    if ok { w32(c, to) }
+    Api.unlock(PIPE_LOCK)
+    ok
+}
+
+@c_fn("remote_line_main")
+pub fn remote_line_main(i: u64) -> u32 {
+    provide { std.Unsafe, Api, Session, Pipe } {
+        let c = CALLS + i * CALL_SIZE
+        let text = c + 24
+        let name = wide(pipe_name())
+        let alone = i == 0
+        loop {
+            // The first one refuses to share the name with a pipe that another program made.
+            let p = Pipe.create(name, 3 | (if i == 0 { 0x80000 } else { 0 }), 14, 255, MOST.to_u32(), MOST.to_u32(), 0, PIPE_ACCESS)
+            if p == INVALID { if i == 0 { return 0 }; Api.sleep(1000); continue }
+            if alone { // the others join it
+                alone = false
+                for k in 1..LINES { let t = Api.create_thread(0, 0, Pipe.line_main().raw(), k, 0, 0); if t != 0 { let _ = Api.close_handle(t) } }
+            }
+            while Pipe.connect(p, 0) != 0 || Api.get_last_error() == 535 {
+                let got: u32 = 0
+                if Api.read_file(p, text, MOST.to_u32(), mut got, 0) != 0 && got > 0 {
+                    w64(c + 8, got.to_u64())
+                    let _ = move_call(c, FREE, WAITING)
+                    // If the app is busy for too long, xnode.exe asks again.
+                    if Api.wait(r64(c + 16), 10000) == 0 { answer_back(p, c) }
+                    else if !move_call(c, WAITING, FREE) { let _ = Api.wait(r64(c + 16), INFINITE); answer_back(p, c) }
+                }
+                let _ = Pipe.disconnect(p)
+            }
+            let _ = Api.close_handle(p)
+        }
+    }
+    0
+}
+fn answer_back(p: u64, c: u64) needs { std.Unsafe, Api, Pipe } {
+    let put: u32 = 0
+    let _ = Api.write_file(p, c + 24, r64(c + 8).to_u32(), mut put, 0)
+    let _ = Pipe.flush(p)
+    let _ = move_call(c, TAKEN, FREE)
+}
+
+fn start_remote() needs { std.Unsafe, Api, Task, Pipe } {
+        let sid = user_sid()
+        if sid.is_empty() { return }
+        // "ME": programs without administrator rights may write to it.
+        let access: u64 = 0
+        if Pipe.rights(wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;$sid)S:(ML;;NW;;;ME)"), 1, mut access, 0) == 0 { return }
+        w32(PIPE_ACCESS, 24)
+        w64(PIPE_ACCESS + 8, access)
+        for i in 0..LINES { w64(CALLS + i * CALL_SIZE + 16, Pipe.new_event(0, 0, 0, 0)) }
+        let t = Api.create_thread(0, 0, Pipe.line_main().raw(), 0, 0, 0)
+        if t != 0 { let _ = Api.close_handle(t) }
+}
+
+// ---- called by the app ----
+
+/// The next request, with its number on a line above it. 0 bytes: none.
+@export("at_ask")
+pub fn at_ask(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        for i in 0..LINES {
+            let c = CALLS + i * CALL_SIZE
+            if call_state(c) != WAITING || !move_call(c, WAITING, TAKEN) { continue }
+            let text: Vec<u8> = []
+            for k in 0..r64(c + 8) { text.push(r8(c + 24 + k)) }
+            return hand_over("$i\n${std.text.from_utf8_lossy(text.view_of())}", mut out)
+        }
+        0
+    }
+}
+@export("at_answer")
+pub fn at_answer(i: u64, text: [u8]) {
+    provide { std.Unsafe, Api, Pipe } {
+        if i >= LINES { return }
+        let c = CALLS + i * CALL_SIZE
+        if call_state(c) != TAKEN { return }
+        let n = std.num.min(text.len(), MOST)
+        for k in 0..n { w8(c + 24 + k, text[k]) }
+        w64(c + 8, n)
+        let _ = Pipe.set_event(r64(c + 16))
+    }
+}
+
+/// Whether a program is open.
+@export("at_is_open")
+pub fn at_is_open(path: [u8]) -> u32 {
+    provide { std.Unsafe, Api } {
+        let want = wide(std.text.from_utf8_lossy(path))
+        let app = addr_of16(want.view_of())
+        let slash: u64 = 0
+        for k in 0..wide_len(app) { if r16(app + k * 2) == '\\' { slash = k + 1 } }
+        let snap = if slash > 0 { Api.snapshot(2, 0) } else { INVALID }
+        if snap == INVALID { return 0 }
+        let entry = alloc(568 + 2048)
+        let got = entry + 568
+        w32(entry, 568)
+        let open: u32 = 0
+        let more = Api.first_process(snap, entry)
+        while more != 0 && open == 0 {
+            // The name first: opening every process would take long.
+            if Api.same_text(entry + 44, -1, app + slash * 2, -1, 1) == 2 {
+                if process(r32(entry + 8), got, 1024) != 0 { if same_path(app, wide_len(app), got, false) { open = 1 } }
+            }
+            more = Api.next_process(snap, entry)
+        }
+        free(entry)
+        let _ = Api.close_handle(snap)
+        keep(want)
+        open
+    }
+}

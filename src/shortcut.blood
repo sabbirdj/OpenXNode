@@ -1,0 +1,81 @@
+/// Desktop shortcuts that open an app through its VPN, and the name of the pipe that xnode.exe uses.
+namespace openxnode.win
+
+const SHELL_LINK: Guid = Guid { a: 0x21401, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const I_SHELL_LINK: Guid = Guid { a: 0x214F9, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const I_PERSIST_FILE: Guid = Guid { a: 0x10B, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+
+shareable extern service Session { fn of_process(pid: u32, mut session: u32) -> i32 = "ProcessIdToSessionId" }
+
+/// Each signed-in user has an app of their own.
+pub fn pipe_name() -> str needs { Api, Session } {
+    let session: u32 = 0
+    let _ = Session.of_process(Api.my_pid(), mut session)
+    "\\\\.\\pipe\\OpenXNode.$session"
+}
+
+/// "C:\Opera\opera.exe" to "Opera".
+pub fn app_title(exe: str) -> str {
+    let slash = exe.rfind("\\") ?? INVALID
+    let name = if slash == INVALID { exe.clone() } else { exe[slash + 1..].clone() }
+    let dot = name.rfind(".") ?? name.len()
+    name = name[0..dot].clone()
+    if name.is_empty() { return name }
+    if name.byte(0) >= 128 { name } else { "${std.text.upper(name[0..1].clone())}${name[1..]}" }
+}
+
+/// Puts "Opera (VPN)" on the desktop. Returns false if it couldn't.
+pub fn make_shortcut(xnode: str, exe: str) -> bool needs { std.Unsafe, Api, Com } {
+    let desktop = folder(DESKTOP)
+    if desktop.is_empty() || !exists(xnode) { return false }
+    let name = app_title(exe)
+    let started = Api.com_start(0, 2)
+    let ok = false
+    let link: u64 = 0
+    if Api.com_create(SHELL_LINK, 0, 1, I_SHELL_LINK, mut link) == 0 {
+        let to = wide(xnode)
+        let args = wide("\"$exe\" /s")
+        let about = wide("Opens $name through its VPN")
+        let icon = wide(exe)
+        let at = wide("$desktop\\$name (VPN).lnk")
+        let _ = Com.m1(method(link, 20), link, addr_of16(to.view_of()))
+        let _ = Com.m1(method(link, 11), link, addr_of16(args.view_of()))
+        let _ = Com.m1(method(link, 7), link, addr_of16(about.view_of()))
+        let _ = Com.m2(method(link, 17), link, addr_of16(icon.view_of()), 0)
+        ok = save_link(link, at)
+        keep(to)
+        keep(args)
+        keep(about)
+        keep(icon)
+        release(link)
+    }
+    if started >= 0 { Api.com_end() }
+    ok
+}
+/// The part of a shortcut that reads and writes files, or 0. The caller releases it.
+fn file_part(link: u64) -> u64 needs { std.Unsafe, Api, Com } {
+    let m = alloc(24) // the address of the part, and the id to ask for it with
+    defer free(m)
+    w32(m + 8, I_PERSIST_FILE.a)
+    w8(m + 16, 0xC0)
+    w8(m + 23, 0x46)
+    if Com.m2(method(link, 0), link, m + 8, m) != 0 { 0 } else { r64(m) }
+}
+fn save_link(link: u64, at: Vec<u16>) -> bool needs { std.Unsafe, Api, Com } {
+    let file = file_part(link)
+    if file == 0 { return false }
+    let ok = Com.m2(method(file, 6), file, addr_of16(at.view_of()), 1) >= 0
+    release(file)
+    ok
+}
+
+// ---- called by the app ----
+
+/// A shortcut for this program. The app gets its silent start at the same time. Returns 0 if it couldn't be made.
+@export("at_shortcut")
+pub fn at_shortcut(path: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Api, Com, Task } {
+        if !home().is_empty() { let _ = task(SHORTCUTS, .Add) }
+        if make_shortcut("${parent(my_path())}\\bin\\xnode.exe", std.text.from_utf8_lossy(path)) { 1 } else { 0 }
+    } }
+}

@@ -1,0 +1,7 @@
+namespace openxnode.pack
+
+test "a version resource has the parts Windows looks for" {
+    let r = version_resource(1u64 << 32 | 2 << 16 | 3, "OpenXNode Setup")
+    assert u16_at(r, 0) <= r.len() && r.len() % 4 == 0 && u16_at(r, 2) == 52
+    assert u32_at(r, 40) == 0xFEEF04BD && u32_at(r, 48) == 0x10002 && u32_at(r, 52) == 0x30000
+}

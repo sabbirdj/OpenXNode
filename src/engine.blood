@@ -1,0 +1,384 @@
+/// What the window asks of the engine: start and stop VPNs, pick files, list apps, keep settings, start the app.
+/// A VPN runs in a thread of its own (session.blood). The window looks at its state and message.
+namespace openxnode.win
+
+shareable extern service Desk {
+    fn open_file(how: u64) -> i32 = "GetOpenFileNameW"
+    fn std_handle(which: u32) -> u64 = "GetStdHandle"
+    fn each_window(called: u64, arg: u64) -> i32 = "EnumWindows"
+    fn is_visible(w: u64) -> i32 = "IsWindowVisible"
+    fn owner(w: u64, what: u32) -> u64 = "GetWindow"
+    fn title_len(w: u64) -> i32 = "GetWindowTextLengthW"
+    fn window_info(w: u64, what: u32, mut out: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn window_pid(w: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn find(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    fn post(w: u64, m: u32, a: u64, b: i64) -> i32 = "PostMessageW"
+    fn named_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn allow_front(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    fn new_mutex(security: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn message_box(w: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    @c_symbol("engine_on_window") fn on_window() -> std.ffi.CFn<u64>
+    @c_symbol("engine_pick_main") fn pick_main() -> std.ffi.CFn<u64>
+    @c_symbol("engine_boot_main") fn boot_main() -> std.ffi.CFn<u64>
+}
+
+/// For each kind of picker: whether one is open, and the path it gave.
+const PICKS: u64 = ENGINE + 0x100
+const PICK_SIZE: u64 = 0x700
+const P_BUSY: u64 = 0
+const P_PATH: u64 = 8
+
+// ---- VPNs ----
+
+fn alive(slot: u64) -> bool needs { std.Unsafe, Api } {
+    let t = r64(session(slot) + S_THREAD)
+    t != 0 && Api.wait(t, 0) == TIMED_OUT
+}
+/// The slot of a VPN on the canvas, or MAX_VPNS.
+fn find_session(id: u64) -> u64 needs { std.Unsafe } {
+    for i in 0..MAX_VPNS { if r64(session(i) + S_ID) == id { return i } }
+    MAX_VPNS
+}
+
+/// 0: started. 1: this VPN is still closing. 2: too many are running.
+@export("at_start")
+pub fn at_start(id: u64, config: [u8], path: [u8], apps: [u8]) -> i32 {
+    provide { std.Unsafe, Api, Net, Run } {
+        ready()
+        let slot = find_session(id)
+        if slot < MAX_VPNS && alive(slot) { return 1 }
+        for pass in 0..2u64 { // prefer a slot with no message left to show
+            for i in 0..MAX_VPNS {
+                if slot == MAX_VPNS && !alive(i) && (pass == 1 || r32(session(i) + S_STATE) != ST_ERROR) { slot = i }
+            }
+        }
+        if slot == MAX_VPNS || path.len() > 2000 { return 2 }
+        if r64(VPN_JOB) == 0 {
+            let m = alloc(512)
+            let _ = Net.startup(0x0202, m)
+            w64(VPN_JOB, Run.new_job(0, 0))
+            let _ = Api.fill(m, 0, 512)
+            w32(m + 16, 0x2000) // ends what is in it when this app ends
+            let _ = Run.set_job(r64(VPN_JOB), 9, m, 144)
+            free(m)
+        }
+        let s = session(slot)
+        if r64(s + S_THREAD) != 0 { let _ = Api.close_handle(r64(s + S_THREAD)); w64(s + S_THREAD, 0) }
+        if r64(s + S_ID) != id { w32(s + S_RETRY, 0) }
+        w64(s + S_ID, id)
+        if r64(s + S_STOP) == 0 { w64(s + S_STOP, Run.new_event(0, 1, 0, 0)) }
+        let _ = Run.reset_event(r64(s + S_STOP))
+        put_text(s + S_PATH, 2000, std.text.from_utf8_lossy(path))
+        let copy = alloc(config.len() + 1)
+        if copy == 0 { return 2 }
+        let _ = Api.copy(copy, addr_of(config), config.len())
+        w64(s + S_CONFIG, copy)
+        w64(s + S_CONFIG_LEN, config.len())
+        vpn_apps(slot, std.text.from_utf8_lossy(apps))
+        say(slot, ST_CONNECTING, "Starting")
+        w64(s + S_THREAD, Api.create_thread(0, 0, Run.session_main().raw(), slot, 0, 0))
+        if r64(s + S_THREAD) != 0 { 0 } else { 2 }
+    }
+}
+@export("at_stop")
+pub fn at_stop(id: u64) {
+    provide { std.Unsafe, Api, Run } {
+        ready()
+        let slot = find_session(id)
+        if slot == MAX_VPNS || !alive(slot) { return }
+        say(slot, ST_STOPPING, "Disconnecting")
+        let _ = Run.set_event(r64(session(slot) + S_STOP))
+    }
+}
+/// Called as the app closes: finishes undoing everything first.
+@export("at_quit")
+pub fn at_quit() {
+    provide { std.Unsafe, Api, Run } {
+        ready()
+        for i in 0..MAX_VPNS { if alive(i) { let _ = Run.set_event(r64(session(i) + S_STOP)) } }
+        for i in 0..MAX_VPNS { if r64(session(i) + S_THREAD) != 0 { let _ = Api.wait(r64(session(i) + S_THREAD), 60000) } }
+    }
+}
+@export("at_set_apps")
+pub fn at_set_apps(id: u64, apps: [u8]) {
+    provide { std.Unsafe, Api, Net } {
+        ready()
+        let slot = find_session(id)
+        if slot == MAX_VPNS || !alive(slot) { return }
+        vpn_apps(slot, std.text.from_utf8_lossy(apps))
+        route_recheck()
+    }
+}
+@export("at_state")
+pub fn at_state(id: u64) -> u32 {
+    provide { std.Unsafe, Api } {
+        ready()
+        let slot = find_session(id)
+        if slot == MAX_VPNS { return ST_OFF }
+        Api.lock_shared(ENGINE_LOCK)
+        let v = r32(session(slot) + S_STATE)
+        Api.unlock_shared(ENGINE_LOCK)
+        v
+    }
+}
+@export("at_message")
+pub fn at_message(id: u64, mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        ready()
+        let slot = find_session(id)
+        if slot == MAX_VPNS { return 0 }
+        Api.lock_shared(ENGINE_LOCK)
+        let text = get_text(session(slot) + S_MESSAGE)
+        Api.unlock_shared(ENGINE_LOCK)
+        hand_over(text, mut out)
+    }
+}
+/// 0: connections. 1: bytes. 2: what was blocked.
+@export("at_count")
+pub fn at_count(id: u64, which: u32) -> u64 {
+    provide { std.Unsafe, Api, Net } {
+        ready()
+        let slot = find_session(id)
+        if slot == MAX_VPNS || which > 2 { 0 } else { route_count(slot, which) }
+    }
+}
+
+// ---- choosing files ----
+
+/// Windows keeps a lot loaded after showing a file picker, so a second copy of this program shows it ("--pick0" or
+/// "--pick1"), prints the choice and exits.
+fn show_picker(app: bool) needs { std.Unsafe, Api, Desk } {
+    let m = alloc(8192) // the picker's settings, then the path it gives
+    let kinds = wide_list(if app { ["Programs (*.exe)", "*.exe"] } else { ["OpenVPN profiles (*.ovpn;*.conf)", "*.ovpn;*.conf", "All files", "*.*"] })
+    let title = wide(if app { "Choose an app" } else { "Choose an OpenVPN profile" })
+    w32(m, 152)
+    w64(m + 24, addr_of16(kinds.view_of()))
+    w64(m + 48, m + 512)
+    w32(m + 56, 2048)
+    w64(m + 88, addr_of16(title.view_of()))
+    w32(m + 96, 0x180C)
+    let _ = Api.com_start(0, 2)
+    if Desk.open_file(m) != 0 {
+        let data = std.bytes.of_str(text_at(m + 512))
+        let put: u32 = 0
+        let _ = Api.write_file(Desk.std_handle(0xFFFFFFF5), addr_of(data.view_of()), data.len().to_u32(), mut put, 0)
+        keep(data)
+    }
+    keep(kinds)
+    keep(title)
+    free(m)
+}
+/// Texts one after the other, each with a 0 at the end, and another 0 after the last.
+fn wide_list(all: Vec<str>) -> Vec<u16> needs { std.Unsafe, Api } {
+    let out: Vec<u16> = []
+    for s in all {
+        let w = wide(s)
+        for i in 0..wide_len(addr_of16(w.view_of())) { out.push(w[i]) }
+        out.push(0)
+    }
+    out.push(0)
+    out
+}
+@c_fn("engine_pick_main")
+pub fn engine_pick_main(kind: u64) -> u32 {
+    provide { std.Unsafe, Api, Run, Desk } {
+        let exe = my_path()
+        let path: str = ""
+        let p = new_pipe(true)
+        if p.0 != 0 {
+            let m = alloc(128)
+            w32(m, 104)
+            w32(m + 60, 0x100)
+            w64(m + 88, p.1)
+            let line = wide("\"$exe\" --pick$kind")
+            let ok = Api.create_process(wide(exe), mut line, 0, 0, 1, 0, 0, 0, m, m + 104) != 0
+            let _ = Api.close_handle(p.1)
+            if ok {
+                let _ = Desk.allow_front(r32(m + 120))
+                path = read_pipe(p.0, 1600)
+                let _ = Api.close_handle(r64(m + 104))
+                let _ = Api.close_handle(r64(m + 112))
+            }
+            let _ = Api.close_handle(p.0)
+            free(m)
+        }
+        let at = PICKS + kind * PICK_SIZE
+        Api.lock(ENGINE_LOCK)
+        if !path.is_empty() { put_text(at + P_PATH, 1600, path) }
+        w32(at + P_BUSY, 0)
+        Api.unlock(ENGINE_LOCK)
+    }
+    0
+}
+@export("at_pick")
+pub fn at_pick(kind: u32) {
+    provide { std.Unsafe, Api, Desk } {
+        ready()
+        if kind > 1 { return }
+        let at = PICKS + kind.to_u64() * PICK_SIZE
+        Api.lock(ENGINE_LOCK)
+        let busy = r32(at + P_BUSY) != 0
+        w32(at + P_BUSY, 1)
+        Api.unlock(ENGINE_LOCK)
+        if busy { return }
+        let t = Api.create_thread(0, 0, Desk.pick_main().raw(), kind.to_u64(), 0, 0)
+        if t != 0 { let _ = Api.close_handle(t) } else { w32(at + P_BUSY, 0) }
+    }
+}
+/// The chosen path, once. 0 bytes means nothing new.
+@export("at_picked")
+pub fn at_picked(kind: u32, mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        ready()
+        if kind > 1 { return 0 }
+        let at = PICKS + kind.to_u64() * PICK_SIZE + P_PATH
+        Api.lock(ENGINE_LOCK)
+        let path = get_text(at)
+        w64(at, 0)
+        Api.unlock(ENGINE_LOCK)
+        hand_over(path, mut out)
+    }
+}
+
+// ---- programs with a window ----
+
+const LIST_MOST: u64 = 60
+const LIST_ROW: u64 = 2048
+/// Windows calls this for each window. `list` holds a count, then the paths of the programs so far.
+@c_fn("engine_on_window")
+pub fn engine_on_window(w: u64, list: u64) -> i32 {
+    provide { std.Unsafe, Api, Desk } {
+        let n = r64(list)
+        if n >= LIST_MOST || Desk.is_visible(w) == 0 || Desk.owner(w, 4) != 0 || Desk.title_len(w) == 0 { return 1 }
+        let cloaked: u32 = 0
+        let pid: u32 = 0
+        let _ = Desk.window_info(w, 14, mut cloaked, 4)
+        let _ = Desk.window_pid(w, mut pid)
+        if cloaked != 0 || pid == Api.my_pid() { return 1 }
+        let path = list + 8 + n * LIST_ROW
+        if process(pid, path, 1000) == 0 { return 1 }
+        let name = text_at(path)
+        if std.text.lower(name).ends_with("\\explorer.exe") || name.ends_with("\\ApplicationFrameHost.exe") { return 1 }
+        for i in 0..n { let other = list + 8 + i * LIST_ROW; if same_path(other, wide_len(other), path, false) { return 1 } }
+        w64(list, n + 1)
+    }
+    1
+}
+/// Programs with a window open, one path on each line.
+@export("at_running")
+pub fn at_running(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Desk } {
+        let list = alloc(8 + LIST_MOST * LIST_ROW)
+        let _ = Desk.each_window(Desk.on_window().raw(), list)
+        let all: str = ""
+        for i in 0..r64(list) { all.push(text_at(list + 8 + i * LIST_ROW)); all.push("\n") }
+        free(list)
+        hand_over(all, mut out)
+    }
+}
+
+// ---- files ----
+
+@export("at_read")
+pub fn at_read(path: [u8], mut out: [u8]) -> u64 { provide { std.Unsafe, Api } { give(read_all(std.text.from_utf8_lossy(path), out.len()), mut out) } }
+fn give(data: Vec<u8>, mut out: [u8]) -> u64 {
+    for i in 0..data.len() { out[i] = data[i] }
+    data.len()
+}
+/// Where the canvas and the choices are kept. Tests put their own folder here.
+const TEST_DATA: str = ""
+fn data_file(name: str) -> str needs { std.Unsafe, Api } {
+    let at: str = if TEST_DATA.is_empty() { "${folder(APPDATA)}\\OpenXNode" } else { TEST_DATA }
+    let _ = Api.create_folder(wide(at), 0)
+    "$at\\$name"
+}
+@export("at_load")
+pub fn at_load(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        let path = data_file("settings.txt")
+        // The app was called AppTunnel at first. Its canvas is copied over once, and the old file is left alone.
+        if !exists(path) { let _ = Api.copy_file(wide("${folder(APPDATA)}\\AppTunnel\\settings.txt"), wide(path), 1) }
+        let data = read_all(path, out.len())
+        if !data.is_empty() && !std.text.from_utf8_lossy(data.view_of()).starts_with("graph=") { // from before there were nodes: keep a copy
+            let _ = Api.copy_file(wide(path), wide("$path.old"), 0)
+        }
+        give(data, mut out)
+    }
+}
+@export("at_save")
+pub fn at_save(text: [u8]) { provide { std.Unsafe, Api } { let _ = write_all(data_file("settings.txt"), text) } }
+/// The choices in the Settings panel.
+@export("at_load_options")
+pub fn at_load_options(mut out: [u8]) -> u64 { provide { std.Unsafe, Api } { give(read_all(data_file("options.txt"), out.len()), mut out) } }
+@export("at_save_options")
+pub fn at_save_options(text: [u8]) { provide { std.Unsafe, Api } { let _ = write_all(data_file("options.txt"), text) } }
+
+// ---- starting the app ----
+
+fn asked(flag: str) -> bool needs { std.Unsafe, Api } { text_at(Api.command_line()).contains(flag) }
+/// Whether to open in the tray instead of a window.
+@export("at_in_tray")
+pub fn at_in_tray() -> u32 { provide { std.Unsafe, Api } { if asked(" --tray") { 1 } else { 0 } } }
+/// Whether xnode.exe started the app, which then quits when it isn't needed any more.
+@export("at_once")
+pub fn at_once() -> u32 { provide { std.Unsafe, Api } { if asked(" --once") { 1 } else { 0 } } }
+
+@c_fn("engine_boot_main")
+pub fn engine_boot_main(unused: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, Com, Task, Run, Http } {
+        if asked(" --once") { allow_shortcuts() }
+        clean_adapters()
+        clean_update()
+    } }
+    0
+}
+fn is_administrator() -> bool needs { std.Unsafe, Api, Task } {
+    let token: u64 = 0
+    if Task.open_token(Task.my_process(), 8, mut token) == 0 { return false }
+    let m = alloc(8)
+    let need: u32 = 0
+    let _ = Task.token_info(token, 20, m, 4, mut need)
+    let up = r32(m) != 0
+    free(m)
+    let _ = Api.close_handle(token)
+    up
+}
+/// 0: carry on. 1: leave, because an administrator copy is starting, one is already open, or the user said no.
+@export("at_boot")
+pub fn at_boot() -> u32 {
+    provide { std.Unsafe } { provide { Api, Task, Desk, Http, Log, Pipe } {
+        ready()
+        if asked("\" --pick") { show_picker(asked("\" --pick1")); return 1 }
+        let tray = asked(" --tray")
+        let once = asked(" --once")
+        if !is_administrator() {
+            // If Windows gave no more rights the first time, don't try forever.
+            if asked(" --asked") { let _ = Desk.message_box(0, wide("OpenXNode needs an administrator account to set up VPNs."), wide("OpenXNode"), 0x10030) }
+            else {
+                let args = wide("--asked${if tray { " --tray" } else { "" }}${if once { " --once" } else { "" }}")
+                let _ = Api.shell_execute(0, wide("runas"), wide(my_path()), addr_of16(args.view_of()), 0, 1)
+                keep(args)
+            }
+            return 1
+        }
+        let _ = Desk.new_mutex(0, 0, wide("Local\\OpenXNode.window"))
+        if Api.get_last_error() == 183 {
+            let w = Desk.find(wide("OpenXNode"), 0)
+            if w != 0 && !tray { // it may be in the tray
+                let pid: u32 = 0
+                let _ = Desk.window_pid(w, mut pid)
+                let _ = Desk.allow_front(pid)
+                let _ = Desk.post(w, Desk.named_message(wide("OpenXNode.show")), 0, 0)
+            }
+            return 1
+        }
+        let updated = asked(" --updated")
+        if !updated && !once { if run_update(if tray { 2 } else { 1 }) { return 1 } } // one was waiting: install it, then open
+        note_update(updated)
+        start_remote()
+        clean_log()
+        let t = Api.create_thread(0, 0, Desk.boot_main().raw(), 0, 0, 0)
+        if t != 0 { let _ = Api.close_handle(t) }
+        0
+    } }
+}

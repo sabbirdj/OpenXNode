@@ -1,0 +1,56 @@
+namespace openxnode.win
+
+test "versions compare as numbers, and nothing else counts as one" {
+    assert version_number("0.2.0") > version_number("0.1.9") && version_number("0.10.0") > version_number("0.9.9") && version_number("1.0.0") > version_number("0.99.99")
+    for bad in ["", "1", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1..3", "-1.2.3", "12345.0.0", "1.2.3 "] { assert version_number(bad) == 0 }
+}
+
+test "latest.txt needs a version and a whole checksum" {
+    let sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert read_latest("version=1.2.3\r\nsha256=$sum\r\n") is .Some(it) && it.0 == "1.2.3" && it.1 == sum
+    for bad in ["", "version=1.2.3\n", "version=../../x\nsha256=$sum", "version=1.2.3\nsha256=0123", "version=1.2.3\nsha256=${sum}00", "<html>hello</html>"] { assert read_latest(bad) is .None }
+}
+
+test "an app is called after its program" {
+    assert app_title("C:\\Programs\\Opera\\opera.exe") == "Opera"
+    assert app_title("notes.v2.exe") == "Notes.v2"
+}
+
+test "text goes to Windows and back unchanged" {
+    provide { std.Unsafe, Api } {
+        for s in ["", "a", "C:\\\u{c4}\u{d6}\\\u{65e5}\u{672c}.exe", "\u{1f980} crab"] {
+            let w = wide(s)
+            assert text_at(addr_of16(w.view_of())) == s
+            keep(w)
+        }
+    }
+}
+
+test "files are written whole and read back, and folders are found" {
+    provide { std.Unsafe, Api } {
+        let at = "${parent(my_path())}\\test-\u{e4}.tmp"
+        let data = Vec.filled<u8>(100_000, 7)
+        data[99_999] = 9
+        assert write_all(at, data.view_of())
+        assert exists(at)
+        assert read_all(at, 1_000_000) == data
+        assert read_all(at, 1000).is_empty() // larger than allowed
+        assert delete(at) && !exists(at)
+        assert folder(DESKTOP).len() > 3 && folder(PROGRAM_FILES).contains(":\\")
+    }
+}
+
+test "Windows accepts both startup tasks" {
+    provide { std.Unsafe } { provide { Api, Com, Task } {
+        assert user_sid().starts_with("S-1-5-")
+        assert task(STARTUP, .Check).0 == 0
+        assert task(SHORTCUTS, .Check).0 == 0
+    } }
+}
+
+test "programs that are open are found, others are not" {
+    provide { std.Unsafe, Api } {
+        assert at_is_open(std.bytes.of_str(my_path()).view_of()) == 1
+        assert at_is_open(std.bytes.of_str("C:\\nowhere\\explorer.exe").view_of()) == 0
+    }
+}
