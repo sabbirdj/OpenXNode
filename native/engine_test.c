@@ -5,7 +5,7 @@
 //   engine_test boot                               the startup cleanup
 //   engine_test update <0|1> [run]                 one update check, then what it led to. Build it with
 //                                                  UPDATE_SITE and UPDATE_HOME set to a test server and folder
-//   engine_test startup                            whether Windows accepts the startup task; changes nothing
+//   engine_test startup                            whether Windows accepts the startup tasks; changes nothing
 // All but the first need administrator. Apps are separated by |. A script steers a run through <report>.stage.
 #include "engine.h"
 
@@ -189,7 +189,7 @@ static int test_update(int what, int run) {
 
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "update")) return test_update(atoi(argv[2]), argc > 3);
-    if (argc == 2 && !strcmp(argv[1], "startup")) { HRESULT r = startup_job(3, NULL); printf("startup task: 0x%08lX\n", r); return FAILED(r); }
+    if (argc == 2 && !strcmp(argv[1], "startup")) { HRESULT a = startup_job(STARTUP, 3, NULL), b = startup_job(SHORTCUTS, 3, NULL); printf("startup tasks: 0x%08lX 0x%08lX\n", a, b); return FAILED(a) || FAILED(b); }
     if (argc == 5 && !strcmp(argv[1], "route")) return test_route(argv[2], argv[3], argv[4]);
     if (argc > 3 && !strcmp(argv[1], "lines")) return test_lines(argv[2], argc - 3, argv + 3);
     if (argc == 2 && !strcmp(argv[1], "boot")) { at_boot(); Sleep(12000); return 0; }

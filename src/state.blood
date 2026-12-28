@@ -8,7 +8,7 @@ enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), AddApp(u64), RemoveAp
 
 /// What a menu item does.
 @derive(Eq)
-enum Pick { NewNode(graph.Kind), NewRow, Rename, Duplicate, Unplug, Delete, App(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
+enum Pick { NewNode(graph.Kind), NewRow, Rename, Duplicate, Unplug, Delete, App(str), Shortcut(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
 struct Item { label: str, icon: str = "", hint: str = "", pick: Pick }
 struct Menu {
     x: f32
@@ -114,6 +114,14 @@ struct State {
     update_text: str = ""
     /// 1: quit. 2: restart for an update.
     leave: u32 = 0
+    /// Apps that shortcuts opened, and the Connect nodes that were switched on for them.
+    guests: Vec<Guest> = []
+    lent: Vec<u64> = []
+    /// A shortcut started the app, and it quits when no shortcut needs it.
+    once: bool = false
+    /// When xnode.exe last asked for something, and when the guests were last looked at.
+    asked: f64 = 0.0
+    checked: f64 = 0.0
     tip: str = ""
 }
 const BAR_H: f32 = 42.0

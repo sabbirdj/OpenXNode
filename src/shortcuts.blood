@@ -1,0 +1,130 @@
+/// Opening an app through its VPN, for xnode.exe and the shortcuts that use it.
+///
+/// xnode.exe asks and this answers, once for every question:
+///
+///     run, exe, profile   switch on the VPN that this app is wired to. "profile": it has none, so ask the user for one
+///     look, exe           "wait", "on" or "error", with a text
+///     opened, exe         xnode.exe has started the app: its VPN stays on until the app closes
+///     cancel, exe         it won't
+///     status              what is on, for people
+///     off, exe or nothing switch off this app's VPN, or all of them
+namespace openxnode
+
+/// An app that a shortcut opened, or is about to.
+struct Guest { connect: u64, exe: str, opened: bool = false, seen: bool = false, last: f64 }
+
+fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// Answers what xnode.exe has asked, and switches off the VPNs that no shortcut needs any more.
+fn State.serve(mut s: State) needs { Engine, Window } {
+    let now = Window.now()
+    let buf = Vec.filled<u8>(9000, 0)
+    loop {
+        let n = Engine.ask(mut buf)
+        if n == 0 { break }
+        let part = text_of(buf, n).replace("\r", "").split("\n")
+        let what: str = if part.len() > 1 { part[1].clone() } else { "" }
+        let exe: str = if part.len() > 2 { part[2].clone() } else { "" }
+        let file: str = if part.len() > 3 { part[3].clone() } else { "" }
+        s.asked = now
+        let reply = match what {
+            "run" => s.run_for(exe, file, now)
+            "look" => s.look_for(exe, now)
+            "opened" => {
+                for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) { s.guests[i].opened = true; s.guests[i].last = now } }
+                "ok"
+            }
+            "cancel" => { s.guests.retain { g => !same(g.exe, exe) }; "ok" }
+            "status" => s.status_text()
+            "off" => s.off_for(exe)
+            _ => "error\nThis version of OpenXNode doesn't know that."
+        }
+        Engine.answer(std.num.parse_u64(part[0]) ?? 99, reply)
+    }
+    if now - s.checked >= 1.0 { s.checked = now; s.see_off(now) }
+}
+
+fn State.run_for(mut s: State, exe: str, file: str, now: f64) -> str needs { Engine } {
+    if exe.is_empty() { return "error\nNo program was named." }
+    if !file.is_empty() {
+        s.mark()
+        graph.set_up(mut s.g, exe, file)
+        s.changed()
+    }
+    let apps = graph.group_for(s.g, exe)
+    if apps == 0 { return "profile" }
+    let .Some(p) = graph.index_of(s.g, graph.before(s.g, apps)) else { return "profile" }
+    let .Some(c) = graph.index_of(s.g, graph.after(s.g, apps)) else { return "profile" }
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    if Engine.read(s.g.nodes[p].path, mut buf) == 0 { return "profile" } // moved or deleted
+    let id = s.g.nodes[c].id
+    let engine = s.apps_state(apps)
+    if !s.g.nodes[c].on || engine == ERROR {
+        if !s.g.nodes[c].on && !s.lent.contains(id) { s.lent.push(id) }
+        s.runs.retain { r => r.id / 1_000_000 != id } // forget failed tries
+        s.g.nodes[c].on = true
+        s.note = ""
+    }
+    s.guests.retain { g => !same(g.exe, exe) || g.opened }
+    if !s.is_guest(exe) { s.guests.push(Guest { connect: id, exe: exe.clone(), last: now }) }
+    "wait\nStarting"
+}
+fn State.is_guest(s: State, exe: str) -> bool {
+    for g in s.guests { if same(g.exe, exe) { return true } }
+    false
+}
+fn State.look_for(mut s: State, exe: str, now: f64) -> str {
+    for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) && !s.guests[i].opened { s.guests[i].last = now } }
+    let apps = graph.group_for(s.g, exe)
+    let .Some(c) = graph.index_of(s.g, graph.after(s.g, apps)) else { return "error\nIts VPN was removed from the canvas." }
+    if !s.g.nodes[c].on { return "error\n${if s.note.is_empty() { "Its VPN was switched off." } else { s.note }}" }
+    let id = graph.session_of(s.g, apps)
+    let known = false
+    for r in s.runs { if r.id == id { known = true } }
+    let .Some(k) = s.live_of(id) else { return "wait\nStarting" }
+    let l = s.live[k]
+    if l.engine == ON { return "on" }
+    if !known { return "wait\nStarting" }
+    if l.engine == ERROR || l.engine == LOST { return "error\n${l.message}" }
+    let name: str = if graph.index_of(s.g, graph.before(s.g, apps)) is .Some(p) { graph.title(s.g.nodes[p]) } else { "" }
+    "wait\n${if l.message.is_empty() { "Starting" } else { l.message }}\n$name"
+}
+fn State.off_for(mut s: State, exe: str) -> str {
+    if exe.is_empty() { s.disconnect_all(); return "ok" }
+    let apps = graph.group_for(s.g, exe)
+    let .Some(c) = graph.index_of(s.g, graph.after(s.g, apps)) else { return "error\n${graph.short_name(exe)} has no VPN in OpenXNode." }
+    s.g.nodes[c].on = false
+    "ok"
+}
+fn State.status_text(s: State) -> str {
+    let out: str = ""
+    for n in s.g.nodes {
+        if n.kind != .Apps || n.apps.is_empty() { continue }
+        let .Some(p) = graph.index_of(s.g, graph.before(s.g, n.id)) else { continue }
+        if graph.after(s.g, n.id) == 0 || s.g.nodes[p].path.is_empty() { continue }
+        let names: Vec<str> = []
+        for a in n.apps { names.push(graph.short_name(a)) }
+        out.push("${state_name(s.apps_state(n.id))}: ${std.text.join(names, ", ")} through ${graph.title(s.g.nodes[p])}\n")
+    }
+    if out.is_empty() { "No app has a VPN yet.\n" } else { out }
+}
+
+/// Lets go of apps that have closed. A VPN that a shortcut switched on goes off with the last of them.
+fn State.see_off(mut s: State, now: f64) needs { Engine } {
+    for i in 0..s.guests.len() {
+        if s.guests[i].opened && Engine.is_open(s.guests[i].exe) != 0 { s.guests[i].seen = true; s.guests[i].last = now }
+    }
+    s.guests.retain { g => now - g.last <= patience(g) }
+    let left: Vec<u64> = []
+    for id in s.lent {
+        let needed = false
+        for g in s.guests { if g.connect == id { needed = true } }
+        let .Some(i) = graph.index_of(s.g, id) else { continue }
+        if !s.g.nodes[i].on { continue } // the user was quicker
+        if needed { left.push(id) } else { s.g.nodes[i].on = false }
+    }
+    s.lent = move left
+    if s.once && s.guests.is_empty() && s.lent.is_empty() && s.vpns_on() == 0 && now - s.asked > 6.0 { s.leave = 1 }
+}
+/// How many seconds an app may be missing. Some programs close and open again as they start.
+fn patience(g: Guest) -> f64 { if !g.opened { 12.0 } else if g.seen { 4.0 } else { 40.0 } }

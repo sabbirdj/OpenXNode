@@ -1,0 +1,25 @@
+#include <windows.h>
+#include "version.h"
+1 ICON "..\\native\\app.ico"
+1 RT_MANIFEST "setup.manifest"
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Opens an app through its VPN"
+            VALUE "ProductName", "OpenXNode"
+            VALUE "FileVersion", VERSION_TEXT
+            VALUE "ProductVersion", VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

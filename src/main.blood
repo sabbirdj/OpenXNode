@@ -145,6 +145,7 @@ fn State.poll(mut s: State, seconds: f32) -> bool needs { Engine, Window } {
     }
     n = Engine.picked(KIND_APP, mut buf)
     if n > 0 { let id = s.picking; s.add_app(id, text_of(buf, n)); changed = true }
+    s.serve()
     s.keep_running()
 
     let ids: Vec<u64> = []
@@ -178,10 +179,10 @@ fn State.poll(mut s: State, seconds: f32) -> bool needs { Engine, Window } {
 
 // ---- settings, the tray and updates ----
 
-/// The Connect nodes that are switched on.
+/// The Connect nodes that the user switched on, without those that are on for a shortcut.
 fn State.switched_on(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
-    for n in s.g.nodes { if n.on { out.push(n.id) } }
+    for n in s.g.nodes { if n.on && !s.lent.contains(n.id) { out.push(n.id) } }
     out
 }
 fn State.vpns_on(s: State) -> u64 {
@@ -258,6 +259,7 @@ fn State.keep_outside(mut s: State) -> bool needs { Engine, Window } {
 /// A Windows notification for a VPN that changed while the user was looking elsewhere.
 fn State.tell(s: State, old: u32, now: Live) needs { Window } {
     if !s.opts.notify || old == now.engine { return }
+    if s.lent.contains(now.id / 1_000_000) && now.engine != RECONNECTING && now.engine != LOST { return } // xnode.exe tells the user
     let name: str = "A VPN"
     if graph.index_of(s.g, now.id % 1_000_000) is .Some(i) { name = graph.title(s.g.nodes[i]) }
     match now.engine {
@@ -268,7 +270,7 @@ fn State.tell(s: State, old: u32, now: Live) needs { Window } {
         _ => {}
     }
 }
-fn State.disconnect_all(mut s: State) { for i in 0..s.g.nodes.len() { s.g.nodes[i].on = false } }
+fn State.disconnect_all(mut s: State) { s.lent = []; for i in 0..s.g.nodes.len() { s.g.nodes[i].on = false } }
 
 // ---- pointing ----
 
@@ -457,6 +459,9 @@ fn State.node_menu(mut s: State, id: u64, sx: f32, sy: f32) {
     }
     items.push(Item { label: "Duplicate", pick: .Duplicate })
     if graph.after(s.g, id) != 0 || graph.before(s.g, id) != 0 { items.push(Item { label: "Unplug its wires", pick: .Unplug }) }
+    if graph.index_of(s.g, id) is .Some(i) {
+        for a in s.g.nodes[i].apps { items.push(Item { label: "Desktop shortcut for ${graph.short_name(a)}", icon: a.clone(), pick: .Shortcut(a.clone()) }) }
+    }
     items.push(Item { label: "Delete", hint: "Del", pick: .Delete })
     s.selected = id
     s.open_menu(sx, sy, id, move items)
@@ -495,6 +500,10 @@ fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
         .Unplug => { s.mark(); s.g.wires.retain { w => w.from != id && w.to != id }; s.changed() }
         .Delete => s.delete(id)
         .App(path) => s.add_app(id, path)
+        .Shortcut(path) => {
+            let name = graph.short_name(path)
+            s.note = if Engine.shortcut(path) != 0 { "\"$name (VPN)\" is on your desktop. It opens $name through this VPN." } else { "The shortcut couldn't be made. Install OpenXNode with its Setup first." }
+        }
         .Browse => { s.picking = id; Engine.pick(KIND_APP) }
         .Cut(w) => { s.mark(); graph.cut(mut s.g, w); s.changed() }
         .Tidy => s.act(.Tidy, 0.0, 0.0)
@@ -532,6 +541,7 @@ fn State.act(mut s: State, act: Act, sx: f32, sy: f32) needs { Engine, Window } 
             if engine == STOPPING { return }
             let .Some(i) = graph.index_of(s.g, id) else { return }
             s.g.nodes[i].on = !is_active(engine)
+            s.lent.retain { other => other != id } // the user has it now
             if s.g.nodes[i].on {
                 s.runs.retain { r => r.id / 1_000_000 != id } // forget failed tries
                 let ids: Vec<u64> = []
@@ -709,9 +719,9 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             }
         }
         EV_TRAY => match e.amount {
-            TRAY_OPEN => Window.show()
+            TRAY_OPEN => { s.once = false; Window.show() }
             TRAY_DISCONNECT => s.disconnect_all()
-            TRAY_SETTINGS => { Window.show(); if !s.panel_open() { s.open_settings() } }
+            TRAY_SETTINGS => { s.once = false; Window.show(); if !s.panel_open() { s.open_settings() } }
             _ => s.leave = 1
         }
         EV_EDITED => {
@@ -743,7 +753,9 @@ pub fn main() -> u8 {
         n = Engine.version(mut buf)
         s.version = text_of(buf, n)
         s.startup = Engine.startup()
-        if s.opts.reconnect || s.opts.resume {
+        s.once = Engine.once() != 0
+        s.asked = Window.now()
+        if (s.opts.reconnect && !s.once) || s.opts.resume {
             for i in 0..s.g.nodes.len() { if s.g.nodes[i].kind == .Connect && s.opts.on.contains(s.g.nodes[i].id) { s.g.nodes[i].on = true } }
         }
         if s.opts.resume { s.opts.resume = false; Engine.save_options(options.write(s.opts)) }

@@ -1,0 +1,90 @@
+# Part of try-setup.ps1: opens a program with xnode.exe through a real VPN, whose server runs on this PC.
+$ErrorActionPreference = 'Stop'
+if (-not $env:CI) { throw 'This is meant for a throwaway machine.' }
+$app = "$env:ProgramFiles\OpenXNode"
+$xnode = "$app\bin\xnode.exe"
+$ovpn = "$env:ProgramFiles\OpenVPN\bin\openvpn.exe"
+$dir = New-Item -ItemType Directory -Force "$env:SystemDrive\xnode-test" | ForEach-Object FullName
+$openssl = Get-ChildItem "$env:ProgramFiles\Git\*\bin\openssl.exe" | Select-Object -First 1 -ExpandProperty FullName
+function Note($text) { $text; if ($env:GITHUB_STEP_SUMMARY) { "- $text" >> $env:GITHUB_STEP_SUMMARY } }
+function Assert($what, $ok) { if (-not $ok) { Show-All; throw "FAILED: $what" }; Note "ok: $what" }
+function Show-All {
+    foreach ($f in 'server.log', 'guest.txt') { if (Test-Path "$dir\$f") { "--- $f"; Get-Content "$dir\$f" -Tail 12 } }
+    "--- status: $(& $xnode /status | Out-String)"
+    $open = Get-CimInstance Win32_Process | Where-Object Name -in 'OpenXNode.exe', 'xnode.exe', 'openvpn.exe' | ForEach-Object { "$($_.Name) in session $($_.SessionId)" }
+    $task = schtasks /query /tn 'OpenXNode shortcuts' /fo list /v 2>&1 | Select-String 'Status|Last Result|Logon Mode' | Out-String
+    # Shown on the run's page, also to people who can't open the log.
+    "::error title=Shortcut test::$(($open -join ', ')), this session $((Get-Process -Id $PID).SessionId). $($task -replace '\s+', ' ')"
+}
+function Wait-For($seconds, $test) { for ($i = 0; $i -lt $seconds * 5; $i++) { if (& $test) { return $true }; Start-Sleep -Milliseconds 200 }; $false }
+
+# A server with a made-up key. It takes traffic in and drops it, so what counts is how much arrives.
+Push-Location $dir
+foreach ($n in 'server', 'client') {
+    & $openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=$n" -keyout "$n.key" -out "$n.crt" 2>$null
+    if ($LASTEXITCODE) { throw 'openssl failed' }
+}
+$print = @{}
+foreach ($n in 'server', 'client') { $print[$n] = ((& $openssl x509 -in "$n.crt" -noout -fingerprint -sha256) -split '=')[1] }
+Set-Content server.conf ("port 51999", "proto udp4", "local 127.0.0.1", "dev null", "mode server", "tls-server", "duplicate-cn", "ifconfig-noexec", "topology subnet",
+    "ifconfig 10.77.0.1 255.255.255.0", 'push "topology subnet"', 'push "route-gateway 10.77.0.1"', 'push "ifconfig 10.77.0.2 255.255.255.0"', 'push "redirect-gateway def1"',
+    "dh none", "cert server.crt", "key server.key", "peer-fingerprint `"$($print.client)`"", "keepalive 2 8", "status server.status 1", "verb 3")
+Set-Content test.ovpn ("client", "dev tun", "proto udp4", "remote 127.0.0.1 51999", "nobind", "peer-fingerprint `"$($print.server)`"",
+    "<cert>", (Get-Content client.crt -Raw).Trim(), "</cert>", "<key>", (Get-Content client.key -Raw).Trim(), "</key>")
+$server = Start-Process $ovpn '--config server.conf --log server.log' -WindowStyle Hidden -PassThru
+
+# The program: notes how much it may do, sends 400 KB, and stays open until it is told to close.
+Set-Content guest.c @'
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <stdio.h>
+int main(int n, char **a) {
+    BYTE room[100]; DWORD got; HANDLE t; WSADATA w; char data[1000] = { 0 };
+    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t);
+    GetTokenInformation(t, TokenIntegrityLevel, room, sizeof room, &got);
+    DWORD level = *GetSidSubAuthority(((TOKEN_MANDATORY_LABEL *)room)->Label.Sid, 0);
+    WSAStartup(MAKEWORD(2, 2), &w);
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9999) };
+    inet_pton(AF_INET, "203.0.113.5", &to.sin_addr);
+    for (int i = 0; i < 400; i++) { sendto(s, data, sizeof data, 0, (struct sockaddr *)&to, sizeof to); if (i % 10 == 9) Sleep(5); }
+    FILE *f = fopen("guest.txt", "a"); fprintf(f, "%s level %lu args %d %s\n", strrchr(a[0], '\\') + 1, level, n, n > 1 ? a[1] : ""); fclose(f);
+    for (int i = 0; i < 600 && GetFileAttributesA("close") == INVALID_FILE_ATTRIBUTES && !strstr(a[0], "other"); i++) Sleep(100);
+}
+'@
+& "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -D_CRT_SECURE_NO_WARNINGS guest.c -lws2_32 -ladvapi32 -fuse-ld=lld -o guest.exe
+Copy-Item guest.exe other.exe
+function Get-Arrived { $l = Select-String -Path server.status -Pattern '^client,' -ErrorAction Ignore | Select-Object -First 1; if ($l) { [int64]$l.Line.Split(',')[2] } else { 0 } }
+function Get-Guest { @(Get-Content guest.txt -ErrorAction Ignore) }
+
+try {
+    Assert 'the test VPN server is ready' (Wait-For 20 { Select-String -Path server.log -Pattern 'Initialization Sequence Completed' -Quiet -ErrorAction Ignore })
+
+    # The first time, with permission: the app opens, sets the VPN up and makes its task.
+    $p = Start-Process $xnode "`"$dir\guest.exe`" /s /profile `"$dir\test.ovpn`" -- `"first time`"" -PassThru; $null = $p.Handle
+    Assert 'xnode opens the program the first time' ($p.WaitForExit(90000) -and $p.ExitCode -eq 0)
+    Assert 'the program got its arguments' (Wait-For 10 { (Get-Guest)[-1] -like '*args 2 first time' })
+    Start-Sleep 2
+    $a = Get-Arrived
+    Assert "its traffic went through the VPN ($([int]($a / 1KB)) KB)" ($a -gt 400KB)
+    Assert 'xnode says that it is on' ((& $xnode /status | Out-String) -match 'Connected: guest through test')
+    & .\other.exe; Start-Sleep 2
+    Assert "another program's traffic did not ($([int](((Get-Arrived) - $a) / 1KB)) KB)" ((Get-Arrived) - $a -lt 40KB)
+    Set-Content close ''
+    Assert 'the VPN goes off when the program closes' (Wait-For 40 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+    Assert 'OpenXNode closes by itself' (Wait-For 40 { -not (Get-Process OpenXNode -ErrorAction Ignore) })
+    Assert 'the task for shortcuts is there' ((schtasks /query /tn 'OpenXNode shortcuts' 2>&1 | Out-String) -match 'OpenXNode shortcuts')
+    Remove-Item close
+
+    # From then on, as a shortcut does it: without administrator rights, and without a prompt.
+    $before = (Get-Guest).Count
+    runas /trustlevel:0x20000 "`"$xnode`" `"$dir\guest.exe`" /s" | Out-Null
+    Assert 'a second time without administrator rights' (Wait-For 60 { (Get-Guest | Where-Object { $_ -like 'guest*' }).Count -gt ($before - 1) })
+    $last = Get-Guest | Where-Object { $_ -like 'guest*' } | Select-Object -Last 1
+    Assert "the program has none either ($last)" ($last -match 'level (\d+)' -and [int]$Matches[1] -lt 12288)
+    Set-Content close ''
+    Assert 'and everything closes again' (Wait-For 60 { -not (Get-Process OpenXNode -ErrorAction Ignore) -and -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+} finally {
+    Stop-Process -Id $server.Id -Force -ErrorAction Ignore
+    Pop-Location
+}

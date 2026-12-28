@@ -56,5 +56,13 @@ void     update_boot(int just_ran);
 void     update_clean(void);
 uint32_t at_update_run(uint32_t then);
 
-// startup.c: the task that opens the app when the user signs in.
-HRESULT  startup_job(int want, int *found);
+// startup.c: the scheduled tasks that open the app without an administrator prompt.
+enum { STARTUP, SHORTCUTS };
+HRESULT  startup_job(int which, int want, int *found);
+int      user_sid(wchar_t out[200]);
+
+// shortcut.c, remote.c: xnode.exe.
+void     pipe_name(wchar_t out[80]);
+void     app_title(const wchar_t *exe, wchar_t *out, size_t cap);
+int      make_shortcut(const wchar_t *xnode, const wchar_t *exe);
+void     remote_start(void);

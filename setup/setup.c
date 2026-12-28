@@ -1,7 +1,8 @@
 // OpenXNode's installer. A copy of it, named Uninstall.exe, is the uninstaller.
 //
 //   OpenXNode-Setup.exe            asks, then installs or updates
-//   OpenXNode-Setup.exe /S         the same without asking or showing anything
+//   OpenXNode-Setup.exe /S         the same without asking or showing anything; /nodesktop and /nopath
+//                                  leave out the desktop shortcut and the entry in PATH
 //   OpenXNode-Setup.exe /S /open   and then opens the app, in the tray with /tray; the app updates itself so
 //   Uninstall.exe [/S]             removes OpenXNode (or: OpenXNode-Setup.exe /uninstall)
 //
@@ -27,9 +28,11 @@
 #define UNINSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenXNode"
 #ifdef AT_TEST
 #define ROOT_KEY HKEY_CURRENT_USER
+#define PATH_KEY L"Software\\OpenXNodeTest"
 #define WINDOW_CLASS L"OpenXNodeTest"
 #else
 #define ROOT_KEY HKEY_LOCAL_MACHINE
+#define PATH_KEY L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
 #define WINDOW_CLASS L"OpenXNode"
 #endif
 
@@ -45,8 +48,13 @@ static const unsigned char divert_sys[] = {
 static const unsigned char divert_license[] = {
 #embed "../dist/WinDivert-LICENSE.txt"
 };
+static const unsigned char xnode_exe[] = {
+#embed "../dist/bin/xnode.exe"
+};
+// xnode.exe has a folder of its own, because that one can go on PATH: nobody wants "uninstall" there.
 static const struct { const wchar_t *name; const unsigned char *data; DWORD size; } files[] = {
     { L"OpenXNode.exe", app_exe, sizeof app_exe },
+    { L"bin\\xnode.exe", xnode_exe, sizeof xnode_exe },
     { L"WinDivert.dll", divert_dll, sizeof divert_dll },
     { L"WinDivert64.sys", divert_sys, sizeof divert_sys },
     { L"WinDivert-LICENSE.txt", divert_license, sizeof divert_license },
@@ -58,6 +66,7 @@ static wchar_t problem[600];  // why it failed
 static wchar_t remark[600];   // it worked, but
 static int removing, removed, silent, forget_me, open_after, open_in_tray;
 static int desktop_link = 1; // for an update: whether there is one now
+static int on_path = 1;      // whether people can type "xnode" anywhere; for an update: whether they can now
 static CRITICAL_SECTION told; // guards `doing`
 static wchar_t doing[600] = L"Getting ready";
 static volatile float progress; // 0 to 1
@@ -183,6 +192,51 @@ static int make_link(const wchar_t *at) {
     return ok;
 }
 
+// ---- PATH ----
+
+// Finds our folder in a PATH. Returns where it starts, with its length, or NULL.
+static wchar_t *find_in(wchar_t *all, const wchar_t *ours, size_t *len) {
+    for (wchar_t *at = all;; at++) {
+        size_t n = wcscspn(at, L";"), k = n;
+        if (k && at[k - 1] == L'\\') k--;
+        if (k == wcslen(ours) && !_wcsnicmp(at, ours, k)) { *len = n; return at; }
+        at += n;
+        if (!*at) return NULL;
+    }
+}
+// Adds xnode.exe's folder to PATH, or takes it out, and leaves everything else there exactly as it is.
+// want -1: only look. Returns whether it is there afterwards, or -1 if PATH can't be read or written.
+static int set_path(int want) {
+    HKEY k;
+    DWORD type = 0, size = 0;
+    size_t len;
+    int now = -1;
+    wchar_t ours[MAX_PATH], *all = NULL, *at;
+    in_dir(L"bin", ours);
+    if (RegOpenKeyExW(ROOT_KEY, PATH_KEY, 0, want < 0 ? KEY_READ : KEY_READ | KEY_WRITE, &k)) return -1;
+    if (!RegQueryValueExW(k, L"Path", NULL, &type, NULL, &size) && (type == REG_SZ || type == REG_EXPAND_SZ) && (all = calloc(1, size + sizeof ours + 8))
+        && !RegQueryValueExW(k, L"Path", NULL, &type, (BYTE *)all, &size)) {
+        at = find_in(all, ours, &len);
+        now = at != NULL;
+        if (want >= 0 && want != now) {
+            size_t n = wcslen(all);
+            if (want) swprintf(all + n, MAX_PATH + 2, L"%ls%ls", n && all[n - 1] != L';' ? L";" : L"", ours);
+            else {
+                if (at[len] == L';') len++; else if (at > all) { at--; len++; }
+                memmove(at, at + len, (wcslen(at + len) + 1) * sizeof *at);
+            }
+            if (RegSetValueExW(k, L"Path", 0, type, (const BYTE *)all, (DWORD)(wcslen(all) + 1) * 2)) now = -1;
+            else {
+                now = want;
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 1000, NULL); // for programs opened from now on
+            }
+        }
+    }
+    free(all);
+    RegCloseKey(k);
+    return now;
+}
+
 // ---- OpenVPN ----
 
 #ifndef AT_TEST
@@ -282,6 +336,8 @@ static int install(void) {
     step(L"Copying files", 0.5f);
     int made = SHCreateDirectoryExW(NULL, dir, NULL);
     if (made && made != ERROR_ALREADY_EXISTS && made != ERROR_FILE_EXISTS) return fail(L"Couldn't create the OpenXNode folder.");
+    in_dir(L"bin", path);
+    CreateDirectoryW(path, NULL);
     DWORD size = 0;
     for (size_t i = 0; i < FILES; i++) {
         if (!put_file(files[i].name, files[i].data, files[i].size)) return 0;
@@ -298,6 +354,8 @@ static int install(void) {
     step(L"Adding shortcuts", 0.95f);
     if (!link_path(0, path) || !make_link(path)) return fail(L"Couldn't add OpenXNode to the Start menu.");
     if (link_path(1, path)) { if (desktop_link) make_link(path); else if (exists(path)) DeleteFileW(path); }
+
+    if (set_path(on_path) != on_path && on_path) wcscpy(remark, L"Everything is installed, but xnode couldn't be added to PATH.");
 
     HKEY k;
     if (RegCreateKeyExW(ROOT_KEY, UNINSTALL_KEY, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL)) return fail(L"Couldn't add OpenXNode to Installed apps.");
@@ -357,15 +415,44 @@ static void forget_settings(void) {
 #endif
 }
 
+// The desktop shortcuts that open apps through a VPN: those that lead to our xnode.exe.
+static void remove_app_links(void) {
+    wchar_t at[MAX_PATH], look[MAX_PATH + 20], path[2 * MAX_PATH], to[MAX_PATH], ours[MAX_PATH];
+    WIN32_FIND_DATAW f;
+    if (!folder(CSIDL_DESKTOPDIRECTORY, L"Desktop", at)) return;
+    in_dir(L"bin\\xnode.exe", ours);
+    swprintf(look, MAX_PATH + 20, L"%ls\\* (VPN).lnk", at);
+    HANDLE h = FindFirstFileW(look, &f);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        IShellLinkW *link;
+        IPersistFile *file;
+        swprintf(path, 2 * MAX_PATH, L"%ls\\%ls", at, f.cFileName);
+        *to = 0;
+        if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link))) break;
+        if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file))) {
+            if (SUCCEEDED(IPersistFile_Load(file, path, STGM_READ))) IShellLinkW_GetPath(link, to, MAX_PATH, NULL, 0);
+            IPersistFile_Release(file);
+        }
+        IShellLinkW_Release(link);
+        if (!_wcsicmp(to, ours)) DeleteFileW(path);
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+}
+
 static int uninstall(void) {
     wchar_t path[MAX_PATH];
     if (!close_app()) return fail(L"OpenXNode is still closing. Wait a moment, then try again.");
     step(L"Removing files", 0.8f);
     stop_driver();
+    remove_app_links();
+    set_path(0);
     for (size_t i = 0; i < FILES; i++) {
         in_dir(files[i].name, path);
         if (!remove_file(path)) return fail(L"Some files couldn't be removed. Restart Windows, then try again.");
     }
+    in_dir(L"bin", path);
+    RemoveDirectoryW(path);
     in_dir(L"Update.exe", path); // a downloaded update that was not installed
     remove_file(path);
     in_dir(L"Update.exe.part", path);
@@ -373,6 +460,7 @@ static int uninstall(void) {
     for (int i = 0; i < 2; i++) if (link_path(i, path)) DeleteFileW(path);
 #ifndef AT_TEST
     run_hidden(L"schtasks.exe", L"/Delete /F /TN OpenXNode", 10000, NULL); // "Start with Windows"
+    run_hidden(L"schtasks.exe", L"/Delete /F /TN \"OpenXNode shortcuts\"", 10000, NULL);
     run_hidden(L"netsh.exe", L"advfirewall firewall delete rule name=\"OpenXNode relay\"", 10000, NULL); // only there after a crash
 #endif
     if (forget_me) forget_settings();
@@ -428,14 +516,14 @@ void wn_put(uint64_t, float, float, float, float, uint32_t, float);
 void wn_cursor(uint32_t);
 
 #define WIDE 520.0f
-#define TALL 440.0f
+#define TALL 476.0f
 #define CARD_Y 176.0f // the words and buttons start here
 enum { BG = 0x111113, NODE = 0x1A1A1E, EDGE = 0x33333A, HOVER = 0x3A3A42, TEXT = 0xF0F0F2, MUTED = 0x9A9AA5, FAINT = 0x62626D, WIRE = 0x6A6A76, LIGHT = 0xECECEF, GREEN = 0x3FB56D, AMBER = 0xE0A23C, RED = 0xE5595B };
 enum { ASKING, WORKING, DONE };
 
 static struct {
     int page, shown;    // the page wanted, and the one on screen; they differ while it fades
-    float alpha, bar, glow[3], phase, color[3];
+    float alpha, bar, glow[4], phase, color[3];
     int hover;          // 0 nothing, 1 main button, 2 second button, 3 checkbox
     int update, vpn, open;
     volatile LONG done; // the work has ended: 1 well, 2 badly
@@ -484,7 +572,8 @@ static const wchar_t *main_label(void) {
     return !removing && ui.done == 1 ? L"Open OpenXNode" : L"Close";
 }
 static int has_second(void) { return ui.shown == ASKING || (ui.shown == DONE && !removing && ui.done == 1); }
-static float buttons_y(void) { return 192; }
+static float buttons_y(void) { return 228; }
+static float tick_y(int i) { return removing ? 164 : 146 + (float)i * 34; }
 
 // Inside the card, whose top left corner is at 0, CARD_Y.
 static int under(float x, float y) {
@@ -495,7 +584,8 @@ static int under(float x, float y) {
         if (x >= 264 && x < 424) return 1;
         if (x >= 96 && x < 256) return 2;
     }
-    return ui.shown == ASKING && y >= 144 && y < 176 && x >= 96 && x < 424 ? 3 : 0;
+    if (ui.shown == ASKING && x >= 96 && x < 424) for (int i = 0; i < 2 - removing; i++) if (y >= tick_y(i) && y < tick_y(i) + 32) return 3 + i;
+    return 0;
 }
 
 static void body(wchar_t *out) {
@@ -558,19 +648,21 @@ static void draw(void) {
 
     body(text);
     char look[4200];
-    int tick = removing ? forget_me : desktop_link;
-    int n = snprintf(look, sizeof look, "%d %d %d %d %d %d %d|%ls", ui.shown, (int)ui.done, tick, (int)(ui.glow[0] * 12), (int)(ui.glow[1] * 12), (int)(ui.glow[2] * 12), (int)(ui.bar * 640), text);
+    int ticks[] = { removing ? forget_me : desktop_link, on_path };
+    int n = snprintf(look, sizeof look, "%d %d %d %d %d %d %d %d %d|%ls", ui.shown, (int)ui.done, ticks[0], ticks[1], (int)(ui.glow[0] * 12), (int)(ui.glow[1] * 12), (int)(ui.glow[2] * 12), (int)(ui.glow[3] * 12), (int)(ui.bar * 640), text);
     if (n < 0) n = (int)strlen(look);
     if (wn_card(1, (const uint8_t *)look, (size_t)min(n, 4199), WIDE, TALL - CARD_Y, BG)) {
         words(20, 0, WIDE - 40, 36, title(), 23, 600, TEXT, 1);
         words(44, 44, WIDE - 88, 100, text, 13.5f, 400, MUTED, 3);
         if (ui.shown == ASKING) {
-            const wchar_t *what = removing ? L"Also delete my canvas and saved VPN sign-ins" : L"Put a shortcut on the desktop";
-            float left = removing ? 116 : 162;
-            wn_box(left, 151, 18, 18, 5, tick ? mix(LIGHT, 0xFFFFFF, ui.glow[2]) : mix(NODE, HOVER, ui.glow[2]), tick ? LIGHT : FAINT, 1);
-            const float mark[] = { left + 5, 160.5f, left + 8, 163.5f, left + 13.5f, 156.5f };
-            if (tick) wn_wire(mark, 6, BG, 2, 0, 0);
-            words(left + 28, 146, 300, 28, what, 13, 400, mix(MUTED, TEXT, ui.glow[2]), 0);
+            const wchar_t *what[] = { removing ? L"Also delete my canvas and saved VPN sign-ins" : L"Put a shortcut on the desktop", L"Add xnode to PATH, to use it in any terminal" };
+            for (int i = 0; i < 2 - removing; i++) {
+                float left = 118, y = tick_y(i), glow = ui.glow[2 + i];
+                wn_box(left, y + 7, 18, 18, 5, ticks[i] ? mix(LIGHT, 0xFFFFFF, glow) : mix(NODE, HOVER, glow), ticks[i] ? LIGHT : FAINT, 1);
+                const float mark[] = { left + 5, y + 16.5f, left + 8, y + 19.5f, left + 13.5f, y + 12.5f };
+                if (ticks[i]) wn_wire(mark, 6, BG, 2, 0, 0);
+                words(left + 28, y + 2, 300, 28, what[i], 13, 400, mix(MUTED, TEXT, glow), 0);
+            }
         }
         if (ui.shown == WORKING) {
             wn_box(110, 96, 300, 6, 3, 0x26262B, 0, 0);
@@ -601,6 +693,7 @@ static DWORD WINAPI work(void *unused) {
 static int press(int what) {
     if (ui.page != ui.shown) return 0;
     if (what == 3) { if (removing) forget_me = !forget_me; else desktop_link = !desktop_link; return 0; }
+    if (what == 4) { on_path = !on_path; return 0; }
     if (what == 2) return 1;
     if (what != 1) return 0;
     if (ui.shown == ASKING) {
@@ -624,6 +717,9 @@ static int ask(void) {
     ui.update = exists(exe);
     ui.vpn = removing ? 0 : openvpn_needed();
     ui.open = app_window() != NULL;
+    wchar_t tool[MAX_PATH];
+    in_dir(L"bin\\xnode.exe", tool);
+    if (ui.update && !exists(tool)) on_path = 1; // new since the installed version, so offer it
     const char *name = removing ? "Remove OpenXNode" : "OpenXNode Setup";
     if (!wn_open((const uint8_t *)name, strlen(name), (int)WIDE, (int)TALL)) return 1;
     int motion = wn_motion() != 0;
@@ -658,7 +754,7 @@ static int ask(void) {
         else if (ui.alpha > to) ui.alpha = max(to, ui.alpha - dt * 9);
         if (ui.page != ui.shown && ui.alpha <= 0) { ui.shown = ui.page; ui.hover = 0; }
         if (ui.alpha < 1) still = 0;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             float want = ui.hover == i + 1 ? 1.0f : 0.0f;
             if (fabsf(want - ui.glow[i]) > 0.01f) { ui.glow[i] += (want - ui.glow[i]) * quick; still = 0; } else ui.glow[i] = want;
         }
@@ -697,6 +793,7 @@ int WINAPI wWinMain(HINSTANCE me, HINSTANCE unused, PWSTR line, int show) {
         if (!_wcsicmp(arg[i], L"/S")) silent = 1;
         if (!_wcsicmp(arg[i], L"/uninstall")) removing = 1;
         if (!_wcsicmp(arg[i], L"/nodesktop")) desktop_link = 0;
+        if (!_wcsicmp(arg[i], L"/nopath")) on_path = 0;
         if (!_wcsicmp(arg[i], L"/forget")) forget_me = 1;
         if (!_wcsicmp(arg[i], L"/open")) open_after = 1;
         if (!_wcsicmp(arg[i], L"/tray")) open_in_tray = 1;
@@ -706,6 +803,7 @@ int WINAPI wWinMain(HINSTANCE me, HINSTANCE unused, PWSTR line, int show) {
     wchar_t app[MAX_PATH], link[MAX_PATH];
     in_dir(L"OpenXNode.exe", app);
     if (exists(app) && link_path(1, link)) desktop_link = desktop_link && exists(link);
+    if (exists(app)) on_path = on_path && set_path(-1) == 1;
     CreateMutexW(NULL, FALSE, L"Local\\OpenXNode.setup");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 1;
     int code;

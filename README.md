@@ -20,7 +20,7 @@ Its window is a canvas of nodes joined by wires: a VPN profile goes into a group
 
 Get `OpenXNode-Setup.exe` from the [newest release](https://github.com/sabbirdj/OpenXNode/releases/latest) and run it. It puts OpenXNode in Program Files and the Start menu, and downloads OpenVPN 2.7 from openvpn.net if this PC doesn't have it. It then keeps itself up to date (see Settings below). Remove OpenXNode in Windows Settings, under Installed apps; your canvas and settings are kept unless you tick the box to delete them.
 
-Setup is not code-signed, so Windows may warn about it on other PCs. `/S` installs without asking, and `Uninstall.exe /S` removes it the same way.
+Setup is not code-signed, so Windows may warn about it on other PCs. `/S` installs without asking (`/nodesktop` and `/nopath` leave out the desktop shortcut and the entry in PATH), and `Uninstall.exe /S` removes it the same way.
 
 ## Use it
 
@@ -64,6 +64,31 @@ Open them with the sliders button at the bottom right, Ctrl+comma, or the tray i
 
 Starting with Windows and updating need the copy that Setup installed. Any other copy shows a link to the new version instead.
 
+## Open one app through its VPN
+
+A shortcut can open an app with its VPN and turn the VPN off afterwards, without the OpenXNode window. Click "..." on a group of apps and choose **Desktop shortcut**, or make a shortcut to `xnode.exe` yourself:
+
+    "C:\Program Files\OpenXNode\bin\xnode.exe" "C:\Users\you\AppData\Local\Programs\Opera\opera.exe" /s
+
+- The first time, it asks for the `.ovpn` file, remembers it on the canvas, and Windows asks for permission once. After that it needs no clicks.
+- The app opens once the VPN is connected, never before. If the VPN fails, the app stays closed and you see why.
+- When the app closes, the VPN goes off. OpenXNode closes too if the shortcut started it.
+- The app gets no administrator rights.
+
+In a terminal, if Setup added `xnode` to PATH:
+
+| Command | What it does |
+|---|---|
+| `xnode opera` | Opens it, and shows a small window while it connects |
+| `xnode opera /s` | The same, showing nothing unless something goes wrong |
+| `xnode opera /profile C:\vpn\tokyo.ovpn` | The VPN to use the first time, instead of asking |
+| `xnode firefox -- -private-window` | Passes on everything after `--` |
+| `xnode /shortcut opera` | Puts a shortcut on the desktop |
+| `xnode /off opera`, `xnode /off` | Switches off its VPN, or all of them |
+| `xnode /status` | Shows what is on |
+
+It takes a name that Windows' Run box knows, or a path. Exit codes: 0 done, 1 it didn't work, 2 cancelled, 3 wrong use.
+
 ## Good to know
 
 - If a VPN drops, its apps are blocked until it is back or you turn it off. Other VPNs are not affected. If OpenXNode itself is closed or crashes, all apps go back to your normal internet.
@@ -98,6 +123,7 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `src/graph.blood` | the nodes and wires: rules, saving and layout |
 | `src/rope.blood` | how wires hang and swing |
 | `src/state.blood`, `src/draw.blood` | what the window remembers, its motion, and its drawing |
+| `src/shortcuts.blood` | opening one app through its VPN, for `xnode.exe` |
 | `src/options.blood` | the choices in Settings |
 | `src/profile.blood` | keeps only safe options from an `.ovpn` file |
 | `native/window.c` | the window and drawing, without the graphics driver |
@@ -105,7 +131,9 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `native/match.c`, `native/dns.c` | find which app owns a connection, or asked for a site lookup |
 | `native/route.c` | moves chosen apps' traffic to their VPN |
 | `native/update.c` | finds, checks and starts new versions |
-| `native/startup.c` | starts the app with Windows |
+| `native/startup.c` | starts the app without an administrator prompt: with Windows, or for a shortcut |
+| `native/remote.c`, `native/shortcut.c` | the pipe to `xnode.exe`, and desktop shortcuts |
+| `setup/xnode.c` | `xnode.exe` |
 | `setup/setup.c` | the installer and uninstaller |
 
 ## Privacy

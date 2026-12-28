@@ -110,6 +110,68 @@ pub fn session_of(g: Graph, apps: u64) -> u64 {
     if p == 0 || c == 0 { 0 } else { session_id(c, p) }
 }
 
+// ---- opening one app through its VPN ----
+
+priv fn has(n: Node, exe: str) -> bool {
+    for a in n.apps { if std.text.eq_ignore_ascii_case(a, exe) { return true } }
+    false
+}
+/// The group that an app is opened with: one that is switched on, or else the first that is ready. 0: none is.
+pub fn group_for(g: Graph, exe: str) -> u64 {
+    let found: u64 = 0
+    for n in g.nodes {
+        if n.kind != .Apps || !has(n, exe) { continue }
+        let .Some(p) = index_of(g, before(g, n.id)) else { continue }
+        let .Some(c) = index_of(g, after(g, n.id)) else { continue }
+        if g.nodes[p].path.is_empty() { continue }
+        if g.nodes[c].on { return n.id }
+        if found == 0 { found = n.id }
+    }
+    found
+}
+/// Wires an app to a profile file and a Connect node, using what is on the canvas already where it fits.
+pub fn set_up(mut g: Graph, exe: str, file: str) {
+    let apps = group_for(g, exe)
+    if apps == 0 { for n in g.nodes { if apps == 0 && n.kind == .Apps && has(n, exe) { apps = n.id } } }
+    if apps == 0 { apps = room_for(mut g, exe) }
+    let .Some(a) = index_of(g, apps) else { return }
+    let x = g.nodes[a].x
+    let y = g.nodes[a].y
+    let profile = before(g, apps)
+    if profile == 0 {
+        for n in g.nodes { if n.kind == .Profile && std.text.eq_ignore_ascii_case(n.path, file) { profile = n.id } }
+        if profile == 0 { profile = add(mut g, .Profile, x - STEP_X, y) }
+        let _ = join(mut g, profile, apps)
+    }
+    if index_of(g, profile) is .Some(p) {
+        if !std.text.eq_ignore_ascii_case(g.nodes[p].path, file) { g.nodes[p].name = "" }
+        g.nodes[p].path = file.clone()
+    }
+    if after(g, apps) == 0 {
+        let connect = add(mut g, .Connect, x + STEP_X, y)
+        let _ = join(mut g, apps, connect)
+    }
+}
+/// A group for a new app: the empty row that a new canvas starts with, or a new group below everything.
+priv fn room_for(mut g: Graph, exe: str) -> u64 {
+    let id: u64 = 0
+    let left: f32 = 0.0
+    let end: f32 = 0.0
+    for n in g.nodes {
+        if n.x < left { left = n.x }
+        if n.y + height(n) + 40.0 > end { end = n.y + height(n) + 40.0 }
+        if id != 0 || n.kind != .Apps || !n.apps.is_empty() { continue }
+        if index_of(g, before(g, n.id)) is .Some(p) { if g.nodes[p].path.is_empty() { id = n.id } }
+    }
+    if id == 0 { id = add(mut g, .Apps, left + STEP_X, std.f32.ceil(end / 12.0) * 12.0) }
+    if index_of(g, id) is .Some(i) {
+        let name = short_name(exe)
+        g.nodes[i].name = if name.is_empty() || name.byte(0) >= 128 { name } else { "${std.text.upper(name[0..1].clone())}${name[1..]}" }
+        g.nodes[i].apps.push(exe.clone())
+    }
+    id
+}
+
 priv fn collect(g: Graph) -> Vec<Session> {
     let out: Vec<Session> = []
     for n in g.nodes {

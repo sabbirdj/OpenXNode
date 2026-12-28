@@ -5,16 +5,8 @@ param([switch]$SkipApp, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 if (-not $SkipApp) { & "$root\build.ps1"; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
-$version = [regex]::Match((Get-Content "$root\package.blood" -Raw), 'version:\s*"([^"]+)"').Groups[1].Value
-$rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Select-Object -Last 1
 $out = if ($Test) { "$root\.tools\setup-test" } else { "$root\.tools\setup" }
-New-Item -ItemType Directory -Force $out | Out-Null
-$level = if ($Test) { 'asInvoker' } else { 'requireAdministrator' }
-(Get-Content "$root\setup\setup.manifest.in" -Raw).Replace('@LEVEL@', $level) | Set-Content "$out\setup.manifest" -NoNewline
-$sdk = "$($rc.Directory.Parent.Parent.Parent.FullName)\Include\$($rc.Directory.Parent.Name)"
-Set-Content "$out\version.h" "#define VERSION_NUMBERS $($version.Replace('.', ',')),0`n#define VERSION_TEXT `"$version`"`n#define VERSION L`"$version`""
-& $rc.FullName /nologo /i "$sdk\um" /i "$sdk\shared" /i $out /fo "$out\setup.res" "$root\setup\setup.rc"
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$version = & "$root\setup\resources.ps1" -Name setup -Out $out -Level $(if ($Test) { 'asInvoker' } else { 'requireAdministrator' })
 $exe = if ($Test) { "$out\OpenXNode-Setup.exe" } else { "$root\dist\OpenXNode-Setup.exe" }
 $flags = @('-std=c23', '-O2', '-Wall', '-Wextra', '-municode', '-D_CRT_SECURE_NO_WARNINGS', '-DUNICODE', '-D_UNICODE', "-I$out") + $(if ($Test) { '-DAT_TEST' })
 $flags += '-DWN_CLASS=L"OpenXNodeSetup"', '-DWN_STYLE=(WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX)'

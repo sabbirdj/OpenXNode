@@ -743,8 +743,16 @@ void at_save_options(const uint8_t *text, size_t n) { save_as(L"\\options.txt", 
 static int asked(const wchar_t *flag) { return wcsstr(GetCommandLineW(), flag) != NULL; }
 // Whether to open in the tray instead of a window.
 uint32_t at_in_tray(void) { return (uint32_t)asked(L" --tray"); }
+// Whether xnode.exe started the app, which then quits when it isn't needed any more.
+uint32_t at_once(void) { return (uint32_t)asked(L" --once"); }
 
 static DWORD WINAPI boot_main(void *arg) {
+    wchar_t home[MAX_PATH];
+    int there = 0;
+    if (at_once() && update_home(home)) { // the user allowed it this time, so shortcuts need not ask again
+        startup_job(SHORTCUTS, 2, &there);
+        if (!there) startup_job(SHORTCUTS, 1, NULL);
+    }
     clean_main(arg);
     update_clean();
     return 0;
@@ -760,7 +768,8 @@ uint32_t at_boot(void) {
     if (!up.TokenIsElevated) {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(NULL, exe, MAX_PATH);
-        ShellExecuteW(NULL, L"runas", exe, asked(L" --tray") ? L"--tray" : NULL, NULL, SW_SHOWNORMAL);
+        if (asked(L" --asked")) MessageBoxW(NULL, L"OpenXNode needs an administrator account to set up VPNs.", L"OpenXNode", MB_ICONWARNING | MB_SETFOREGROUND); // Windows gave no more rights: don't try forever
+        else ShellExecuteW(NULL, L"runas", exe, at_once() ? L"--asked --tray --once" : at_in_tray() ? L"--asked --tray" : L"--asked", NULL, SW_SHOWNORMAL);
         return 1;
     }
     CreateMutexW(NULL, FALSE, L"Local\\OpenXNode.window");
@@ -775,8 +784,9 @@ uint32_t at_boot(void) {
         return 1;
     }
     int updated = asked(L" --updated");
-    if (!updated && at_update_run(asked(L" --tray") ? 2 : 1)) return 1; // one was waiting: install it, then open
+    if (!updated && !at_once() && at_update_run(asked(L" --tray") ? 2 : 1)) return 1; // one was waiting: install it, then open
     update_boot(updated);
+    remote_start();
     dns_clean();
     HANDLE t2 = CreateThread(NULL, 0, boot_main, NULL, 0, NULL);
     if (t2) CloseHandle(t2);

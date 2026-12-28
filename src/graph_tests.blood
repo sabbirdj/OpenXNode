@@ -161,3 +161,40 @@ test "a group of apps always keeps a name" {
     rename(mut g, apps, "")
     assert index_of(g, apps) is .Some(i) && title(g.nodes[i]) == "Work"
 }
+
+test "an app without a VPN gets one, and keeps it" {
+    let g = read("") // a new canvas has one empty row
+    let opera = "C:\\Opera\\opera.exe"
+    assert group_for(g, opera) == 0
+    set_up(mut g, opera, "C:\\v\\tokyo.ovpn")
+    let apps = group_for(g, "c:\\OPERA\\Opera.exe")
+    assert apps != 0 && g.nodes.len() == 3
+    assert index_of(g, apps) is .Some(i) && g.nodes[i].name == "Opera" && g.nodes[i].apps == [opera.clone()]
+    // Another app gets a row of its own, and one with the same profile shares it.
+    set_up(mut g, "C:\\Steam\\steam.exe", "C:\\v\\paris.ovpn")
+    assert g.nodes.len() == 6
+    set_up(mut g, "C:\\x\\chat.exe", "C:\\v\\TOKYO.ovpn")
+    assert g.nodes.len() == 8
+    assert before(g, group_for(g, "C:\\x\\chat.exe")) == before(g, apps)
+    for a in 0..g.nodes.len() { for b in 0..a { assert g.nodes[a].x != g.nodes[b].x || std.f32.abs(g.nodes[a].y - g.nodes[b].y) >= 122.0 } }
+    // A new file for an app that has one, because the old one is gone.
+    set_up(mut g, opera, "C:\\w\\tokyo2.ovpn")
+    assert g.nodes.len() == 8 && group_for(g, opera) == apps
+    assert write(read(write(g))) == write(g)
+}
+
+test "setting up uses what is on the canvas" {
+    let g = Graph {}
+    let apps = add(mut g, .Apps, 306.0, 0.0)
+    g.nodes[0].apps.push("C:\\a.exe")
+    assert group_for(g, "C:\\a.exe") == 0
+    set_up(mut g, "C:\\a.exe", "C:\\v.ovpn")
+    assert group_for(g, "C:\\a.exe") == apps && g.nodes.len() == 3
+    // With two groups for one app, the one that is on is used.
+    let _ = add_row(mut g, 0.0, 300.0)
+    g.nodes[3].path = "C:\\w.ovpn"
+    g.nodes[4].apps.push("C:\\a.exe")
+    assert group_for(g, "C:\\a.exe") == apps
+    g.nodes[5].on = true
+    assert group_for(g, "C:\\a.exe") == g.nodes[4].id
+}

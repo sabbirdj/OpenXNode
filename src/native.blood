@@ -71,6 +71,11 @@ extern service Engine {
     fn update_text(mut out: [u8]) -> u64 = "at_update_text"
     fn update_run(then: u32) -> u32 = "at_update_run"
     fn update_page() = "at_update_page"
+    fn once() -> u32 = "at_once"
+    fn ask(mut out: [u8]) -> u64 = "at_ask"
+    fn answer(id: u64, text: [u8]) = "at_answer"
+    fn is_open(path: [u8]) -> u32 = "at_is_open"
+    fn shortcut(path: [u8]) -> u32 = "at_shortcut"
 }
 
 extern service Window {
