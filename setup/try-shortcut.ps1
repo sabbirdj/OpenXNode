@@ -64,7 +64,7 @@ try {
     # The first time, with permission: the app opens, sets the VPN up and makes its task.
     $p = Start-Process $xnode "`"$dir\guest.exe`" /s /profile `"$dir\test.ovpn`" -- `"first time`"" -PassThru; $null = $p.Handle
     Assert 'xnode opens the program the first time' ($p.WaitForExit(90000) -and $p.ExitCode -eq 0)
-    Assert 'the program got its arguments' (Wait-For 10 { (Get-Guest)[-1] -like '*args 2 first time' })
+    Assert 'the program got its arguments' (Wait-For 10 { @(Get-Guest)[-1] -like '*args 2 first time' })
     Start-Sleep 2
     $a = Get-Arrived
     Assert "its traffic went through the VPN ($([int]($a / 1KB)) KB)" ($a -gt 400KB)
@@ -78,9 +78,9 @@ try {
     Remove-Item close
 
     # From then on, as a shortcut does it: without administrator rights, and without a prompt.
-    $before = (Get-Guest).Count
+    $before = @(Get-Guest).Count
     runas /trustlevel:0x20000 "`"$xnode`" `"$dir\guest.exe`" /s" | Out-Null
-    Assert 'a second time without administrator rights' (Wait-For 60 { (Get-Guest | Where-Object { $_ -like 'guest*' }).Count -gt ($before - 1) })
+    Assert 'a second time without administrator rights' (Wait-For 60 { @(Get-Guest | Where-Object { $_ -like 'guest*' }).Count -gt ($before - 1) })
     $last = Get-Guest | Where-Object { $_ -like 'guest*' } | Select-Object -Last 1
     Assert "the program has none either ($last)" ($last -match 'level (\d+)' -and [int]$Matches[1] -lt 12288)
     Set-Content close ''
