@@ -1,0 +1,54 @@
+/// The choices in the Settings panel. They are kept apart from the canvas, so that undo never changes them.
+namespace openxnode.options
+
+pub struct Options {
+    /// Closing the window leaves the app and its VPNs running.
+    tray: bool = true
+    /// Turn on the VPNs that were on last time.
+    reconnect: bool = false
+    notify: bool = true
+    motion: bool = true
+    update: bool = true
+    /// The user has been told once that closing leaves the app in the tray.
+    told: bool = false
+    /// Restarting for an update: turn the VPNs back on this once, whatever `reconnect` says.
+    resume: bool = false
+    /// The Connect nodes that are on.
+    on: Vec<u64> = []
+}
+
+priv fn line(name: str, v: bool) -> str { if v { "$name=1\n" } else { "$name=0\n" } }
+
+pub fn write(o: Options) -> str {
+    let ids: Vec<str> = []
+    for id in o.on { ids.push("$id") }
+    "${line("tray", o.tray)}${line("reconnect", o.reconnect)}${line("notify", o.notify)}${line("motion", o.motion)}${line("update", o.update)}${line("told", o.told)}${line("resume", o.resume)}on=${std.text.join(ids, " ")}\n"
+}
+
+/// Anything missing or damaged keeps its usual value.
+pub fn read(text: str) -> Options {
+    let o = Options {}
+    for raw in text.replace("\r", "").split("\n") {
+        let at = raw.find("=") ?? 0
+        if at == 0 { continue }
+        let key = raw[0..at]
+        let value = raw[at + 1..].clone()
+        if key == "on" {
+            for part in value.split(" ") {
+                let id = std.num.parse_u64(part) ?? 0
+                if id != 0 && !o.on.contains(id) { o.on.push(id) }
+            }
+            continue
+        }
+        if value != "0" && value != "1" { continue }
+        let v = value == "1"
+        if key == "tray" { o.tray = v }
+        if key == "reconnect" { o.reconnect = v }
+        if key == "notify" { o.notify = v }
+        if key == "motion" { o.motion = v }
+        if key == "update" { o.update = v }
+        if key == "told" { o.told = v }
+        if key == "resume" { o.resume = v }
+    }
+    o
+}

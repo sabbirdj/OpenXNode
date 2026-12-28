@@ -1,0 +1,18 @@
+/// OpenXNode: sends only the apps you choose through an OpenVPN connection. Windows only.
+Package {
+    name: "openxnode"
+    version: "0.1.0"
+    entry: "openxnode.main"
+    deps: []
+    ffi: Ffi {
+        symbols: ["at_*", "wn_*"]
+        windows: Link {
+            c_sources: ["native/engine.c", "native/match.c", "native/dns.c", "native/route.c", "native/window.c", "native/update.c", "native/startup.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["ws2_32", "iphlpapi", "advapi32", "shell32", "comdlg32", "credui", "dwmapi", "ole32", "user32", "gdi32", "gdiplus", "msimg32", "winhttp", "bcrypt", "version", "taskschd", "oleaut32", "uuid"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows { icon: "native/app.ico", product: "OpenXNode", description: "OpenXNode" }
+}

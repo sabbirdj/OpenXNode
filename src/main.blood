@@ -1,0 +1,795 @@
+/// OpenXNode: a canvas of nodes that decides which apps use which VPN.
+namespace openxnode
+
+fn text_of(buf: Vec<u8>, n: u64) -> str { std.text.from_utf8_lossy(buf.view_of()[0..n]) }
+
+// ---- changing the graph ----
+
+/// Call before a change, so that it can be undone.
+fn State.mark(mut s: State) {
+    let now = graph.write(s.g)
+    if !s.undo.is_empty() { if s.undo[s.undo.len() - 1] == now { return } }
+    if s.undo.len() >= 60 { let _ = try s.undo.remove(0) }
+    s.undo.push(move now)
+}
+/// Call after a change.
+fn State.changed(mut s: State) needs { Engine } {
+    s.sync()
+    if s.fitting { s.fit() }
+    Engine.save(graph.write(s.g))
+}
+fn State.undo_last(mut s: State) needs { Engine } {
+    let now = graph.write(s.g)
+    while !s.undo.is_empty() {
+        let back = s.undo.pop() ?? ""
+        if back == now || back.is_empty() { continue }
+        let g = graph.read(back)
+        for i in 0..g.nodes.len() {
+            if graph.index_of(s.g, g.nodes[i].id) is .Some(k) { g.nodes[i].on = s.g.nodes[k].on }
+        }
+        s.g = move g
+        s.note = "Undone."
+        s.changed()
+        return
+    }
+    s.note = "Nothing to undo."
+}
+fn State.new_node(mut s: State, kind: graph.Kind, x: f32, y: f32) -> u64 needs { Engine } {
+    s.mark()
+    let id = graph.add(mut s.g, kind, x, y)
+    s.selected = id
+    s.changed()
+    id
+}
+fn State.delete(mut s: State, id: u64) needs { Engine } {
+    if graph.index_of(s.g, id) is .None { return }
+    s.mark()
+    graph.remove(mut s.g, id)
+    if s.selected == id { s.selected = 0 }
+    s.note = "Deleted. Press Ctrl+Z to bring it back."
+    s.changed()
+}
+fn State.add_app(mut s: State, id: u64, path: str) needs { Engine } {
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    for a in s.g.nodes[i].apps { if std.text.eq_ignore_ascii_case(a, path) { return } }
+    s.mark()
+    s.g.nodes[i].apps.push(path.clone())
+    s.changed()
+}
+
+// ---- keeping the VPNs in step with the graph ----
+
+fn State.switch_off(mut s: State, connect: u64, why: str) {
+    if graph.index_of(s.g, connect) is .Some(i) { s.g.nodes[i].on = false }
+    s.note = why.clone()
+}
+fn State.start(mut s: State, v: graph.Session) needs { Engine } {
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    let n = Engine.read(v.path, mut buf)
+    if n == 0 { s.switch_off(v.connect, "Can't read ${graph.short_name(v.path)}. Choose the file again."); return }
+    let c = profile.clean(text_of(buf, n))
+    if !c.problem.is_empty() { s.switch_off(v.connect, c.problem); return }
+    let apps = std.text.join(v.apps, "\n")
+    let code = Engine.start(v.id, c.config, v.path, apps)
+    if code == 1 { return } // still closing: the next check tries again
+    if code != 0 { s.switch_off(v.connect, "Too many VPNs are running. Disconnect one first."); return }
+    s.runs.push(graph.Run { id: v.id, path: v.path.clone(), apps: move apps })
+    if !c.ignored.is_empty() { s.note = "Ignored in this profile: ${std.text.join(c.ignored, ", ")}" }
+}
+fn State.keep_running(mut s: State) needs { Engine } {
+    let ids: Vec<u64> = []
+    for r in s.runs { ids.push(r.id) }
+    let found = graph.sessions(s.g, ids)
+    let busy: Vec<u64> = []
+    for v in found.0 { if is_active(Engine.state(v.id)) { busy.push(v.id) } }
+    for step in graph.steps(s.runs, found.0, busy) {
+        match step {
+            .Stop(id) => {
+                if s.now_exposed(id, found.0) is .Some(app) { s.note = "$app is off the VPN and uses your normal internet now." }
+                Engine.stop(id)
+                s.runs.retain { r => r.id != id }
+            }
+            .Start(id) => {
+                for v in found.0 { if v.id == id { s.start(v) } }
+                if found.1 is .Some(c) { s.note = "${c.app} is already on the VPN for ${c.used_by}. An app can only use one at a time." }
+            }
+            .Apps(id) => {
+                for v in found.0 {
+                    if v.id != id { continue }
+                    let apps = std.text.join(v.apps, "\n")
+                    Engine.set_apps(id, apps)
+                    for i in 0..s.runs.len() { if s.runs[i].id == id { s.runs[i].apps = apps.clone() } }
+                }
+                s.note = if found.1 is .Some(c) { "${c.app} is already on the VPN for ${c.used_by}. An app can only use one at a time." }
+                    else { "Restart an app you just added, so that all of it uses the VPN." }
+            }
+        }
+    }
+    // A Connect node with nothing left to run is off: wiring something in later must not connect by itself.
+    for i in 0..s.g.nodes.len() {
+        if !s.g.nodes[i].on { continue }
+        let id = s.g.nodes[i].id
+        let any = false
+        for v in found.0 { if v.connect == id { any = true } }
+        if !any { s.g.nodes[i].on = false }
+    }
+}
+/// The first app that loses its VPN when `id` stops because of a change to the graph, not a click on Disconnect.
+fn State.now_exposed(s: State, id: u64, want: Vec<graph.Session>) -> Option<str> {
+    if graph.index_of(s.g, id / 1_000_000) is .Some(i) { if !s.g.nodes[i].on { return .None } }
+    if !is_active(if s.live_of(id) is .Some(k) { s.live[k].engine } else { OFF }) { return .None }
+    for r in s.runs {
+        if r.id != id { continue }
+        for app in r.apps.split("\n") {
+            let kept = false
+            for v in want { for a in v.apps { if std.text.eq_ignore_ascii_case(a, app) { kept = true } } }
+            if !kept { return .Some(graph.short_name(app)) }
+        }
+    }
+    .None
+}
+
+/// Picks up what the engine and the file pickers have done. Returns true if anything changed.
+fn State.poll(mut s: State, seconds: f32) -> bool needs { Engine, Window } {
+    let changed = false
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = Engine.picked(KIND_PROFILE, mut buf)
+    if n > 0 {
+        if graph.index_of(s.g, s.picking) is .Some(i) { s.mark(); s.g.nodes[i].path = text_of(buf, n); s.changed() }
+        changed = true
+    }
+    n = Engine.picked(KIND_APP, mut buf)
+    if n > 0 { let id = s.picking; s.add_app(id, text_of(buf, n)); changed = true }
+    s.keep_running()
+
+    let ids: Vec<u64> = []
+    for r in s.runs { ids.push(r.id) }
+    for a in s.g.nodes {
+        if a.kind != .Apps { continue }
+        let id = graph.session_of(s.g, a.id)
+        if id != 0 && !ids.contains(id) { ids.push(id) }
+    }
+    let live: Vec<Live> = []
+    for id in ids {
+        n = Engine.message(id, mut buf)
+        let now = Live { id, engine: Engine.state(id), message: text_of(buf, n), conns: Engine.count(id, 0), bytes: Engine.count(id, 1) }
+        if s.live_of(id) is .Some(k) {
+            let old = s.live[k]
+            if seconds <= 0.0 { now.bytes = old.bytes; now.speed = old.speed } // an extra check: speed is measured between regular ones
+            else if now.engine == ON && now.bytes >= old.bytes {
+                now.speed = old.speed * 0.5 + (now.bytes - old.bytes).to_f32() / seconds * 0.5
+                if now.speed < 40.0 { now.speed = 0.0 }
+            }
+            s.tell(old.engine, now)
+            if now.engine != old.engine || now.message != old.message || now.bytes != old.bytes || now.conns != old.conns || now.speed != old.speed { changed = true }
+        } else { changed = true }
+        live.push(move now)
+    }
+    if live.len() != s.live.len() { changed = true }
+    s.live = move live
+    if s.keep_outside() { changed = true }
+    changed
+}
+
+// ---- settings, the tray and updates ----
+
+/// The Connect nodes that are switched on.
+fn State.switched_on(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in s.g.nodes { if n.on { out.push(n.id) } }
+    out
+}
+fn State.vpns_on(s: State) -> u64 {
+    let n: u64 = 0
+    for l in s.live { if is_active(l.engine) { n += 1 } }
+    n
+}
+fn State.panel_hits(s: State) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(p) = s.panel else { return out }
+    let at = s.panel_at()
+    out.push(Hit { x: at.0 + at.2 - 48.0, y: at.1 + 8.0, w: 38.0, h: 34.0, act: .CloseSettings })
+    if !s.update_line().1.is_empty() { out.push(Hit { x: at.0 + at.2 - 132.0, y: at.1 + at.3 - 43.0, w: 112.0, h: 30.0, act: .Update }) }
+    for i in 0..ROWS {
+        if s.startup == 2 && (i == 0 || i == 5) { continue }
+        let top = std.f32.max(PANEL_HEAD + i.to_f32() * ROW_H - p.scroll, PANEL_HEAD - 4.0)
+        let end = std.f32.min(PANEL_HEAD + (i + 1).to_f32() * ROW_H - p.scroll, at.3 - PANEL_FOOT + 6.0)
+        if end > top { out.push(Hit { x: at.0 + 8.0, y: at.1 + top, w: at.2 - 16.0, h: end - top, act: .Set(i) }) }
+    }
+    out
+}
+fn State.open_settings(mut s: State) needs { Engine } {
+    s.menu = .None
+    s.hover = .None
+    s.startup = Engine.startup() // it can also be changed in Windows
+    for i in 0..ROWS { s.knobs[i] = if s.switched(i) { 1.0 } else { 0.0 } }
+    s.panel = .Some(Panel {})
+}
+fn State.close_settings(mut s: State) {
+    if s.panel is .Some(p) { s.panel = .Some(Panel { closing: true, ..p }) }
+    s.hover = .None
+}
+fn State.toggle(mut s: State, i: u64) needs { Engine, Window } {
+    match i {
+        0 => {
+            let want: u32 = if s.startup == 1 { 0 } else { 1 }
+            s.startup = Engine.set_startup(want)
+            if s.startup != want { s.note = "Windows didn't accept that change." }
+        }
+        1 => s.opts.tray = !s.opts.tray
+        2 => s.opts.reconnect = !s.opts.reconnect
+        3 => s.opts.notify = !s.opts.notify
+        4 => { s.opts.motion = !s.opts.motion; s.motion = s.opts.motion && Window.motion() != 0 }
+        _ => { s.opts.update = !s.opts.update; if s.opts.update { Engine.update(1) } }
+    }
+    Engine.save_options(options.write(s.opts))
+}
+fn State.update_button(mut s: State) needs { Engine } {
+    match s.update {
+        UP_FOUND => if s.startup == 2 { Engine.update_page() } else { Engine.update(2) }
+        UP_READY => s.leave = 2
+        _ => Engine.update(if s.opts.update { 1 } else { 0 })
+    }
+}
+/// Remembers which VPNs are on, and keeps the tray's tip and the update line current.
+fn State.keep_outside(mut s: State) -> bool needs { Engine, Window } {
+    let on = s.switched_on()
+    if on != s.opts.on { s.opts.on = move on; Engine.save_options(options.write(s.opts)) }
+    let vpns: u64 = 0
+    for l in s.live { if l.engine == ON { vpns += 1 } }
+    let tip = if vpns == 0 { "OpenXNode: off" } else if vpns == 1 { "OpenXNode: 1 VPN is on" } else { "OpenXNode: $vpns VPNs are on" }
+    let any: u32 = if s.vpns_on() > 0 { 1 } else { 0 }
+    let whole = "$tip|$any"
+    if whole != s.tip { Window.tray(tip, any); s.tip = whole }
+    let buf = Vec.filled<u8>(400, 0)
+    let n = Engine.update_text(mut buf)
+    let text = text_of(buf, n)
+    let now = Engine.update_state()
+    if now == s.update && text == s.update_text { return false }
+    s.update = now
+    s.update_text = move text
+    true
+}
+/// A Windows notification for a VPN that changed while the user was looking elsewhere.
+fn State.tell(s: State, old: u32, now: Live) needs { Window } {
+    if !s.opts.notify || old == now.engine { return }
+    let name: str = "A VPN"
+    if graph.index_of(s.g, now.id % 1_000_000) is .Some(i) { name = graph.wrapped_name(s.g.nodes[i].path) }
+    match now.engine {
+        ON => Window.notify(if old == RECONNECTING { "VPN is back" } else { "VPN connected" }, name)
+        RECONNECTING => Window.notify("VPN connection lost", "$name: its apps are paused until it is back.")
+        LOST => Window.notify("VPN lost", "$name: ${now.message}")
+        ERROR => if old != STOPPING { Window.notify("VPN couldn't connect", "$name: ${now.message}") }
+        _ => {}
+    }
+}
+fn State.disconnect_all(mut s: State) { for i in 0..s.g.nodes.len() { s.g.nodes[i].on = false } }
+
+// ---- pointing ----
+
+/// What is under a place on the canvas, front to back.
+fn State.node_hits(s: State, n: graph.Node) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(k) = s.look(n.id) else { return out }
+    let x = s.looks[k].x
+    let y = s.looks[k].y
+    let h = graph.height(n)
+    out.push(Hit { x: x + graph.W - 40.0, y: y + 6.0, w: 34.0, h: 32.0, act: .More(n.id) })
+    match n.kind {
+        .Profile => out.push(Hit { x: x + 12.0, y: y + 81.0, w: graph.W - 24.0, h: 30.0, act: .Choose(n.id) })
+        .Apps => {
+            out.push(Hit { x: x + 12.0, y: y + 9.0, w: std.f32.min(n.name.len().to_f32() * 8.0 + 8.0, graph.W - 60.0), h: 26.0, act: .Rename(n.id) })
+            for i in 0..n.apps.len() { out.push(Hit { x: x + graph.W - 38.0, y: y + graph.HEAD + i.to_f32() * graph.ROW, w: 30.0, h: 30.0, act: .RemoveApp(n.id, i) }) }
+            out.push(Hit { x: x + 12.0, y: y + h - 40.0, w: graph.W - 24.0, h: 30.0, act: .AddApp(n.id) })
+        }
+        .Connect => out.push(Hit { x: x + 12.0, y: y + h - 41.0, w: graph.W - 24.0, h: 31.0, act: .Go(n.id) })
+    }
+    out.push(Hit { x, y, w: graph.W, h, act: .Body(n.id) })
+    out
+}
+fn hit_at(all: Vec<Hit>, x: f32, y: f32) -> Option<Act> {
+    for h in all { if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h { return .Some(h.act) } }
+    .None
+}
+fn State.act_at(s: State, sx: f32, sy: f32) -> Option<Act> {
+    if s.panel_open() { return hit_at(s.panel_hits(), sx, sy) }
+    if s.menu is .Some(m) {
+        if m.closing { return .None }
+        if sx < m.x || sx >= m.x + MENU_W || sy < m.y || sy >= m.y + m.height() { return .None }
+        let i = (sy - m.y - 6.0 + m.scroll) / MENU_ROW
+        return if i >= 0.0 && i.to_u64() < m.items.len() { .Some(.Item(i.to_u64())) } else { .None }
+    }
+    if sy >= s.h - BAR_H {
+        let y = s.h - BAR_H + 7.0
+        let bar: Vec<Hit> = [Hit { x: s.w - 266.0, y, w: 66.0, h: 28.0, act: .Add }, Hit { x: s.w - 194.0, y, w: 66.0, h: 28.0, act: .Tidy }, Hit { x: s.w - 122.0, y, w: 66.0, h: 28.0, act: .Fit }, Hit { x: s.w - 50.0, y, w: 38.0, h: 28.0, act: .Settings }]
+        return hit_at(bar, sx, sy)
+    }
+    let p = s.world(sx, sy)
+    for n in s.g.nodes { if n.id == s.selected { if hit_at(s.node_hits(n), p.0, p.1) is .Some(a) { return .Some(a) } } }
+    let found: Option<Act> = .None
+    for n in s.g.nodes { if hit_at(s.node_hits(n), p.0, p.1) is .Some(a) { found = .Some(a) } } // later ones are in front
+    found
+}
+/// The plug near a place on the canvas: its node, and whether it is the right-hand one.
+fn State.plug_at(s: State, x: f32, y: f32, within: f32) -> Option<(u64, bool)> {
+    let best = within
+    let found: Option<(u64, bool)> = .None
+    for n in s.g.nodes {
+        for side in 0..2u64 {
+            let out = side == 1
+            if (out && n.kind == .Connect) || (!out && n.kind == .Profile) { continue }
+            let p = s.plug(n.id, out)
+            let d = std.f32.hypot(p.0 - x, p.1 - y)
+            if d < best { best = d; found = .Some((n.id, out)) }
+        }
+    }
+    found
+}
+/// The wire near a place, and how far along it is.
+fn State.cable_at(s: State, x: f32, y: f32) -> Option<(u64, f32)> {
+    let best: f32 = 9.0 / s.z
+    let found: Option<(u64, f32)> = .None
+    for i in 0..s.cables.len() {
+        let n = rope.nearest(s.cables[i].rope, x, y)
+        if n.0 < best { best = n.0; found = .Some((i, n.1)) }
+    }
+    found
+}
+
+// ---- wires in the hand ----
+
+/// Picks up one end of cable `i`, leaving the other plugged in.
+fn State.pull_out(mut s: State, i: u64, far_end: bool, x: f32, y: f32) {
+    let w = s.cables[i].wire
+    let r = s.cables[i].rope.clone()
+    r.broken = false
+    rope.pluck(mut r, 2.0)
+    s.held = .Some(Held { node: if far_end { w.from } else { w.to }, out: far_end, x, y, was: .Some(w), rope: move r })
+    s.drag = .Wire
+}
+fn State.grab(mut s: State, x: f32, y: f32) -> bool {
+    if s.plug_at(x, y, 15.0) is .Some(p) {
+        for k in 0..s.cables.len() {
+            let i = s.cables.len() - 1 - k
+            let w = s.cables[i].wire
+            if !p.1 && w.to == p.0 { s.pull_out(i, true, x, y); return true }
+            if p.1 && w.from == p.0 && graph.kind_of(s.g, p.0) == .Some(.Apps) { s.pull_out(i, true, x, y); return true }
+        }
+        let at = s.plug(p.0, p.1)
+        s.held = .Some(Held { node: p.0, out: p.1, x, y, rope: rope.new(at.0, at.1, x, y) })
+        s.drag = .Wire
+        return true
+    }
+    if s.cable_at(x, y) is .Some(c) { s.pull_out(c.0, c.1 > 0.5, x, y); return true }
+    false
+}
+fn State.hold_at(mut s: State, x: f32, y: f32) {
+    let .Some(h) = s.held else { return }
+    let snap: u64 = 0
+    if s.plug_at(x, y, 34.0) is .Some(p) {
+        if p.1 != h.out && (if h.out { graph.can_join(s.g, h.node, p.0) } else { graph.can_join(s.g, p.0, h.node) }) { snap = p.0 }
+    }
+    s.held = .Some(Held { node: h.node, out: h.out, x, y, snap, was: h.was, rope: h.rope.clone(), dragged: h.dragged + std.f32.hypot(x - h.x, y - h.y) })
+}
+fn State.let_go(mut s: State) needs { Engine } {
+    let .Some(held) = s.held else { return }
+    let h = held.clone()
+    s.held = .None
+    let old: Option<graph.Wire> = h.was
+    if h.snap != 0 {
+        let w = if h.out { graph.Wire { from: h.node, to: h.snap } } else { graph.Wire { from: h.snap, to: h.node } }
+        if old == .Some(w) { s.take_rope(w, h.rope); return } // back where it was
+        s.mark()
+        if old is .Some(o) { graph.cut(mut s.g, o); s.cables.retain { c => c.wire != o } }
+        let _ = graph.join(mut s.g, w.from, w.to)
+        s.changed()
+        s.take_rope(w, h.rope)
+        return
+    }
+    if old is .Some(o) {
+        s.mark()
+        graph.cut(mut s.g, o)
+        s.take_rope(o, h.rope)
+        s.changed()
+        s.note = "Unplugged. Press Ctrl+Z to undo."
+        return
+    }
+    // A new wire dropped in the open grows the one kind of node that fits it.
+    let .Some(kind) = graph.kind_of(s.g, h.node) else { return }
+    let want = if h.out { graph.kind_after(kind) } else { graph.kind_before(kind) }
+    if want is .Some(k) {
+        if h.dragged > 60.0 {
+            let id = s.new_node(k, if h.out { h.x } else { h.x - graph.W }, h.y - graph.PLUG_Y)
+            let w = if h.out { graph.Wire { from: h.node, to: id } } else { graph.Wire { from: id, to: h.node } }
+            let _ = graph.join(mut s.g, w.from, w.to)
+            s.changed()
+            s.take_rope(w, h.rope)
+            return
+        }
+    }
+    s.falling.push(Falling { rope: h.rope.clone(), color: rgb(WIRE) })
+}
+/// The wire keeps the shape it had in the hand, with a small jolt.
+fn State.take_rope(mut s: State, w: graph.Wire, r: rope.Rope) {
+    for i in 0..s.cables.len() {
+        if s.cables[i].wire != w { continue }
+        s.cables[i].rope = r.clone()
+        rope.pluck(mut s.cables[i].rope, 1.6)
+        s.cables[i].rope.speed = 1.0
+    }
+}
+
+// ---- menus ----
+
+fn State.open_menu(mut s: State, sx: f32, sy: f32, node: u64, move items: Vec<Item>) {
+    let p = s.world(sx, sy)
+    let m = Menu { x: sx, y: sy, items: move items, node, at_x: p.0, at_y: p.1 }
+    m.x = std.f32.clamp(sx, 8.0, std.f32.max(8.0, s.w - MENU_W - 8.0))
+    m.y = std.f32.clamp(sy, 8.0, std.f32.max(8.0, s.h - m.height() - 8.0))
+    s.menu = .Some(move m)
+    s.hover = .None
+}
+fn State.close_menu(mut s: State) {
+    if s.menu is .Some(m) { s.menu = .Some(Menu { closing: true, ..m.clone() }) }
+    s.hover = .None
+}
+fn State.add_menu(mut s: State, sx: f32, sy: f32) {
+    let items: Vec<Item> = [
+        Item { label: "Whole row", hint: "wired", pick: .NewRow }, Item { label: "VPN profile", pick: .NewNode(.Profile) }
+        Item { label: "Apps", pick: .NewNode(.Apps) }, Item { label: "Connect", pick: .NewNode(.Connect) }
+        Item { label: "Tidy up", pick: .Tidy }, Item { label: "Fit everything", hint: "F", pick: .Fit }, Item { label: "Undo", hint: "Ctrl+Z", pick: .Undo }
+    ]
+    s.open_menu(sx, sy, 0, move items)
+}
+fn State.node_menu(mut s: State, id: u64, sx: f32, sy: f32) {
+    let items: Vec<Item> = []
+    if graph.kind_of(s.g, id) == .Some(.Apps) { items.push(Item { label: "Rename", pick: .Rename }) }
+    items.push(Item { label: "Duplicate", pick: .Duplicate })
+    if graph.after(s.g, id) != 0 || graph.before(s.g, id) != 0 { items.push(Item { label: "Unplug its wires", pick: .Unplug }) }
+    items.push(Item { label: "Delete", hint: "Del", pick: .Delete })
+    s.selected = id
+    s.open_menu(sx, sy, id, move items)
+}
+fn State.app_menu(mut s: State, id: u64, sx: f32, sy: f32) needs { Engine } {
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    let buf = Vec.filled<u8>(65536, 0)
+    let n = Engine.running(mut buf)
+    let items: Vec<Item> = [Item { label: "Browse for a program...", pick: .Browse }]
+    for p in text_of(buf, n).split("\n") {
+        if !p.is_empty() && !s.g.nodes[i].apps.contains(p) { items.push(Item { label: graph.short_name(p), icon: p.clone(), pick: .App(p.clone()) }) }
+    }
+    s.open_menu(sx, sy, id, move items)
+}
+fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
+    let .Some(open) = s.menu else { return }
+    let m = open.clone()
+    s.close_menu()
+    if i >= m.items.len() { return }
+    let id = m.node
+    match m.items[i].pick {
+        .NewNode(kind) => { let _ = s.new_node(kind, m.at_x, m.at_y) }
+        .NewRow => { s.mark(); let _ = graph.add_row(mut s.g, m.at_x, m.at_y); s.changed() }
+        .Rename => s.rename(id)
+        .Duplicate => {
+            let .Some(k) = graph.index_of(s.g, id) else { return }
+            s.mark()
+            let copy = graph.Node { id: graph.next_id(s.g), on: false, ..s.g.nodes[k].clone() }
+            copy.x += 30.0
+            copy.y += 30.0
+            if !copy.name.is_empty() { copy.name.push(" copy") }
+            s.selected = copy.id
+            s.g.nodes.push(move copy)
+            s.changed()
+        }
+        .Unplug => { s.mark(); s.g.wires.retain { w => w.from != id && w.to != id }; s.changed() }
+        .Delete => s.delete(id)
+        .App(path) => s.add_app(id, path)
+        .Browse => { s.picking = id; Engine.pick(KIND_APP) }
+        .Cut(w) => { s.mark(); graph.cut(mut s.g, w); s.changed() }
+        .Tidy => s.act(.Tidy, 0.0, 0.0)
+        .Fit => s.act(.Fit, 0.0, 0.0)
+        .Undo => s.undo_last()
+    }
+}
+
+// ---- doing ----
+
+fn State.rename(mut s: State, id: u64) needs { Window } {
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    let .Some(k) = s.look(id) else { return }
+    s.renaming = id
+    Window.view(s.x, s.y, s.z)
+    Window.edit(s.looks[k].x + 12.0, s.looks[k].y + 11.0, graph.W - 60.0, 22.0, s.g.nodes[i].name, 14.0)
+}
+fn State.act(mut s: State, act: Act, sx: f32, sy: f32) needs { Engine, Window } {
+    s.note = ""
+    match act {
+        .Body(id) => { s.selected = id; s.drag = .Node(id); s.moved = false }
+        .More(id) => s.node_menu(id, sx, sy)
+        .Rename(id) => { s.selected = id; s.rename(id) }
+        .Choose(id) => { s.selected = id; if !is_active(s.profile_state(id)) { s.picking = id; Engine.pick(KIND_PROFILE) } }
+        .AddApp(id) => { s.selected = id; s.app_menu(id, sx, sy) }
+        .RemoveApp(id, n) => {
+            if graph.index_of(s.g, id) is .Some(i) {
+                if n < s.g.nodes[i].apps.len() { s.mark(); let _ = try s.g.nodes[i].apps.remove(n); s.changed() }
+            }
+        }
+        .Go(id) => {
+            s.selected = id
+            let engine = s.connect_state(id)
+            if engine == STOPPING { return }
+            let .Some(i) = graph.index_of(s.g, id) else { return }
+            s.g.nodes[i].on = !is_active(engine)
+            if s.g.nodes[i].on {
+                s.runs.retain { r => r.id / 1_000_000 != id } // forget failed tries
+                let ids: Vec<u64> = []
+                let any = false
+                for v in graph.sessions(s.g, ids).0 { if v.connect == id { any = true } }
+                if !any { s.switch_off(id, "Nothing to connect yet. It needs apps, and a profile wired into them.") }
+            }
+        }
+        .Item(i) => s.choose(i)
+        .Add => s.add_menu(s.w - 266.0, s.h - BAR_H - 8.0)
+        .Tidy => { s.mark(); graph.tidy(mut s.g); s.fitting = true; s.changed() }
+        .Fit => { s.fitting = true; s.fit() }
+        .Settings => s.open_settings()
+        .CloseSettings => s.close_settings()
+        .Set(i) => s.toggle(i)
+        .Update => s.update_button()
+    }
+}
+fn State.press(mut s: State, e: Event) needs { Engine, Window } {
+    let sx = e.x.to_f32()
+    let sy = e.y.to_f32()
+    s.last_x = sx
+    s.last_y = sy
+    s.down_x = sx
+    s.down_y = sy
+    if s.panel_open() {
+        let at = s.panel_at()
+        if s.act_at(sx, sy) is .Some(a) { s.act(a, sx, sy) }
+        else if sx < at.0 || sy < at.1 || sx >= at.0 + at.2 || sy >= at.1 + at.3 { s.close_settings() }
+        return
+    }
+    if s.menu is .Some(m) {
+        if !m.closing {
+            if s.act_at(sx, sy) is .Some(a) { s.act(a, sx, sy) } else { s.close_menu() }
+            return
+        }
+    }
+    let p = s.world(sx, sy)
+    let act = s.act_at(sx, sy)
+    if sy < s.h - BAR_H {
+        if s.grab(p.0, p.1) { s.note = ""; return }
+        if act is .None {
+            if e.kind == EV_DOUBLE { s.add_menu(sx, sy) } else { s.drag = .Pan; s.selected = 0; Window.cursor(2) }
+            return
+        }
+    }
+    if act is .Some(a) { s.act(a, sx, sy) }
+}
+/// Returns true if the picture has to change.
+fn State.move_to(mut s: State, sx: f32, sy: f32) -> bool needs { Window } {
+    let was = s.hover
+    let dx = sx - s.last_x
+    let dy = sy - s.last_y
+    s.last_x = sx
+    s.last_y = sy
+    match s.drag {
+        .Pan => {
+            s.fitting = false
+            s.to_x += dx
+            s.to_y += dy
+            s.keep_in_view()
+            s.x = s.to_x
+            s.y = s.to_y
+        }
+        .Node(id) => {
+            let .Some(i) = graph.index_of(s.g, id) else { return false }
+            if !s.moved { // a click with a shaky hand is still a click
+                if std.f32.hypot(sx - s.down_x, sy - s.down_y) < 5.0 { return false }
+                s.mark()
+                s.moved = true
+                s.fitting = false
+                Window.cursor(2)
+            }
+            s.g.nodes[i].x = s.g.nodes[i].x + dx / s.z
+            s.g.nodes[i].y = s.g.nodes[i].y + dy / s.z
+            if s.look(id) is .Some(k) { s.looks[k].x = s.g.nodes[i].x; s.looks[k].y = s.g.nodes[i].y }
+        }
+        .Wire => { let p = s.world(sx, sy); s.hold_at(p.0, p.1) }
+        .None => {
+            let p = s.world(sx, sy)
+            let over = s.act_at(sx, sy)
+            let on_canvas = s.menu is .None && !s.panel_open() && sy < s.h - BAR_H
+            let on_wire = on_canvas && (s.plug_at(p.0, p.1, 15.0) is .Some(_) || (over is .None && s.cable_at(p.0, p.1) is .Some(_)))
+            s.hover = if on_wire { .None } else { over }
+            let hand = on_wire
+            if over is .Some(a) { hand = hand || !(a is .Body(_)) }
+            Window.cursor(if hand { 1 } else { 0 })
+            return s.hover != was
+        }
+    }
+    true
+}
+fn State.release(mut s: State) needs { Engine, Window } {
+    let was_node: u64 = 0
+    let was_wire = false
+    let was_pan = false
+    match s.drag { .Node(id) => was_node = id, .Wire => was_wire = true, .Pan => was_pan = true, .None => {} }
+    s.drag = .None
+    if was_node != 0 && s.moved {
+        if graph.index_of(s.g, was_node) is .Some(i) { // settle on the grid
+            s.g.nodes[i].x = std.f32.round(s.g.nodes[i].x / 12.0) * 12.0
+            s.g.nodes[i].y = std.f32.round(s.g.nodes[i].y / 12.0) * 12.0
+        }
+        s.changed()
+    }
+    if was_wire { s.let_go() }
+    if was_node != 0 || was_wire || was_pan { Window.cursor(0) }
+}
+
+/// Returns true if the picture may have changed.
+fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
+    let sx = e.x.to_f32()
+    let sy = e.y.to_f32()
+    match e.kind {
+        EV_SIZE => { s.w = e.w.to_f32(); s.h = e.h.to_f32(); if s.fitting { s.fit(); s.x = s.to_x; s.y = s.to_y; s.z = s.to_z } else { s.keep_in_view() } }
+        EV_DOWN => s.press(e)
+        EV_DOUBLE => s.press(e)
+        EV_MOVE => return s.move_to(sx, sy)
+        EV_UP => s.release()
+        EV_LEAVE => s.hover = .None
+        EV_RIGHT => {
+            if s.panel_open() { return false }
+            s.note = ""
+            if sy >= s.h - BAR_H { return true }
+            s.menu = .None
+            let p = s.world(sx, sy)
+            match s.act_at(sx, sy) {
+                .Some(.Body(id)) => s.node_menu(id, sx, sy)
+                .Some(.Rename(id)) => s.node_menu(id, sx, sy)
+                .None => {
+                    if s.cable_at(p.0, p.1) is .Some(c) {
+                        let cut: Vec<Item> = [Item { label: "Unplug this wire", pick: .Cut(s.cables[c.0].wire) }]
+                        s.open_menu(sx, sy, 0, move cut)
+                    } else { s.add_menu(sx, sy) }
+                }
+                _ => {}
+            }
+        }
+        EV_WHEEL => {
+            if s.panel is .Some(p) {
+                let most = std.f32.max(PANEL_HEAD + ROWS.to_f32() * ROW_H + PANEL_FOOT - s.panel_at().3, 0.0)
+                s.panel = .Some(Panel { scroll: std.f32.clamp(p.scroll - e.amount.to_f32() * 0.4, 0.0, most), ..p })
+                return true
+            }
+            if s.menu is .Some(m) {
+                let most = std.f32.max(m.items.len().to_f32() * MENU_ROW + 12.0 - m.height(), 0.0)
+                let to = std.f32.clamp(m.scroll_to - e.amount.to_f32() * 0.8, 0.0, most)
+                s.menu = .Some(Menu { scroll_to: to, ..m.clone() })
+                return true
+            }
+            s.fitting = false
+            if e.w != 0 { s.to_x += e.amount.to_f32() * 0.7 } else { s.to_y += e.amount.to_f32() * 0.7 }
+            s.keep_in_view()
+        }
+        EV_ZOOM => { if s.panel_open() { return false }; s.zoom_at(sx, sy, std.f32.exp(e.amount.to_f32() * 0.0011)); s.keep_in_view() }
+        EV_KEY => {
+            if s.panel_open() { if e.amount == 27 { s.close_settings() }; return true }
+            if e.amount == 188 && e.w != 0 { s.open_settings() } // Ctrl+comma
+            if e.amount == 27 {
+                if s.menu is .Some(_) { s.close_menu() }
+                if s.held is .Some(h) { let r = h.rope.clone(); let old = h.was; s.held = .None; s.drag = .None; if old is .Some(w) { s.take_rope(w, r) } }
+                s.selected = 0
+            }
+            if e.amount == 46 && s.selected != 0 { let id = s.selected; s.delete(id) }
+            if e.amount == 90 && e.w != 0 { s.undo_last() }
+            if e.amount == 70 { s.act(.Fit, 0.0, 0.0) }
+        }
+        EV_CLOSE => {
+            if !s.opts.tray { s.leave = 1; return true }
+            Window.hide()
+            if !s.opts.told {
+                Window.notify("OpenXNode is still running", "Its icon is in the tray, next to the clock. Right-click it to quit, or change this in Settings.")
+                s.opts.told = true
+                Engine.save_options(options.write(s.opts))
+            }
+        }
+        EV_TRAY => match e.amount {
+            TRAY_OPEN => Window.show()
+            TRAY_DISCONNECT => s.disconnect_all()
+            TRAY_SETTINGS => { Window.show(); if !s.panel_open() { s.open_settings() } }
+            _ => s.leave = 1
+        }
+        EV_EDITED => {
+            let buf = Vec.filled<u8>(1024, 0)
+            let n = Window.edited(mut buf)
+            let name = text_of(buf, n).trim().clone()
+            if e.amount != 0 && !name.is_empty() {
+                if graph.index_of(s.g, s.renaming) is .Some(i) { if s.g.nodes[i].name != name { s.mark(); s.g.nodes[i].name = move name; s.changed() } }
+            }
+            s.renaming = 0
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { Engine, Window } {
+        if Engine.boot() != 0 { return 0 }
+        if Window.open("OpenXNode", 980, 620) == 0 { return 1 }
+        let buf = Vec.filled<u8>(262_144, 0)
+        let n = Engine.load(mut buf)
+        let s = State { g: graph.read(text_of(buf, n)) }
+        n = Engine.load_options(mut buf)
+        s.opts = options.read(text_of(buf, n))
+        s.motion = s.opts.motion && Window.motion() != 0
+        n = Engine.version(mut buf)
+        s.version = text_of(buf, n)
+        s.startup = Engine.startup()
+        if s.opts.reconnect || s.opts.resume {
+            for i in 0..s.g.nodes.len() { if s.g.nodes[i].kind == .Connect && s.opts.on.contains(s.g.nodes[i].id) { s.g.nodes[i].on = true } }
+        }
+        if s.opts.resume { s.opts.resume = false; Engine.save_options(options.write(s.opts)) }
+        match Engine.updated() { 1 => s.note = "OpenXNode is now version ${s.version}.", 2 => s.note = "The update couldn't be installed. This is still version ${s.version}.", _ => {} }
+        s.sync()
+        s.fit()
+        s.x = s.to_x
+        s.y = s.to_y
+        s.z = s.to_z
+        let _ = s.poll(0.0)
+        s.draw()
+        if Engine.in_tray() == 0 { Window.show() }
+        let last = Window.now()
+        let next_check = last + 20.0 // not while everything else is starting
+        let polled = last
+        let moving: u32 = 2
+        loop {
+            // 60 pictures a second while things move, 30 for traffic alone, and none at rest.
+            let started = Window.now()
+            let wait: f64 = if moving == 2 { 16.6 } else if moving == 1 { 33.0 } else { 250.0 }
+            let spent = (started - last) * 1000.0
+            let e = Event {}
+            Window.next(mut e, if wait > spent { wait - spent } else { 0.0 })
+            let dirty = false
+            let count: u64 = 0
+            while e.kind != EV_TICK && count < 64 { // everything that has happened, then one picture
+                if s.on(e) { dirty = true }
+                Window.next(mut e, 0.0)
+                count += 1
+            }
+            if s.leave != 0 {
+                if s.leave == 2 { s.opts.resume = true; Engine.save_options(options.write(s.opts)) }
+                Window.hide()
+                Window.tray_end()
+                Engine.quit()
+                let _ = Engine.update_run(if s.leave == 2 { 1 } else { 0 })
+                return 0
+            }
+            let now = Window.now()
+            if now >= next_check { next_check = now + 21600.0; if s.opts.update { Engine.update(1) } }
+            if now - polled >= 0.25 || dirty {
+                let since = if now - polled >= 0.25 { (now - polled).to_f32() } else { 0.0 }
+                if since > 0.0 || s.wants_poll() { if s.poll(since) { dirty = true }; if since > 0.0 { polled = now } }
+            }
+            if Window.hidden() != 0 { moving = 0; last = now; continue }
+            let dt = std.f32.min((now - last).to_f32(), 0.05)
+            last = now
+            moving = s.advance(dt)
+            if moving != 0 || dirty { s.draw() }
+        }
+        0
+    }
+}
+/// True while a Connect node was just switched and the engine has not been told.
+fn State.wants_poll(s: State) -> bool {
+    for n in s.g.nodes {
+        if n.kind != .Connect { continue }
+        let running = false
+        for r in s.runs { if r.id / 1_000_000 == n.id { running = true } }
+        if running != n.on { return true }
+    }
+    false
+}

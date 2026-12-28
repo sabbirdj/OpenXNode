@@ -1,0 +1,311 @@
+/// The node graph: profiles feed groups of apps, and groups of apps feed Connect nodes.
+///
+///     Profile --> Apps --> Connect
+///
+/// This file has the rules, the saved format and the sizes, with nothing that needs a window.
+namespace openxnode.graph
+
+@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect }
+
+pub struct Node {
+    id: u64
+    kind: Kind
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// Apps only.
+    name: str = ""
+    apps: Vec<str> = []
+    /// Profile only: the .ovpn file.
+    path: str = ""
+    /// Connect only: switched on. Never saved, so nothing connects by itself.
+    on: bool = false
+}
+@derive(Eq, Copy, Show) pub struct Wire { from: u64, to: u64 }
+pub struct Graph { nodes: Vec<Node> = [], wires: Vec<Wire> = [] }
+
+// ---- finding ----
+
+pub fn index_of(g: Graph, id: u64) -> Option<u64> {
+    for i in 0..g.nodes.len() { if g.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn kind_of(g: Graph, id: u64) -> Option<Kind> {
+    if index_of(g, id) is .Some(i) { .Some(g.nodes[i].kind) } else { .None }
+}
+pub fn next_id(g: Graph) -> u64 {
+    let top: u64 = 0
+    for n in g.nodes { if n.id > top { top = n.id } }
+    top + 1
+}
+/// What a node's wire leads to, or comes from. 0: nothing.
+pub fn after(g: Graph, id: u64) -> u64 {
+    for w in g.wires { if w.from == id { return w.to } }
+    0
+}
+pub fn before(g: Graph, id: u64) -> u64 {
+    for w in g.wires { if w.to == id { return w.from } }
+    0
+}
+
+// ---- wiring ----
+
+/// The kind a node's right side plugs into, and the kind its left side takes.
+pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
+pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Profile => .None, .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
+
+pub fn can_join(g: Graph, from: u64, to: u64) -> bool {
+    let .Some(a) = kind_of(g, from) else { return false }
+    let .Some(b) = kind_of(g, to) else { return false }
+    kind_after(a) == .Some(b)
+}
+
+/// Plugs `from` into `to`. A group of apps has one profile and one Connect, so an older wire makes way.
+pub fn join(mut g: Graph, from: u64, to: u64) -> bool {
+    if !can_join(g, from, to) { return false }
+    let into_apps = kind_of(g, to) == .Some(.Apps)
+    let kept: Vec<Wire> = []
+    for w in g.wires {
+        let old = if into_apps { w.to == to } else { w.from == from }
+        if !old { kept.push(w) }
+    }
+    kept.push(Wire { from, to })
+    g.wires = move kept
+    true
+}
+pub fn cut(mut g: Graph, wire: Wire) { g.wires.retain { w => w != wire } }
+
+pub fn add(mut g: Graph, kind: Kind, x: f32, y: f32) -> u64 {
+    let id = next_id(g)
+    let groups: u64 = 1
+    for n in g.nodes { if n.kind == .Apps { groups += 1 } }
+    g.nodes.push(Node { id, kind, x, y, name: if kind == .Apps { "Apps $groups" } else { "" } })
+    id
+}
+pub fn remove(mut g: Graph, id: u64) {
+    g.wires.retain { w => w.from != id && w.to != id }
+    g.nodes.retain { n => n.id != id }
+}
+/// Profile, Apps and Connect, already wired. Returns the Apps node.
+pub fn add_row(mut g: Graph, x: f32, y: f32) -> u64 {
+    let p = add(mut g, .Profile, x, y)
+    let a = add(mut g, .Apps, x + STEP_X, y)
+    let c = add(mut g, .Connect, x + STEP_X * 2.0, y)
+    let _ = join(mut g, p, a)
+    let _ = join(mut g, a, c)
+    a
+}
+
+// ---- which VPNs to run ----
+
+/// One VPN: everything that reaches a Connect node from one profile.
+pub struct Session { id: u64, connect: u64, profile: u64, name: str, path: str, apps: Vec<str> }
+pub struct Clash { app: str, used_by: str }
+
+pub fn session_id(connect: u64, profile: u64) -> u64 { connect * 1_000_000 + profile }
+/// The VPN a group of apps belongs to, whether or not it is running. 0: not fully wired.
+pub fn session_of(g: Graph, apps: u64) -> u64 {
+    let p = before(g, apps)
+    let c = after(g, apps)
+    if p == 0 || c == 0 { 0 } else { session_id(c, p) }
+}
+
+priv fn collect(g: Graph) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for n in g.nodes {
+        if n.kind != .Apps || n.apps.is_empty() { continue }
+        let .Some(c) = index_of(g, after(g, n.id)) else { continue }
+        let .Some(p) = index_of(g, before(g, n.id)) else { continue }
+        if !g.nodes[c].on || g.nodes[p].path.is_empty() { continue }
+        let id = session_id(g.nodes[c].id, g.nodes[p].id)
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].id == id { at = .Some(i) } }
+        if at is .Some(i) { for a in n.apps { out[i].apps.push(a.clone()) } }
+        else { out.push(Session { id, connect: g.nodes[c].id, profile: g.nodes[p].id, name: n.name.clone(), path: g.nodes[p].path.clone(), apps: n.apps.clone() }) }
+    }
+    out
+}
+
+/// The VPNs that should be running. An app can only be on one, and the one already running keeps it.
+pub fn sessions(g: Graph, running: Vec<u64>) -> (Vec<Session>, Option<Clash>) {
+    let out: Vec<Session> = []
+    let clash: Option<Clash> = .None
+    let all = collect(g)
+    for turn in 0..2u64 {
+        for s in all {
+            if running.contains(s.id) != (turn == 0) { continue }
+            let mine: Vec<str> = []
+            for a in s.apps {
+                let taken = false
+                for o in out {
+                    for b in o.apps {
+                        if std.text.eq_ignore_ascii_case(a, b) { taken = true; clash = .Some(Clash { app: short_name(a), used_by: o.name.clone() }) }
+                    }
+                }
+                for b in mine { if std.text.eq_ignore_ascii_case(a, b) { taken = true } }
+                if !taken { mine.push(a.clone()) }
+            }
+            if !mine.is_empty() { out.push(Session { id: s.id, connect: s.connect, profile: s.profile, name: s.name.clone(), path: s.path.clone(), apps: move mine }) }
+        }
+    }
+    (move out, move clash)
+}
+
+/// What the engine was last told about a VPN.
+pub struct Run { id: u64, path: str, apps: str }
+@derive(Eq, Copy, Show) pub enum Step { Start(u64), Stop(u64), Apps(u64) }
+
+/// How to get from what is running to what should be. `busy` are VPNs the engine still has open.
+pub fn steps(runs: Vec<Run>, want: Vec<Session>, busy: Vec<u64>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for r in runs {
+        let keep = false
+        for w in want { if w.id == r.id && w.path == r.path { keep = true } }
+        if !keep { out.push(.Stop(r.id)) }
+    }
+    for w in want {
+        let known = false
+        for r in runs {
+            if r.id != w.id { continue }
+            known = true
+            if r.path == w.path && r.apps != std.text.join(w.apps, "\n") { out.push(.Apps(w.id)) }
+        }
+        if !known && !busy.contains(w.id) { out.push(.Start(w.id)) }
+    }
+    out
+}
+
+// ---- sizes, in canvas units ----
+
+pub const W: f32 = 216.0
+pub const STEP_X: f32 = 306.0
+pub const HEAD: f32 = 42.0
+pub const ROW: f32 = 32.0
+/// How far down a node its plugs are.
+pub const PLUG_Y: f32 = 58.0
+
+pub fn height(n: Node) -> f32 {
+    match n.kind {
+        .Profile => 122.0
+        .Apps => HEAD + n.apps.len().to_f32() * ROW + 46.0
+        .Connect => 146.0
+    }
+}
+
+/// Lines everything up in rows, one per Connect node.
+pub fn tidy(mut g: Graph) {
+    let placed: Vec<u64> = []
+    let y: f32 = 0.0
+    let order: Vec<u64> = []
+    for n in g.nodes { if n.kind == .Connect { order.push(n.id) } }
+    order.push(0) // then the groups with no Connect
+    for c in order {
+        let top = y
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].kind != .Apps || after(g, g.nodes[i].id) != c { continue }
+            let id = g.nodes[i].id
+            g.nodes[i].x = STEP_X
+            g.nodes[i].y = y
+            let tall = height(g.nodes[i])
+            let p = before(g, id)
+            if !placed.contains(p) {
+                if index_of(g, p) is .Some(k) {
+                    g.nodes[k].x = 0.0
+                    g.nodes[k].y = y
+                    placed.push(p)
+                    if height(g.nodes[k]) > tall { tall = height(g.nodes[k]) }
+                }
+            }
+            y += tall + 48.0
+        }
+        if index_of(g, c) is .Some(k) {
+            g.nodes[k].x = STEP_X * 2.0
+            g.nodes[k].y = top
+            if y < top + height(g.nodes[k]) + 48.0 { y = top + height(g.nodes[k]) + 48.0 }
+        }
+    }
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].kind != .Profile || placed.contains(g.nodes[i].id) { continue }
+        g.nodes[i].x = 0.0
+        g.nodes[i].y = y
+        y += height(g.nodes[i]) + 48.0
+    }
+}
+
+// ---- names ----
+
+/// "C:\Apps\Discord.exe" -> "Discord"
+pub fn short_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { from = i + 1 } }
+    let end = path.len()
+    for ending in [".exe", ".EXE", ".ovpn", ".conf"] {
+        if end == path.len() && end > from + ending.len() && path.ends_with(ending) { end -= ending.len() }
+    }
+    path[from..end].clone()
+}
+/// Underscores become spaces, so that a long profile name wraps between words.
+pub fn wrapped_name(path: str) -> str { short_name(path).replace("_", " ") }
+
+// ---- saved as text ----
+
+pub fn write(g: Graph) -> str {
+    let out: str = "graph=1\n"
+    for n in g.nodes {
+        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect" }
+        out.push("node=${n.id} $kind ${n.x.to_i64()} ${n.y.to_i64()}\n")
+        if n.kind == .Apps { out.push("name=${n.name}\n") }
+        if n.kind == .Profile { out.push("path=${n.path}\n") }
+        for a in n.apps { out.push("app=$a\n") }
+    }
+    for w in g.wires { out.push("wire=${w.from} ${w.to}\n") }
+    out
+}
+
+pub fn read(text: str) -> Graph {
+    if !text.starts_with("graph=") { return read_lines(text) }
+    let g = Graph {}
+    for raw in text.replace("\r", "").split("\n") {
+        let at = raw.find("=") ?? 0
+        if at == 0 { continue }
+        let key = raw[0..at]
+        let value = raw[at + 1..].clone()
+        let part = value.split(" ")
+        if key == "node" && part.len() == 4 {
+            let kind: Kind = if part[1] == "profile" { .Profile } else if part[1] == "apps" { .Apps } else { .Connect }
+            let id = std.num.parse_u64(part[0]) ?? 0
+            if id == 0 || id >= 1_000_000 || index_of(g, id) is .Some(_) { continue }
+            g.nodes.push(Node { id, kind, x: (std.num.parse_i64(part[2]) ?? 0).to_f32(), y: (std.num.parse_i64(part[3]) ?? 0).to_f32() })
+        }
+        if key == "wire" && part.len() == 2 { let _ = join(mut g, std.num.parse_u64(part[0]) ?? 0, std.num.parse_u64(part[1]) ?? 0) }
+        if g.nodes.is_empty() { continue }
+        let last = g.nodes.len() - 1
+        if key == "name" { g.nodes[last].name = value.clone() }
+        if key == "path" { g.nodes[last].path = value.clone() }
+        if key == "app" && !value.is_empty() { g.nodes[last].apps.push(value.clone()) }
+    }
+    g
+}
+
+/// The format before there were nodes: `line=` with its `profile=` and `app=`s. Each becomes a row.
+priv fn read_lines(text: str) -> Graph {
+    let g = Graph {}
+    let row: u64 = 0
+    for raw in text.replace("\r", "").split("\n") {
+        let at = raw.find("=") ?? 0
+        if at == 0 { continue }
+        let key = raw[0..at]
+        let value = raw[at + 1..]
+        if key == "line" || row == 0 {
+            row = add_row(mut g, 0.0, 0.0)
+            if index_of(g, row) is .Some(i) { g.nodes[i].name = if key == "line" { value.clone() } else { "My VPN" } }
+        }
+        if key == "profile" { if index_of(g, before(g, row)) is .Some(i) { g.nodes[i].path = value.clone() } }
+        if key == "app" && !value.is_empty() { if index_of(g, row) is .Some(i) { g.nodes[i].apps.push(value.clone()) } }
+    }
+    if row == 0 {
+        row = add_row(mut g, 0.0, 0.0)
+        if index_of(g, row) is .Some(i) { g.nodes[i].name = "My VPN" }
+    }
+    tidy(mut g)
+    g
+}

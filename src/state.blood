@@ -1,0 +1,377 @@
+/// What the window remembers, and how it moves from one moment to the next.
+namespace openxnode
+
+/// Everything that can be pointed at.
+@derive(Eq, Copy)
+enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), AddApp(u64), RemoveApp(u64, u64), Go(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update }
+@derive(Copy) struct Hit { x: f32, y: f32, w: f32, h: f32, act: Act }
+
+/// What a menu item does.
+@derive(Eq)
+enum Pick { NewNode(graph.Kind), NewRow, Rename, Duplicate, Unplug, Delete, App(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
+struct Item { label: str, icon: str = "", hint: str = "", pick: Pick }
+struct Menu {
+    x: f32
+    y: f32
+    items: Vec<Item>
+    /// The node it is about, or 0, and the place on the canvas it was opened at.
+    node: u64
+    at_x: f32
+    at_y: f32
+    scroll: f32 = 0.0
+    scroll_to: f32 = 0.0
+    shown: f32 = 0.0
+    closing: bool = false
+}
+const MENU_W: f32 = 250.0
+const MENU_ROW: f32 = 32.0
+const MENU_ROWS: f32 = 10.0
+
+/// The Settings panel, while it is on screen.
+@derive(Copy) struct Panel { shown: f32 = 0.0, scroll: f32 = 0.0, closing: bool = false }
+const ROWS: u64 = 6
+const ROW_H: f32 = 52.0
+const PANEL_HEAD: f32 = 52.0
+const PANEL_FOOT: f32 = 62.0
+
+@derive(Copy) struct Rgb { r: f32, g: f32, b: f32 }
+
+/// Where a node is drawn. It eases towards where the node really is.
+struct Look { id: u64, x: f32, y: f32, alpha: f32 = 0.0, edge: Rgb }
+/// A deleted node, fading.
+struct Ghost { id: u64, x: f32, y: f32, alpha: f32 }
+struct Glow { act: Act, v: f32 }
+/// A plugged-in wire.
+struct Cable { wire: graph.Wire, rope: rope.Rope, color: Rgb, phase: f32 = 0.0 }
+/// A wire that was cut, dropping away.
+struct Falling { rope: rope.Rope, color: Rgb, left: f32 = 0.7 }
+/// A wire with one plug in the user's hand.
+struct Held {
+    /// The node at the other end, and whether that end is its right side.
+    node: u64
+    out: bool
+    x: f32
+    y: f32
+    /// The node it would plug into if let go now. 0: none.
+    snap: u64 = 0
+    /// The wire it was before being picked up.
+    was: Option<graph.Wire> = .None
+    rope: rope.Rope
+    dragged: f32 = 0.0
+}
+enum Drag { None, Pan, Node(u64), Wire }
+
+/// What the engine last said about a VPN.
+struct Live { id: u64, engine: u32 = 0, message: str = "", conns: u64 = 0, bytes: u64 = 0, speed: f32 = 0.0 }
+fn is_active(engine: u32) -> bool { engine != OFF && engine != ERROR }
+
+struct State {
+    g: graph.Graph
+    looks: Vec<Look> = []
+    ghosts: Vec<Ghost> = []
+    glows: Vec<Glow> = []
+    cables: Vec<Cable> = []
+    falling: Vec<Falling> = []
+    held: Option<Held> = .None
+    menu: Option<Menu> = .None
+    drag: Drag = .None
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    /// Where the mouse button went down.
+    down_x: f32 = 0.0
+    down_y: f32 = 0.0
+    moved: bool = false
+    hover: Option<Act> = .None
+    /// The node drawn on top.
+    selected: u64 = 0
+    renaming: u64 = 0
+    picking: u64 = 0
+    note: str = ""
+    undo: Vec<str> = []
+    /// VPNs the engine was told to run, and what it says about them.
+    runs: Vec<graph.Run> = []
+    live: Vec<Live> = []
+    w: f32 = 980.0
+    h: f32 = 620.0
+    /// The canvas on the screen, and where it is easing to.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    z: f32 = 1.0
+    to_x: f32 = 0.0
+    to_y: f32 = 0.0
+    to_z: f32 = 1.0
+    /// Keep everything in view until the user moves the canvas.
+    fitting: bool = true
+    motion: bool = true
+    opts: options.Options = options.Options {}
+    panel: Option<Panel> = .None
+    /// How far each switch in the panel has slid.
+    knobs: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// "Start with Windows": 0 off, 1 on, 2 not possible for this copy.
+    startup: u32 = 2
+    version: str = ""
+    update: u32 = 0
+    update_text: str = ""
+    /// 1: quit. 2: restart for an update.
+    leave: u32 = 0
+    tip: str = ""
+}
+const BAR_H: f32 = 42.0
+
+// ---- colors ----
+
+fn rgb(c: u32) -> Rgb { Rgb { r: (c >> 16 & 255).to_f32(), g: (c >> 8 & 255).to_f32(), b: (c & 255).to_f32() } }
+fn Rgb.hex(c: Rgb) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }
+fn mix(a: u32, b: u32, t: f32) -> u32 { toward(rgb(a), rgb(b), t).hex() }
+fn toward(a: Rgb, b: Rgb, t: f32) -> Rgb { Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t } }
+fn Rgb.far(a: Rgb, b: Rgb) -> bool { std.f32.abs(a.r - b.r) + std.f32.abs(a.g - b.g) + std.f32.abs(a.b - b.b) > 1.5 }
+
+fn state_color(engine: u32) -> u32 {
+    match engine { ON => GREEN, CONNECTING => AMBER, STOPPING => AMBER, RECONNECTING => RED, ERROR => RED, LOST => RED, _ => FAINT }
+}
+
+// ---- finding ----
+
+fn State.look(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.looks.len() { if s.looks[i].id == id { return .Some(i) } }
+    .None
+}
+/// A plug on the canvas: a node's right side, or its left.
+fn State.plug(s: State, id: u64, out: bool) -> (f32, f32) {
+    if s.look(id) is .Some(i) { (s.looks[i].x + (if out { graph.W } else { 0.0 }), s.looks[i].y + graph.PLUG_Y) } else { (0.0, 0.0) }
+}
+fn State.live_of(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.live.len() { if s.live[i].id == id { return .Some(i) } }
+    .None
+}
+/// The state of the VPN a group of apps is wired for.
+fn State.apps_state(s: State, apps: u64) -> u32 {
+    if s.live_of(graph.session_of(s.g, apps)) is .Some(i) { s.live[i].engine } else { OFF }
+}
+fn State.wire_live(s: State, w: graph.Wire) -> Option<u64> {
+    let apps = if graph.kind_of(s.g, w.to) == .Some(.Apps) { w.to } else { w.from }
+    s.live_of(graph.session_of(s.g, apps))
+}
+/// The most telling state among a Connect node's VPNs.
+fn State.connect_state(s: State, id: u64) -> u32 {
+    let best: u32 = OFF
+    let rank: u64 = 0
+    for l in s.live {
+        if l.id / 1_000_000 != id { continue }
+        let r: u64 = match l.engine { LOST => 6, RECONNECTING => 5, CONNECTING => 4, STOPPING => 3, ON => 2, ERROR => 1, _ => 0 }
+        if r > rank { rank = r; best = l.engine }
+    }
+    best
+}
+fn State.glow(s: State, act: Act) -> f32 {
+    for g in s.glows { if g.act == act { return g.v } }
+    0.0
+}
+/// Screen to canvas.
+fn State.world(s: State, x: f32, y: f32) -> (f32, f32) { ((x - s.x) / s.z, (y - s.y) / s.z) }
+
+// ---- the Settings panel ----
+
+/// Its place on the screen: x, y, width and height.
+fn State.panel_at(s: State) -> (f32, f32, f32, f32) {
+    let w = std.f32.min(460.0, s.w - 24.0)
+    let h = std.f32.min(PANEL_HEAD + ROWS.to_f32() * ROW_H + PANEL_FOOT, s.h - 24.0)
+    (std.f32.round((s.w - w) / 2.0), std.f32.round((s.h - h) / 2.0), w, h)
+}
+fn State.panel_open(s: State) -> bool { if s.panel is .Some(p) { !p.closing } else { false } }
+fn State.switched(s: State, i: u64) -> bool {
+    match i { 0 => s.startup == 1, 1 => s.opts.tray, 2 => s.opts.reconnect, 3 => s.opts.notify, 4 => s.opts.motion, _ => s.opts.update }
+}
+fn State.panel_step(mut s: State, quick: f32, dt: f32) -> bool {
+    let .Some(p) = s.panel else { return false }
+    let moved = false
+    for i in 0..ROWS {
+        let want: f32 = if s.switched(i) { 1.0 } else { 0.0 }
+        if std.f32.abs(want - s.knobs[i]) > 0.01 { s.knobs[i] = s.knobs[i] + (want - s.knobs[i]) * quick; moved = true } else { s.knobs[i] = want }
+    }
+    let by: f32 = if !s.motion { 1.0 } else { dt * 8.0 }
+    let shown = std.f32.clamp(p.shown + (if p.closing { -by } else { by }), 0.0, 1.0)
+    if p.closing && shown <= 0.0 { s.panel = .None; return true }
+    if shown != p.shown { s.panel = .Some(Panel { shown, ..p }); moved = true }
+    moved
+}
+
+// ---- the camera ----
+
+fn State.bounds(s: State) -> (f32, f32, f32, f32) {
+    if s.g.nodes.is_empty() { return (0.0, 0.0, graph.W, 100.0) }
+    let l: f32 = 1_000_000.0
+    let t: f32 = 1_000_000.0
+    let r: f32 = -1_000_000.0
+    let b: f32 = -1_000_000.0
+    for n in s.g.nodes {
+        l = std.f32.min(l, n.x)
+        t = std.f32.min(t, n.y)
+        r = std.f32.max(r, n.x + graph.W)
+        b = std.f32.max(b, n.y + graph.height(n))
+    }
+    (l, t, r, b)
+}
+/// Brings the nodes into view, shrinking the canvas if it has to.
+fn State.fit(mut s: State) {
+    let b = s.bounds()
+    let room_w = s.w - 56.0
+    let room_h = s.h - BAR_H - 48.0
+    // The width always fits. A tall graph is scrolled rather than shrunk until nobody can read it.
+    let z = std.f32.min(room_w / (b.2 - b.0), std.f32.max(room_h / (b.3 - b.1), 0.75))
+    s.to_z = std.f32.clamp(z, 0.45, 1.0)
+    s.to_x = (s.w - (b.2 - b.0) * s.to_z) / 2.0 - b.0 * s.to_z
+    let spare = (s.h - BAR_H - (b.3 - b.1) * s.to_z) / 2.0
+    s.to_y = (if spare > 24.0 { spare } else { 24.0 }) - b.1 * s.to_z
+}
+fn State.zoom_at(mut s: State, x: f32, y: f32, by: f32) {
+    let z = std.f32.clamp(s.to_z * by, 0.4, 1.6)
+    s.to_x = x - (x - s.to_x) * z / s.to_z
+    s.to_y = y - (y - s.to_y) * z / s.to_z
+    s.to_z = z
+    s.fitting = false
+}
+/// Keeps some of the canvas on the screen.
+fn State.keep_in_view(mut s: State) {
+    let b = s.bounds()
+    s.to_x = std.f32.clamp(s.to_x, 80.0 - b.2 * s.to_z, s.w - 80.0 - b.0 * s.to_z)
+    s.to_y = std.f32.clamp(s.to_y, 60.0 - b.3 * s.to_z, s.h - BAR_H - 60.0 - b.1 * s.to_z)
+}
+
+// ---- keeping the picture in step with the graph ----
+
+/// Gives new nodes a look and new wires a cable, and lets go of old ones.
+fn State.sync(mut s: State) {
+    for n in s.g.nodes {
+        if s.look(n.id) is .None { s.looks.push(Look { id: n.id, x: n.x, y: n.y + (if s.motion { 14.0 } else { 0.0 }), edge: rgb(EDGE) }) }
+    }
+    let looks: Vec<Look> = []
+    for l in s.looks {
+        if graph.index_of(s.g, l.id) is .Some(_) { looks.push(l.clone()) } else { s.ghosts.push(Ghost { id: l.id, x: l.x, y: l.y, alpha: l.alpha }) }
+    }
+    s.looks = move looks
+    let cables: Vec<Cable> = []
+    for c in s.cables {
+        if s.g.wires.contains(c.wire) { cables.push(c.clone()) } else { s.falling.push(Falling { rope: c.rope.clone(), color: c.color }) }
+    }
+    for w in s.g.wires {
+        let known = false
+        for c in cables { if c.wire == w { known = true } }
+        if known { continue }
+        let a = s.plug(w.from, true)
+        let b = s.plug(w.to, false)
+        let r = rope.new(a.0, a.1, b.0, b.1)
+        if !s.motion { rope.settle(mut r, a.0, a.1, b.0, b.1) }
+        cables.push(Cable { wire: w, rope: move r, color: rgb(WIRE) })
+    }
+    s.cables = move cables
+}
+
+/// Moves everything on by `dt` seconds. Returns 2 while things move, 1 while only traffic flows, 0 at rest.
+fn State.advance(mut s: State, dt: f32) -> u32 {
+    let busy: u32 = 0
+    let quick = if s.motion { 1.0 - std.f32.exp(-16.0 * dt) } else { 1.0 }
+    let calm = if s.motion { 1.0 - std.f32.exp(-8.0 * dt) } else { 1.0 }
+
+    if std.f32.abs(s.to_x - s.x) + std.f32.abs(s.to_y - s.y) > 0.3 || std.f32.abs(s.to_z - s.z) > 0.0008 {
+        s.x += (s.to_x - s.x) * quick
+        s.y += (s.to_y - s.y) * quick
+        s.z += (s.to_z - s.z) * quick
+        busy = 2
+    } else { s.x = s.to_x; s.y = s.to_y; s.z = s.to_z }
+
+    for i in 0..s.looks.len() {
+        let id = s.looks[i].id
+        let .Some(k) = graph.index_of(s.g, id) else { continue }
+        let nx = s.g.nodes[k].x
+        let ny = s.g.nodes[k].y
+        let far = std.f32.abs(nx - s.looks[i].x) + std.f32.abs(ny - s.looks[i].y)
+        if far > 0.2 {
+            s.looks[i].x = s.looks[i].x + (nx - s.looks[i].x) * quick
+            s.looks[i].y = s.looks[i].y + (ny - s.looks[i].y) * quick
+            busy = 2
+        } else { s.looks[i].x = nx; s.looks[i].y = ny }
+        if s.looks[i].alpha < 1.0 { s.looks[i].alpha = std.f32.min(s.looks[i].alpha + (if s.motion { dt * 6.0 } else { 1.0 }), 1.0); busy = 2 }
+        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id) }
+        if engine == ERROR && s.g.nodes[k].kind != .Connect { engine = OFF } // only the Connect node shows a failed try
+        let want = if engine == OFF { rgb(if s.selected == id { FAINT } else { EDGE }) } else { rgb(mix(EDGE, state_color(engine), 0.55)) }
+        if s.looks[i].edge.far(want) { s.looks[i].edge = toward(s.looks[i].edge, want, calm); busy = 2 } else { s.looks[i].edge = want }
+    }
+
+    for i in 0..s.ghosts.len() { s.ghosts[i].alpha = s.ghosts[i].alpha - (if s.motion { dt * 7.0 } else { 1.0 }); busy = 2 }
+    s.ghosts.retain { g => g.alpha > 0.0 }
+
+    if s.hover is .Some(act) {
+        let known = false
+        for g in s.glows { if g.act == act { known = true } }
+        if !known { s.glows.push(Glow { act, v: 0.0 }) }
+    }
+    for i in 0..s.glows.len() {
+        let want: f32 = if s.hover == .Some(s.glows[i].act) { 1.0 } else { 0.0 }
+        if std.f32.abs(want - s.glows[i].v) > 0.02 { s.glows[i].v = s.glows[i].v + (want - s.glows[i].v) * quick; busy = 2 } else { s.glows[i].v = want }
+    }
+    s.glows.retain { g => g.v > 0.0 }
+
+    for i in 0..s.cables.len() {
+        let w = s.cables[i].wire
+        let a = s.plug(w.from, true)
+        let b = s.plug(w.to, false)
+        let engine: u32 = OFF
+        let speed: f32 = 0.0
+        if s.wire_live(w) is .Some(k) { engine = s.live[k].engine; speed = s.live[k].speed }
+        let want = rgb(if engine == OFF || engine == ERROR { WIRE } else { state_color(engine) })
+        if s.cables[i].color.far(want) { s.cables[i].color = toward(s.cables[i].color, want, calm); busy = 2 } else { s.cables[i].color = want }
+        let broken = engine == RECONNECTING || engine == LOST
+        if broken != s.cables[i].rope.broken { s.cables[i].rope.broken = broken; rope.pluck(mut s.cables[i].rope, 3.0) }
+        if s.motion {
+            if !rope.resting(s.cables[i].rope) || s.end_moved(i, a, b) {
+                rope.move_on(mut s.cables[i].rope, dt, a.0, a.1, b.0, b.1, true, true)
+                busy = 2
+            }
+            if engine == CONNECTING || engine == STOPPING { s.cables[i].phase = s.cables[i].phase + dt * 60.0; busy = std.num.max(busy, 1) }
+            if engine == ON && speed > 300.0 {
+                // Faster traffic, faster dots: 1 KB/s is a stroll and 10 MB/s a sprint.
+                s.cables[i].phase = s.cables[i].phase + dt * (0.12 + 0.085 * std.f32.ln(speed / 300.0))
+                busy = std.num.max(busy, 1)
+            }
+        } else if s.end_moved(i, a, b) { rope.settle(mut s.cables[i].rope, a.0, a.1, b.0, b.1) }
+    }
+    for i in 0..s.falling.len() {
+        s.falling[i].left = s.falling[i].left - (if s.motion { dt } else { 1.0 })
+        rope.move_on(mut s.falling[i].rope, dt, 0.0, 0.0, 0.0, 0.0, false, false)
+        busy = 2
+    }
+    s.falling.retain { f => f.left > 0.0 }
+
+    if s.held is .Some(h) {
+        let near = s.plug(h.node, h.out)
+        let far = if h.snap != 0 { s.plug(h.snap, !h.out) } else { (h.x, h.y) }
+        let r = h.rope.clone()
+        if h.out { rope.move_on(mut r, dt, near.0, near.1, far.0, far.1, true, true) } else { rope.move_on(mut r, dt, far.0, far.1, near.0, near.1, true, true) }
+        s.held = .Some(Held { node: h.node, out: h.out, x: h.x, y: h.y, snap: h.snap, was: h.was, rope: move r, dragged: h.dragged })
+        busy = 2
+    }
+
+    if s.menu_step(quick, dt) { busy = 2 }
+    if s.panel_step(quick, dt) { busy = 2 }
+    busy
+}
+fn State.end_moved(s: State, i: u64, a: (f32, f32), b: (f32, f32)) -> bool {
+    let r = s.cables[i].rope
+    let last = rope.POINTS - 1
+    std.f32.abs(r.x[0] - a.0) + std.f32.abs(r.y[0] - a.1) + std.f32.abs(r.x[last] - b.0) + std.f32.abs(r.y[last] - b.1) > 0.05
+}
+fn State.profile_state(s: State, id: u64) -> u32 {
+    let best: u32 = OFF
+    for l in s.live { if l.id % 1_000_000 == id && (is_active(l.engine) || best == OFF) { best = l.engine } }
+    best
+}
+fn State.menu_step(mut s: State, quick: f32, dt: f32) -> bool {
+    let .Some(m) = s.menu else { return false }
+    let shown = std.f32.clamp(m.shown + (if !s.motion { 9.0 } else if m.closing { -dt * 9.0 } else { dt * 8.0 }) * (if m.closing && !s.motion { -1.0 } else { 1.0 }), 0.0, 1.0)
+    let scroll = if std.f32.abs(m.scroll_to - m.scroll) > 0.4 { m.scroll + (m.scroll_to - m.scroll) * quick } else { m.scroll_to }
+    if m.closing && shown <= 0.0 { s.menu = .None; return true }
+    if shown == m.shown && scroll == m.scroll { return false }
+    s.menu = .Some(Menu { shown, scroll, ..m.clone() })
+    true
+}

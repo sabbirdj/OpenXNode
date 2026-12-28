@@ -1,0 +1,370 @@
+/// Drawing the canvas, from the back to the front.
+namespace openxnode
+
+const BG: u32 = 0x111113
+const DOTS: u32 = 0x232328
+const NODE: u32 = 0x1A1A1E
+const EDGE: u32 = 0x33333A
+const BUTTON: u32 = 0x27272C
+const HOVER: u32 = 0x3A3A42
+const TEXT: u32 = 0xF0F0F2
+const MUTED: u32 = 0x9A9AA5
+const FAINT: u32 = 0x62626D
+const WIRE: u32 = 0x6A6A76
+const LIGHT: u32 = 0xECECEF
+const RED: u32 = 0xE5595B
+const GREEN: u32 = 0x3FB56D
+const AMBER: u32 = 0xE0A23C
+
+const BAR_CARD: u64 = 9_000_000
+const MENU_CARD: u64 = 9_000_001
+const PANEL_CARD: u64 = 9_000_002
+
+fn size_text(n: u64) -> str {
+    if n >= 1_073_741_824 { "${n / 1_073_741_824}.${n % 1_073_741_824 * 10 / 1_073_741_824} GB" }
+    else if n >= 1_048_576 { "${n / 1_048_576}.${n % 1_048_576 * 10 / 1_048_576} MB" }
+    else { "${n / 1024} KB" }
+}
+fn state_name(engine: u32) -> str {
+    match engine {
+        CONNECTING => "Connecting", ON => "Connected", RECONNECTING => "Reconnecting"
+        ERROR => "Couldn't connect", STOPPING => "Disconnecting", LOST => "VPN lost", _ => "Off"
+    }
+}
+/// Fades are drawn in 12 steps, so that a card isn't redrawn for changes nobody can see.
+fn steps_of(v: f32) -> u64 { (v * 12.0 + 0.5).to_u64() }
+
+fn button(x: f32, y: f32, w: f32, h: f32, label: str, glow: f32, enabled: bool, main: bool) needs { Window } {
+    let fill = if !enabled { NODE } else if main { mix(LIGHT, 0xFFFFFF, glow) } else { mix(BUTTON, HOVER, glow) }
+    Window.box(x, y, w, h, 8.0, fill, if enabled { fill } else { EDGE }, 1.0)
+    Window.text(x + 4.0, y - 1.0, w - 8.0, h, label, 13.0, 600, if !enabled { FAINT } else if main { BG } else { TEXT }, 1)
+}
+/// A stand-in for programs with no icon: their first letter.
+fn letter_tile(x: f32, y: f32, size: f32, name: str) needs { Window } {
+    let colors: [u32; 6] = [0x6D5BD0, 0x2F8F83, 0xB4573A, 0x3F74C4, 0xA3476F, 0x6B7A2E]
+    let sum: u64 = 0
+    for i in 0..name.len() { sum += name.byte(i).to_u64() }
+    Window.box(x, y, size, size, size * 0.28, colors[sum % 6], 0, 0.0)
+    if !name.is_empty() && name.byte(0) < 128 { Window.text(x, y - 0.5, size, size, std.text.upper(name[0..1].clone()), size * 0.6, 600, 0xFFFFFF, 1) }
+}
+
+fn State.draw_node(s: State, id: u64) needs { Window } {
+    let .Some(k) = graph.index_of(s.g, id) else { return }
+    let .Some(l) = s.look(id) else { return }
+    let n = s.g.nodes[k]
+    let h = graph.height(n)
+    let more = steps_of(s.glow(.More(id)))
+    let zoom = (s.z * 1000.0).to_u64()
+    match n.kind {
+        .Profile => {
+            let locked = is_active(s.profile_state(id))
+            let hot = steps_of(s.glow(.Choose(id)))
+            if Window.card(id, "p|$zoom|${n.path}|$locked|$hot|$more", graph.W, h, NODE) != 0 {
+                head("VPN profile", more)
+                Window.text(14.0, 33.0, graph.W - 28.0, 42.0, if n.path.is_empty() { "None yet" } else { graph.wrapped_name(n.path) }, 14.0, 400, if n.path.is_empty() { FAINT } else { TEXT }, 2)
+                button(12.0, 81.0, graph.W - 24.0, 30.0, if n.path.is_empty() { "Choose file" } else { "Change file" }, hot.to_f32() / 12.0, !locked, false)
+                Window.card_end()
+            }
+        }
+        .Apps => {
+            let look: str = "a|$zoom|${n.name}|$more|${s.renaming == id}|${steps_of(s.glow(.AddApp(id)))}|${steps_of(s.glow(.Rename(id)))}"
+            for i in 0..n.apps.len() { look.push("|${n.apps[i]}:${steps_of(s.glow(.RemoveApp(id, i)))}") }
+            if Window.card(id, look, graph.W, h, NODE) != 0 {
+                if s.renaming != id { Window.text(14.0, 10.0, graph.W - 60.0, 24.0, n.name, 14.0, 600, mix(TEXT, 0xFFFFFF, s.glow(.Rename(id))), 0) }
+                dots_button(more)
+                for i in 0..n.apps.len() {
+                    let y = graph.HEAD + i.to_f32() * graph.ROW
+                    let name = graph.short_name(n.apps[i])
+                    if Window.icon(14.0, y + 5.0, 20.0, n.apps[i]) == 0 { letter_tile(14.0, y + 5.0, 20.0, name) }
+                    Window.text(44.0, y, graph.W - 84.0, graph.ROW - 2.0, name, 14.0, 400, TEXT, 0)
+                    cross(graph.W - 23.0, y + 15.0, mix(FAINT, RED, s.glow(.RemoveApp(id, i))))
+                }
+                button(12.0, h - 40.0, graph.W - 24.0, 30.0, "Add app", s.glow(.AddApp(id)), true, false)
+                Window.card_end()
+            }
+        }
+        .Connect => {
+            let engine = s.connect_state(id)
+            let active = is_active(engine)
+            let detail = s.connect_detail(id, engine)
+            let wired = graph.before(s.g, id) != 0
+            let hot = steps_of(s.glow(.Go(id)))
+            if Window.card(id, "c|$zoom|$engine|$detail|$wired|${n.on}|$hot|$more", graph.W, h, NODE) != 0 {
+                Window.dot(19.0, 22.0, 4.5, state_color(engine))
+                Window.text(31.0, 10.0, graph.W - 76.0, 24.0, state_name(engine), 14.0, 600, TEXT, 0)
+                dots_button(more)
+                Window.text(14.0, 38.0, graph.W - 28.0, 60.0, detail, 12.0, 400, MUTED, 2)
+                let label = if engine == LOST { "Turn off" } else if engine == CONNECTING { "Cancel" } else if active { "Disconnect" } else if engine == ERROR { "Try again" } else { "Connect" }
+                button(12.0, h - 41.0, graph.W - 24.0, 31.0, label, hot.to_f32() / 12.0, engine != STOPPING && (active || wired), !active)
+                Window.card_end()
+            }
+        }
+    }
+    Window.put(id, s.looks[l].x, s.looks[l].y, 11.0, s.looks[l].alpha, s.looks[l].edge.hex(), 1.0)
+}
+fn head(title: str, more: u64) needs { Window } {
+    Window.text(14.0, 9.0, graph.W - 60.0, 22.0, title, 12.0, 600, MUTED, 0)
+    dots_button(more)
+}
+fn dots_button(more: u64) needs { Window } {
+    let v = more.to_f32() / 12.0
+    if more > 0 { Window.box(graph.W - 37.0, 10.0, 28.0, 24.0, 6.0, mix(NODE, HOVER, v), 0, 0.0) }
+    for i in 0..3u64 { Window.dot(graph.W - 29.0 + i.to_f32() * 6.0, 22.0, 1.5, mix(MUTED, TEXT, v)) }
+}
+fn cross(x: f32, y: f32, color: u32) needs { Window } {
+    let a: [f32; 4] = [x - 3.5, y - 3.5, x + 3.5, y + 3.5]
+    let b: [f32; 4] = [x - 3.5, y + 3.5, x + 3.5, y - 3.5]
+    Window.wire(a, color, 1.5, 0.0, 0.0)
+    Window.wire(b, color, 1.5, 0.0, 0.0)
+}
+
+fn State.connect_detail(s: State, id: u64, engine: u32) -> str {
+    let conns: u64 = 0
+    let bytes: u64 = 0
+    let speed: f32 = 0.0
+    let on: u64 = 0
+    let trouble: str = ""
+    let doing: str = ""
+    for l in s.live {
+        if l.id / 1_000_000 != id { continue }
+        if l.engine == ON { on += 1; conns += l.conns; bytes += l.bytes; speed += l.speed }
+        else if l.engine == ERROR || l.engine == LOST || l.engine == RECONNECTING { trouble = l.message.clone() }
+        else if l.engine != OFF { doing = l.message.clone() }
+    }
+    if !trouble.is_empty() { return trouble }
+    if !doing.is_empty() { return doing }
+    if on > 0 { return "${size_text(speed.to_u64())}/s, ${size_text(bytes)} in all\n${if on > 1 { "$on VPNs, " } else { "" }}$conns connections" }
+    if graph.before(s.g, id) == 0 { return "Drag a wire here from a group of apps." }
+    for w in s.g.wires {
+        if w.to != id { continue }
+        let .Some(a) = graph.index_of(s.g, w.from) else { continue }
+        let name = s.g.nodes[a].name.clone()
+        if graph.before(s.g, w.from) == 0 { return "$name needs a profile wired in." }
+        if graph.index_of(s.g, graph.before(s.g, w.from)) is .Some(p) { if s.g.nodes[p].path.is_empty() { return "Choose a profile file first." } }
+        if s.g.nodes[a].apps.is_empty() { return "Add an app to $name first." }
+    }
+    "Ready"
+}
+
+// ---- wires ----
+
+fn points(r: rope.Rope, from: u64, to: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(32)
+    for i in from..to { out.push(r.x[i]); out.push(r.y[i]) }
+    out
+}
+fn cable(r: rope.Rope, color: u32, alpha: f32) needs { Window } {
+    let a = (std.f32.clamp(alpha, 0.0, 1.0) * 255.0).to_u32()
+    let half = (rope.POINTS - 1) / 2 + 1
+    for side in 0..2u64 {
+        let p = if !r.broken { points(r, 0, rope.POINTS) } else if side == 0 { points(r, 0, half) } else { points(r, half, rope.POINTS) }
+        // A dark outline, so that wires stand out where they cross.
+        Window.wire(p, a << 24 | 0x0B0B0D, 8.0, 0.0, 0.0)
+        Window.wire(p, a << 24 | mix(color, 0x000000, 0.55), 5.0, 0.0, 0.0)
+        Window.wire(p, a << 24 | color, 2.6, 0.0, 0.0)
+        if !r.broken { return }
+        let end = if side == 0 { half - 1 } else { half }
+        Window.dot(r.x[end], r.y[end], 3.6, a << 24 | color)
+    }
+}
+fn State.draw_cable(s: State, c: Cable) needs { Window } {
+    cable(c.rope, c.color.hex(), 1.0)
+    let .Some(k) = s.wire_live(c.wire) else { return }
+    let engine = s.live[k].engine
+    if engine == CONNECTING || engine == STOPPING {
+        Window.wire(points(c.rope, 0, rope.POINTS), 0xFFE2AE, 2.6, 9.0, if engine == STOPPING { -c.phase } else { c.phase })
+    }
+    if engine == ON && s.live[k].speed > 300.0 && s.motion {
+        for i in 0..3u64 {
+            let t = std.f32.fract(c.phase + i.to_f32() / 3.0)
+            let p = rope.at(c.rope, t)
+            Window.dot(p.0, p.1, 6.0, 0x5046E08A)
+            Window.dot(p.0, p.1, 2.9, 0xDDFFE9)
+        }
+    }
+}
+fn State.draw_plug(s: State, id: u64, out: bool) needs { Window } {
+    let at = s.plug(id, out)
+    let alpha: f32 = if s.look(id) is .Some(i) { s.looks[i].alpha } else { 0.0 }
+    if alpha < 0.6 { return }
+    let color = FAINT
+    for c in s.cables { if (out && c.wire.from == id) || (!out && c.wire.to == id) { color = c.color.hex() } }
+    let big: f32 = 0.0
+    if s.held is .Some(h) {
+        let fits = if h.out { !out && graph.can_join(s.g, h.node, id) } else { out && graph.can_join(s.g, id, h.node) }
+        if fits { color = LIGHT; big = if h.snap == id { 2.6 } else { 1.2 } }
+        else if h.node != id || h.out != out { color = mix(NODE, FAINT, 0.4) }
+    }
+    if big > 0.0 { Window.dot(at.0, at.1, 10.0 + big, 0x30FFFFFF) }
+    Window.dot(at.0, at.1, 7.2 + big, BG)
+    Window.dot(at.0, at.1, 5.4 + big, color)
+    Window.dot(at.0, at.1, 2.2 + big * 0.4, BG)
+}
+
+// ---- the bar and menus, which don't move with the canvas ----
+
+/// A note, else a problem, else what is running.
+fn State.status(s: State) -> (str, u32) {
+    if !s.note.is_empty() { return (s.note.clone(), AMBER) }
+    let on: u64 = 0
+    let starting: str = ""
+    for l in s.live {
+        if l.engine == ERROR || l.engine == LOST || l.engine == RECONNECTING { return (l.message.clone(), RED) }
+        if l.engine == CONNECTING { starting = "${l.message}..." }
+        if l.engine == ON { on += 1 }
+    }
+    if !starting.is_empty() { return (starting, AMBER) }
+    if on > 0 { return ("${if on == 1 { "1 VPN is on" } else { "$on VPNs are on" }}. All other apps use your normal internet.", GREEN) }
+    for n in s.g.nodes { if n.kind == .Apps && !n.apps.is_empty() { return ("Off. Everything uses your normal internet.", FAINT) } }
+    ("Choose a profile, add an app, then press Connect. Drag from a plug to wire nodes together.", FAINT)
+}
+fn State.draw_bar(s: State) needs { Window } {
+    let now = s.status()
+    let a = steps_of(s.glow(.Add))
+    let b = steps_of(s.glow(.Tidy))
+    let c = steps_of(s.glow(.Fit))
+    let d = steps_of(s.glow(.Settings))
+    let news = s.update == UP_FOUND || s.update == UP_READY
+    if Window.card(BAR_CARD, "${now.0}|${now.1}|${s.w.to_u64()}|$a|$b|$c|$d|$news|${(s.to_z * 100.0).to_u64()}", s.w, BAR_H, NODE) != 0 {
+        Window.box(0.0, 0.0, s.w, 1.0, 0.0, EDGE, 0, 0.0)
+        Window.dot(22.0, BAR_H / 2.0, 4.0, now.1)
+        let room = s.w - 36.0 - 276.0
+        let long = now.0.len().to_f32() * 6.4 > room
+        Window.text(36.0, if long { 4.0 } else { 0.0 }, room, BAR_H - 3.0, now.0, if long { 12.0 } else { 13.0 }, 400, TEXT, if long { 2 } else { 0 })
+        button(s.w - 266.0, 7.0, 66.0, 28.0, "Add", a.to_f32() / 12.0, true, false)
+        button(s.w - 194.0, 7.0, 66.0, 28.0, "Tidy", b.to_f32() / 12.0, true, false)
+        button(s.w - 122.0, 7.0, 66.0, 28.0, "${(s.to_z * 100.0 + 0.5).to_u64()}%", c.to_f32() / 12.0, true, false)
+        sliders(s.w - 50.0, 7.0, d.to_f32() / 12.0)
+        if news { Window.dot(s.w - 14.0, 9.0, 4.0, GREEN) }
+        Window.card_end()
+    }
+    Window.put(BAR_CARD, 0.0, s.h - BAR_H, 0.0, 1.0, 0, 0.0)
+}
+/// The Settings button: two sliders.
+fn sliders(x: f32, y: f32, glow: f32) needs { Window } {
+    let fill = mix(BUTTON, HOVER, glow)
+    Window.box(x, y, 38.0, 28.0, 8.0, fill, 0, 0.0)
+    for i in 0..2u64 {
+        let at = y + 10.0 + i.to_f32() * 8.0
+        let knob = x + (if i == 0 { 23.0 } else { 15.0 })
+        Window.box(x + 11.0, at - 0.8, 16.0, 1.6, 0.8, TEXT, 0, 0.0)
+        Window.dot(knob, at, 3.6, fill)
+        Window.dot(knob, at, 2.6, TEXT)
+    }
+}
+
+/// The title of a setting, and what it does.
+fn State.setting(s: State, i: u64) -> (str, str) {
+    match i {
+        0 => ("Start with Windows", if s.startup == 2 { "Install OpenXNode with its Setup to use this." } else { "Opens in the tray when you sign in." })
+        1 => ("Keep running in the tray", "Closing the window leaves your VPNs on.")
+        2 => ("Reconnect when it opens", "Turns on the VPNs that were on last time.")
+        3 => ("Notifications", "Tells you when a VPN connects, drops or fails.")
+        4 => ("Animations", "Moving wires and smooth fades.")
+        _ => ("Update automatically", if s.startup == 2 { "Install OpenXNode with its Setup to use this." } else { "Gets new versions from GitHub. They go in when you quit." })
+    }
+}
+/// The line about versions, and its button.
+fn State.update_line(s: State) -> (str, str) {
+    match s.update {
+        UP_CHECKING => ("Checking for a new version...", "")
+        UP_CURRENT => ("Version ${s.version} is the newest.", "Check again")
+        UP_FOUND => ("Version ${s.update_text} is out.", if s.startup == 2 { "Get it" } else { "Download" })
+        UP_DOWNLOADING => ("Downloading version ${s.update_text}...", "")
+        UP_READY => ("Version ${s.update_text} is ready, and goes in when you quit.", "Restart now")
+        UP_FAILED => (s.update_text.clone(), "Try again")
+        _ => ("Version ${s.version}", "Check now")
+    }
+}
+fn State.draw_panel(s: State) needs { Window } {
+    let .Some(p) = s.panel else { return }
+    let at = s.panel_at()
+    let w = at.2
+    let h = at.3
+    Window.box(0.0, 0.0, s.w, s.h, 0.0, (p.shown * 150.0).to_u32() << 24 | 0x08080A, 0, 0.0)
+    let line = s.update_line()
+    let look: str = "${w.to_u64()}|${p.scroll}|${s.startup}|${line.0}|${line.1}|${steps_of(s.glow(.CloseSettings))}|${steps_of(s.glow(.Update))}"
+    for i in 0..ROWS { look.push("|${steps_of(s.glow(.Set(i)))}:${(s.knobs[i] * 40.0).to_u64()}") }
+    if Window.card(PANEL_CARD, look, w, h, NODE) != 0 {
+        for i in 0..ROWS {
+            let y = PANEL_HEAD + i.to_f32() * ROW_H - p.scroll
+            let able = s.startup != 2 || (i != 0 && i != 5)
+            let hot = s.glow(.Set(i))
+            if hot > 0.0 { Window.box(8.0, y, w - 16.0, ROW_H, 8.0, mix(NODE, BUTTON, hot), 0, 0.0) }
+            let words = s.setting(i)
+            Window.text(20.0, y + 6.0, w - 100.0, 22.0, words.0, 14.0, 600, if able { TEXT } else { FAINT }, 0)
+            Window.text(20.0, y + 26.0, w - 100.0, 18.0, words.1, 12.0, 400, if able { MUTED } else { FAINT }, 0)
+            let k = s.knobs[i]
+            let track = if able { mix(HOVER, GREEN, k) } else { BUTTON }
+            Window.box(w - 58.0, y + 15.0, 38.0, 22.0, 11.0, track, 0, 0.0)
+            Window.dot(w - 47.0 + k * 16.0, y + 26.0, 8.0, if able { 0xFFFFFF } else { FAINT })
+        }
+        Window.box(0.0, 0.0, w, PANEL_HEAD - 4.0, 0.0, NODE, 0, 0.0)
+        Window.text(20.0, 10.0, w - 80.0, 30.0, "Settings", 17.0, 600, TEXT, 0)
+        let x = s.glow(.CloseSettings)
+        if x > 0.0 { Window.box(w - 44.0, 11.0, 30.0, 28.0, 7.0, mix(NODE, HOVER, x), 0, 0.0) }
+        cross(w - 29.0, 25.0, mix(MUTED, TEXT, x))
+        Window.box(0.0, h - PANEL_FOOT + 6.0, w, PANEL_FOOT, 0.0, NODE, 0, 0.0)
+        Window.box(0.0, h - PANEL_FOOT + 6.0, w, 1.0, 0.0, EDGE, 0, 0.0)
+        let wide: f32 = if line.1.is_empty() { 0.0 } else { 112.0 }
+        Window.text(20.0, h - 48.0, w - 48.0 - wide, 40.0, line.0, 12.0, 400, if s.update == UP_FAILED { AMBER } else { MUTED }, if line.0.len().to_f32() * 5.3 > w - 48.0 - wide { 2 } else { 0 })
+        if wide > 0.0 { button(w - 20.0 - wide, h - 43.0, wide, 30.0, line.1, s.glow(.Update), true, s.update == UP_READY) }
+        Window.card_end()
+    }
+    Window.put(PANEL_CARD, at.0, at.1 + (1.0 - p.shown) * 10.0, 14.0, p.shown, 0x45454E, 1.0)
+}
+fn Menu.height(m: Menu) -> f32 { std.f32.min(m.items.len().to_f32(), MENU_ROWS) * MENU_ROW + 12.0 }
+fn State.draw_menu(s: State) needs { Window } {
+    let .Some(m) = s.menu else { return }
+    let look: str = "${m.scroll}"
+    for i in 0..m.items.len() { look.push("|${m.items[i].label}${steps_of(s.glow(.Item(i)))}") }
+    if Window.card(MENU_CARD, look, MENU_W, m.height(), 0x222227) != 0 {
+        for i in 0..m.items.len() {
+            let y = 6.0 + i.to_f32() * MENU_ROW - m.scroll
+            if y < -MENU_ROW || y > m.height() { continue }
+            let hot = s.glow(.Item(i))
+            let bad = m.items[i].pick == .Delete
+            if hot > 0.0 { Window.box(6.0, y, MENU_W - 12.0, MENU_ROW, 6.0, mix(0x222227, HOVER, hot), 0, 0.0) }
+            let left: f32 = 16.0
+            if !m.items[i].icon.is_empty() {
+                if Window.icon(16.0, y + 7.0, 18.0, m.items[i].icon) == 0 { letter_tile(16.0, y + 7.0, 18.0, m.items[i].label) }
+                left = 44.0
+            }
+            Window.text(left, y - 1.0, MENU_W - left - 16.0, MENU_ROW, m.items[i].label, 13.0, 400, if bad { RED } else { TEXT }, 0)
+            if !m.items[i].hint.is_empty() { Window.text(MENU_W - 96.0, y - 1.0, 80.0, MENU_ROW, m.items[i].hint, 12.0, 400, FAINT, 4) }
+        }
+        Window.card_end()
+    }
+    Window.put(MENU_CARD, m.x, m.y + (1.0 - m.shown) * -8.0, 9.0, m.shown, 0x45454E, 1.0)
+}
+
+fn State.draw(s: State) needs { Window } {
+    if Window.begin(BG) == 0 { return }
+    Window.view(s.x, s.y, s.z)
+    Window.dots(24.0, DOTS, BG)
+    for f in s.falling { cable(f.rope, f.color.hex(), f.left / 0.7) }
+    for c in s.cables {
+        let held = false
+        if s.held is .Some(h) { if h.was == .Some(c.wire) { held = true } }
+        if !held { s.draw_cable(c) }
+    }
+    for g in s.ghosts { Window.put(g.id, g.x, g.y, 11.0, g.alpha, EDGE, 1.0) }
+    for n in s.g.nodes { if n.id != s.selected { s.draw_whole(n) } }
+    for n in s.g.nodes { if n.id == s.selected { s.draw_whole(n) } }
+    if s.held is .Some(h) {
+        cable(h.rope, if h.snap != 0 { LIGHT } else { MUTED }, 1.0)
+        let end = if h.out { rope.POINTS - 1 } else { 0 }
+        Window.dot(h.rope.x[end], h.rope.y[end], 6.0, LIGHT)
+        s.draw_plug(h.node, h.out)
+    }
+    Window.view(0.0, 0.0, 1.0)
+    s.draw_bar()
+    s.draw_menu()
+    s.draw_panel()
+    Window.end()
+}
+fn State.draw_whole(s: State, n: graph.Node) needs { Window } {
+    s.draw_node(n.id)
+    if n.kind != .Profile { s.draw_plug(n.id, false) }
+    if n.kind != .Connect { s.draw_plug(n.id, true) }
+}

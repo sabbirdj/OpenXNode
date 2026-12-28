@@ -1,0 +1,52 @@
+namespace openxnode.profile
+
+test "a normal profile gets through with its keys intact" {
+    let c = clean("client\r\ndev tun\r\nproto udp\r\nremote vpn.example.com 1194\r\n<ca>\r\n-----BEGIN-----\r\nup x\r\n</ca>\r\nauth-user-pass\r\n")
+    assert c.problem == ""
+    assert c.ignored.is_empty()
+    assert c.config == "client\ndev tun\nproto udp\nremote vpn.example.com 1194\n<ca>\n-----BEGIN-----\nup x\n</ca>\nauth-user-pass\n"
+}
+
+test "nothing that can start a program gets through" {
+    for bad in ["up evil.exe", "down evil.exe", "plugin evil.dll", "route-up evil.exe", "tls-verify evil.exe",
+        "ipchange evil.exe", "auth-user-pass-verify evil.exe via-env", "--up evil.exe", "\"up\" evil.exe", "\tup\tevil.exe",
+        "config other.ovpn", "management 0.0.0.0 1", "engine evil", "providers evil", "cd C:/"] {
+        let c = clean("remote a 1\n$bad\n")
+        assert c.config == "remote a 1\n"
+        assert c.ignored.len() == 1
+    }
+}
+
+test "nothing that moves the whole computer onto the VPN gets through" {
+    for line in ["redirect-gateway def1", "route 0.0.0.0 0.0.0.0", "dhcp-option DNS 1.1.1.1", "block-outside-dns", "script-security 2"] {
+        let c = clean("$line\nremote a 1\n")
+        assert c.config == "remote a 1\n"
+        assert c.ignored.is_empty()
+    }
+}
+
+test "blocks cannot smuggle options" {
+    let c = clean("remote a 1\n<up>\nremote b 2\n</up>\n<connection>\nremote c 3\nup evil\n</connection>\n")
+    assert c.config == "remote a 1\n<connection>\nremote c 3\n</connection>\n"
+    assert c.ignored.len() == 2
+    assert clean("remote a 1\n  </ca>\n").config == "remote a 1\n"
+}
+
+test "over-long lines are dropped" {
+    let pad: str = ""
+    for _ in 0..300u64 { pad.push("a") }
+    assert clean("remote a 1\nremote $pad\n").config == "remote a 1\n"
+}
+
+test "an older cipher is still offered" {
+    let c = clean("remote a 1\ncipher AES-256-CBC\n")
+    assert c.config.contains("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC\n")
+    assert !clean("remote a 1\ncipher AES-256-CBC\ndata-ciphers AES-256-GCM\n").config.contains("CHACHA20")
+}
+
+test "unusable profiles say why" {
+    assert clean("hello").problem.contains("no server address")
+    assert clean("").problem.contains("no server address")
+    assert clean("remote a 1\ndev tap0\n").problem.contains("TAP")
+    assert clean("remote a 1\n<ca>\nabc\n").problem.contains("cut off")
+}

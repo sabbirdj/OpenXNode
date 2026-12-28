@@ -1,0 +1,118 @@
+/// A hanging wire: a chain of points that fall, swing and stay linked together (Verlet integration).
+namespace openxnode.rope
+
+pub const POINTS: u64 = 16
+const GRAVITY: f32 = 1500.0
+const STEP: f32 = 0.008333
+const DRAG: f32 = 0.98
+/// A wire that has nearly stopped is slowed much more, so that it doesn't creep for seconds.
+const DRAG_SLOW: f32 = 0.9
+
+pub struct Rope {
+    x: Vec<f32>
+    y: Vec<f32>
+    old_x: Vec<f32>
+    old_y: Vec<f32>
+    /// How long the wire is. It eases towards the length its ends need.
+    length: f32
+    /// Broken in the middle, so that both halves hang.
+    broken: bool = false
+    /// Time not yet simulated.
+    left: f32 = 0.0
+    /// How far the fastest point moved in the last step.
+    speed: f32 = 1.0
+}
+
+/// A wire always has some slack, and more when its ends are close.
+pub fn slack_length(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let d = std.f32.hypot(x2 - x1, y2 - y1)
+    d * 1.03 + 14.0 + 900.0 / (d + 30.0)
+}
+
+pub fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Rope {
+    let r = Rope { x: [], y: [], old_x: [], old_y: [], length: slack_length(x1, y1, x2, y2) }
+    for i in 0..POINTS {
+        let t = i.to_f32() / (POINTS - 1).to_f32()
+        r.x.push(x1 + (x2 - x1) * t)
+        r.y.push(y1 + (y2 - y1) * t)
+    }
+    r.old_x = r.x.clone()
+    r.old_y = r.y.clone()
+    r
+}
+
+/// Moves the wire on by `dt` seconds. A pinned end is held where it is given; a free one falls.
+pub fn move_on(mut r: Rope, dt: f32, x1: f32, y1: f32, x2: f32, y2: f32, pin1: bool, pin2: bool) {
+    let last = POINTS - 1
+    if pin1 && pin2 { r.length += (slack_length(x1, y1, x2, y2) - r.length) * std.f32.min(dt * 12.0, 1.0) }
+    r.left = std.f32.min(r.left + dt, STEP * 6.0)
+    while r.left >= STEP {
+        r.left -= STEP
+        let fastest: f32 = 0.0
+        let drag = if r.speed < 0.35 { DRAG_SLOW } else { DRAG }
+        for i in 0..POINTS {
+            let vx = (r.x[i] - r.old_x[i]) * drag
+            let vy = (r.y[i] - r.old_y[i]) * drag
+            r.old_x[i] = r.x[i]
+            r.old_y[i] = r.y[i]
+            r.x[i] = r.x[i] + vx
+            r.y[i] = r.y[i] + vy + GRAVITY * STEP * STEP
+        }
+        let link = r.length / last.to_f32()
+        for _ in 0..14u64 {
+            if pin1 { r.x[0] = x1; r.y[0] = y1 }
+            if pin2 { r.x[last] = x2; r.y[last] = y2 }
+            for i in 0..last {
+                if r.broken && i == last / 2 { continue }
+                let dx = r.x[i + 1] - r.x[i]
+                let dy = r.y[i + 1] - r.y[i]
+                let d = std.f32.hypot(dx, dy)
+                if d < 0.001 { continue }
+                let pull = (d - link) / d * 0.5
+                r.x[i] = r.x[i] + dx * pull
+                r.y[i] = r.y[i] + dy * pull
+                r.x[i + 1] = r.x[i + 1] - dx * pull
+                r.y[i + 1] = r.y[i + 1] - dy * pull
+            }
+        }
+        if pin1 { r.x[0] = x1; r.y[0] = y1 }
+        if pin2 { r.x[last] = x2; r.y[last] = y2 }
+        for i in 0..POINTS { fastest = std.f32.max(fastest, std.f32.hypot(r.x[i] - r.old_x[i], r.y[i] - r.old_y[i])) }
+        r.speed = fastest
+    }
+}
+
+pub fn resting(r: Rope) -> bool { r.speed < 0.03 }
+
+/// Hangs the wire where it will end up, for people who have turned animations off.
+pub fn settle(mut r: Rope, x1: f32, y1: f32, x2: f32, y2: f32) {
+    r.length = slack_length(x1, y1, x2, y2)
+    for _ in 0..80u64 { move_on(mut r, STEP * 5.0, x1, y1, x2, y2, true, true) }
+}
+
+/// A push, such as the click of plugging in.
+pub fn pluck(mut r: Rope, by: f32) {
+    for i in 1..POINTS - 1 { r.old_y[i] = r.old_y[i] - by }
+    r.speed = 1.0 // awake
+}
+
+/// The point `t` of the way along, from 0 to 1.
+pub fn at(r: Rope, t: f32) -> (f32, f32) {
+    let p = std.f32.clamp(t, 0.0, 1.0) * (POINTS - 1).to_f32()
+    let i = std.num.min(p.to_u64(), POINTS - 2)
+    let f = p - i.to_f32()
+    (r.x[i] + (r.x[i + 1] - r.x[i]) * f, r.y[i] + (r.y[i + 1] - r.y[i]) * f)
+}
+
+/// How far a point is from the wire, and how far along the nearest part is.
+pub fn nearest(r: Rope, x: f32, y: f32) -> (f32, f32) {
+    let best: f32 = 1_000_000.0
+    let where_at: f32 = 0.0
+    for k in 0..61u64 {
+        let t = k.to_f32() / 60.0
+        let p = at(r, t)
+        let d = std.f32.hypot(p.0 - x, p.1 - y)
+        if d < best { best = d; where_at = t }
+    }
+    (best, where_at)
+}

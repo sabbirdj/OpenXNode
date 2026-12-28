@@ -1,0 +1,125 @@
+namespace openxnode
+
+fn sample() -> State {
+    let g = graph.Graph {}
+    let _ = graph.add_row(mut g, 0.0, 0.0)
+    let _ = graph.add_row(mut g, 0.0, 240.0)
+    let s = State { g: move g }
+    s.sync()
+    s.fit()
+    s
+}
+fn run(mut s: State, seconds: f32) -> u32 {
+    let busy: u32 = 0
+    for _ in 0..(seconds * 60.0).to_u64() { busy = s.advance(0.0166) }
+    busy
+}
+
+test "the window comes to rest, so that it uses no processor time" {
+    let s = sample()
+    assert run(mut s, 0.1) == 2
+    let busy = run(mut s, 5.0)
+    for c in s.cables { assert rope.resting(c.rope) }
+    for i in 0..s.cables.len() {
+        let w = s.cables[i].wire
+        assert !s.end_moved(i, s.plug(w.from, true), s.plug(w.to, false))
+    }
+    assert s.glows.is_empty() && s.ghosts.is_empty() && s.falling.is_empty()
+    assert busy == 0
+}
+
+test "traffic keeps only the wires moving, and stops when it does" {
+    let s = sample()
+    let id = graph.session_of(s.g, 2)
+    s.live.push(Live { id, engine: ON, speed: 50_000.0 })
+    assert run(mut s, 6.0) == 1
+    s.live[0].speed = 0.0
+    assert run(mut s, 1.0) == 0
+}
+
+test "a lost VPN breaks its own wires only, and they mend" {
+    let s = sample()
+    s.live.push(Live { id: graph.session_of(s.g, 2), engine: ON })
+    let _ = run(mut s, 5.0) // at rest
+    s.live[0].engine = LOST
+    let _ = run(mut s, 2.5)
+    let half = (rope.POINTS - 1) / 2
+    for c in s.cables {
+        if c.wire.from == 1 { assert std.f32.hypot(c.rope.x[half + 1] - c.rope.x[half], c.rope.y[half + 1] - c.rope.y[half]) > 40.0 }
+        assert c.rope.broken == (c.wire.from == 1 || c.wire.from == 2)
+    }
+    s.live[0].engine = ON
+    assert run(mut s, 6.0) == 0
+    for c in s.cables { assert !c.rope.broken }
+}
+
+test "with animations off, everything is in place at once" {
+    let s = sample()
+    s.motion = false
+    s.g.nodes[1].x = 400.0
+    let _ = s.advance(0.0166)
+    let _ = s.advance(0.0166)
+    assert s.looks[1].x == 400.0 && s.looks[1].alpha == 1.0
+    assert s.advance(0.0166) == 0
+}
+
+test "fitting brings every node into view" {
+    let s = sample()
+    for size in [460.0f32, 700.0, 1400.0] {
+        s.w = size
+        s.h = size * 0.7
+        s.fit()
+        let b = s.bounds()
+        assert s.to_z >= 0.45 && s.to_z <= 1.0
+        assert b.0 * s.to_z + s.to_x >= 0.0 && b.2 * s.to_z + s.to_x <= s.w + 0.5
+    }
+}
+
+test "the settings panel opens, comes to rest and closes" {
+    let s = sample()
+    s.startup = 0
+    let _ = run(mut s, 5.0)
+    s.panel = .Some(Panel {})
+    assert run(mut s, 0.05) == 2
+    assert run(mut s, 2.0) == 0
+    assert s.knobs == [0.0, 1.0, 0.0, 1.0, 1.0, 1.0]
+    s.opts.reconnect = true
+    assert run(mut s, 0.05) == 2
+    assert run(mut s, 2.0) == 0
+    s.close_settings()
+    assert !s.panel_open()
+    assert run(mut s, 1.0) == 0
+    assert s.panel is .None
+}
+
+test "an open panel covers the canvas and the bar" {
+    let s = sample()
+    s.startup = 0
+    s.panel = .Some(Panel { shown: 1.0 })
+    let at = s.panel_at()
+    for i in 0..ROWS { assert s.act_at(at.0 + 40.0, at.1 + PANEL_HEAD + (i.to_f32() + 0.5) * ROW_H) == .Some(.Set(i)) }
+    assert s.act_at(at.0 + at.2 - 29.0, at.1 + 25.0) == .Some(.CloseSettings)
+    assert s.act_at(at.0 + at.2 - 60.0, at.1 + at.3 - 28.0) == .Some(.Update)
+    assert s.act_at(5.0, 5.0) is .None
+    assert s.act_at(s.w - 30.0, s.h - 20.0) is .None
+}
+
+test "a copy that Setup did not install can't start with Windows or update itself" {
+    let s = sample()
+    s.panel = .Some(Panel { shown: 1.0 })
+    for h in s.panel_hits() { assert h.act != .Set(0) && h.act != .Set(5) }
+}
+
+test "in the smallest window every setting can still be reached" {
+    let s = sample()
+    s.startup = 0
+    s.w = 460.0
+    s.h = 340.0
+    let seen: Vec<u64> = []
+    for scroll in [0.0f32, 40.0, 80.0, 110.0] {
+        s.panel = .Some(Panel { shown: 1.0, scroll })
+        for h in s.panel_hits() { if h.act is .Set(i) { if h.h > 30.0 && !seen.contains(i) { seen.push(i) } } }
+        assert s.panel_hits().len() <= ROWS + 2
+    }
+    assert seen.len() == ROWS
+}

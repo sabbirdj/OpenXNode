@@ -1,0 +1,9 @@
+.tools/
+dist/
+*.ovpn
+*.conf
+*.key
+*.pem
+*.p12
+settings.txt
+options.txt

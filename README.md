@@ -1,0 +1,109 @@
+# OpenXNode
+
+A small Windows app that sends only the apps you choose through OpenVPN. Everything else keeps using your normal internet.
+
+Its window is a canvas of nodes joined by wires:
+
+    VPN profile  -->  Apps  -->  Connect
+
+## Install it
+
+Get `OpenXNode-Setup.exe` from the [newest release](https://github.com/sabbirdj/OpenXNode/releases/latest) and run it. It puts OpenXNode in Program Files and the Start menu, and downloads OpenVPN 2.7 from openvpn.net if this PC doesn't have it. It then keeps itself up to date (see Settings below). Remove OpenXNode in Windows Settings, under Installed apps; your canvas and settings are kept unless you tick the box to delete them.
+
+Setup is not code-signed, so Windows may warn about it on other PCs. `/S` installs without asking, and `Uninstall.exe /S` removes it the same way.
+
+## Use it
+
+1. Open OpenXNode and allow the administrator prompt.
+2. Choose your `.ovpn` file on the VPN profile node, and add programs to the Apps node.
+3. Press Connect. If the VPN needs a sign-in, Windows asks for it and can remember it.
+4. Restart any chosen app that was already open, so that all of its connections use the VPN.
+
+OpenVPN's own window (OpenVPN GUI) doesn't need to run. To use OpenXNode without Setup, install OpenVPN 2.7 yourself and keep `WinDivert.dll` and `WinDivert64.sys` beside `OpenXNode.exe`.
+
+## The canvas
+
+| To | Do this |
+|---|---|
+| Wire two nodes | Drag from one plug to another. Plugs that fit light up. |
+| Unplug a wire | Pull its end off and let go in the open. |
+| Add a node | Double-click or right-click the background, press Add, or drop a new wire in the open. |
+| Rename, duplicate or delete a node | Click its "...". Delete also works on the selected node. |
+| Move around | Drag the background, or use the wheel (Shift for sideways, Ctrl to zoom). F fits everything. |
+| Undo | Ctrl+Z |
+
+- One profile can feed several groups of apps, and one Connect node can switch on several groups at once.
+- Changes take effect at once, even while connected. Plug a running group into another profile and its apps move to that VPN.
+- Unplugging a running group puts its apps back on your normal internet, and the bar at the bottom says so.
+- Wires show what is going on: amber dashes while connecting, dots while there is traffic, and a broken wire when the VPN is lost.
+- Animations stop when nothing is happening, and follow Windows' "Animation effects" setting.
+
+## Settings
+
+Open them with the sliders button at the bottom right, Ctrl+comma, or the tray icon.
+
+| Setting | What it does | At first |
+|---|---|---|
+| Start with Windows | Opens in the tray when you sign in, without the administrator prompt | off |
+| Keep running in the tray | Closing the window leaves the app and your VPNs running. Quit from the tray icon. | on |
+| Reconnect when it opens | Turns on the VPNs that were on last time | off |
+| Notifications | Tells you when a VPN connects, drops or fails while you are doing something else | on |
+| Animations | Moving wires and fades | on |
+| Update automatically | Looks for a new release when the app opens and every 6 hours, and downloads it. It goes in when you quit or next open the app, so it never cuts off a VPN you are using. | on |
+
+Starting with Windows and updating need the copy that Setup installed. Any other copy shows a link to the new version instead.
+
+## Good to know
+
+- If a VPN drops, its apps are blocked until it is back or you turn it off. Other VPNs are not affected. If OpenXNode itself is closed or crashes, all apps go back to your normal internet.
+- Site lookups (DNS) made for chosen apps go through the VPN, to the VPN's own DNS server or to 1.1.1.1 if it has none. Other apps' lookups stay on your normal connection. An answer Windows already has saved is shared by all apps.
+- Names on your home network, such as `nas` or `tv.local`, are still looked up at home.
+- Chosen apps use IPv4 only while the VPN is on. Devices on your own network stay reachable directly.
+- Programs that a chosen app starts from its own folder use the VPN too.
+- Scripts and plugins in a profile are ignored, because they would run as administrator.
+- Up to 16 VPNs can run at once. An app can only use one of them at a time.
+- Each VPN gets its own network adapter, "OpenXNode 1" and so on. It is made when you connect and removed when you disconnect, or at the next start if OpenXNode crashed.
+- Two servers that give this PC the same address cannot run together. Connecting again may give a different one.
+- Some antivirus and game anti-cheat tools object to the WinDivert driver. It is unloaded when the last VPN disconnects.
+- TAP (bridged) profiles are not supported.
+
+## Build and test
+
+`pwsh -File build.ps1` builds `dist\OpenXNode.exe`, and `build-installer.ps1` builds that and `dist\OpenXNode-Setup.exe`. `blood test --engine vm` runs the graph, wire, window, settings and profile tests. `native/engine_test.c` checks the native engine; its header explains how. `native/make-icon.ps1` redraws the app icon.
+
+You need Windows 10 or 11, PowerShell 7 and:
+
+- [Blood](https://github.com/anomalyco/blood) 0.0.25
+- [LLVM](https://github.com/llvm/llvm-project/releases) (clang and lld), unpacked so that `.tools\llvm\bin\clang.exe` exists
+- [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases) (`WinDivert-2.2.2-A.zip`), unpacked into `.tools\windivert`
+- the Windows SDK, for the installer only
+
+### Making a release
+
+1. Raise `version` in `package.blood` and run `build-installer.ps1`.
+2. On GitHub, make a release with the tag `v` and that version, such as `v0.2.0`.
+3. Attach `OpenXNode-Setup.exe` and `latest.txt` from `dist`. Installed copies read `latest.txt` to learn the new version and to check the download.
+
+Anyone who can publish a release here can put a program on every PC that updates itself, so protect the GitHub account with two-factor sign-in.
+
+| Path | What it does |
+|---|---|
+| `src/main.blood` | input, menus, undo, and keeping the VPNs in step with the wires |
+| `src/graph.blood` | the nodes and wires: rules, saving and layout |
+| `src/rope.blood` | how wires hang and swing |
+| `src/state.blood`, `src/draw.blood` | what the window remembers, its motion, and its drawing |
+| `src/options.blood` | the choices in Settings |
+| `src/profile.blood` | keeps only safe options from an `.ovpn` file |
+| `native/window.c` | the window and drawing, without the graphics driver |
+| `native/engine.c` | runs OpenVPN and makes the adapters |
+| `native/match.c`, `native/dns.c` | find which app owns a connection, or asked for a site lookup |
+| `native/route.c` | moves chosen apps' traffic to their VPN |
+| `native/update.c` | finds, checks and starts new versions |
+| `native/startup.c` | starts the app with Windows |
+| `setup/setup.c` | the installer and uninstaller |
+
+## License
+
+OpenXNode is free software under the [GNU General Public License, version 3](LICENSE).
+
+It uses [WinDivert](https://github.com/basil00/WinDivert), which has its own license (LGPL-3.0 or GPL-2.0), and runs [OpenVPN](https://openvpn.net/community/) as a separate program. OpenXNode is not made or endorsed by OpenVPN Inc.

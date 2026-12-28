@@ -1,0 +1,90 @@
+/// Turns an .ovpn file into one that is safe to run as administrator.
+///
+/// OpenVPN profiles can start programs (`up`, `plugin`, ...) and redirect the whole computer
+/// (`redirect-gateway`, `route`, ...). Only options on the lists below get through.
+namespace openxnode.profile
+
+const SAFE: str = " client dev dev-type proto proto-force remote remote-random remote-random-hostname resolv-retry nobind bind local port lport rport float persist-key persist-tun persist-remote-ip pull tls-client ca cert key pkcs12 extra-certs crl-verify tls-auth tls-crypt tls-crypt-v2 secret key-direction auth-user-pass auth-nocache auth cipher data-ciphers ncp-ciphers data-ciphers-fallback remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name x509-username-field verify-hash peer-fingerprint tls-version-min tls-version-max tls-cipher tls-ciphersuites tls-groups tls-cert-profile tls-timeout hand-window tran-window reneg-sec reneg-bytes reneg-pkts replay-window mute-replay-warnings comp-lzo compress allow-compression topology ifconfig tun-mtu tun-mtu-extra mssfix fragment link-mtu sndbuf rcvbuf ping ping-restart ping-exit ping-timer-rem keepalive inactive connect-retry connect-retry-max connect-timeout server-poll-timeout explicit-exit-notify http-proxy http-proxy-option socks-proxy push-peer-info ignore-unknown-option disable-dco "
+const SAFE_BLOCKS: str = " ca cert key pkcs12 extra-certs crl-verify tls-auth tls-crypt tls-crypt-v2 secret auth-user-pass http-proxy-user-pass peer-fingerprint verify-hash "
+/// Left out on purpose and not worth mentioning: this app sets its own routes, DNS and logging.
+const EXPECTED: str = " redirect-gateway redirect-private route route-ipv6 route-metric route-delay route-method route-nopull route-noexec route-gateway dhcp-option dns block-outside-dns block-ipv6 register-dns ip-win32 win-sys windows-driver pull-filter setenv setenv-safe verb mute status status-version script-security tun-ipv6 keysize ncp-disable fast-io user group auth-retry daemon log log-append dev-node ifconfig-ipv6 ifconfig-nowarn "
+/// OpenVPN reads options in 256-byte pieces, so the end of a longer line could pass as a new option.
+const MAX_LINE: u64 = 250
+
+pub struct Cleaned {
+    config: str = ""
+    /// Unusual options that were left out, such as scripts.
+    ignored: Vec<str> = []
+    /// Why the profile cannot be used. Empty when it can.
+    problem: str = ""
+}
+
+priv fn listed(list: str, word: str) -> bool { !word.contains(" ") && list.contains(" $word ") }
+
+priv fn first_word(line: str) -> str {
+    let end: u64 = 0
+    while end < line.len() && line.byte(end) != ' ' && line.byte(end) != '\t' { end += 1 }
+    let word = line[0..end]
+    if word.starts_with("--") { word[2..].clone() } else { word }
+}
+
+priv fn block_name(line: str) -> Option<str> {
+    if line.len() > 2 && line.starts_with("<") && line.ends_with(">") && line.byte(1) != '/' {
+        .Some(line[1..line.len() - 1].clone())
+    } else { .None }
+}
+
+pub fn clean(text: str) -> Cleaned {
+    let out = Cleaned {}
+    let skip_to: str = ""
+    let copy_to: str = ""
+    let servers: u64 = 0
+    let cipher: str = ""
+    let has_ciphers = false
+    for raw in text.replace("\r", "").split("\n") {
+        let line = raw.trim()
+        if !skip_to.is_empty() {
+            if line.starts_with(skip_to) { skip_to = "" }
+            continue
+        }
+        if !copy_to.is_empty() {
+            out.config.push("$line\n")
+            if line.starts_with(copy_to) { copy_to = "" }
+            continue
+        }
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line == "<connection>" || line == "</connection>" {
+            out.config.push("$line\n")
+            continue
+        }
+        if block_name(line) is .Some(name) {
+            if listed(SAFE_BLOCKS, name) {
+                out.config.push("$line\n")
+                copy_to = "</$name>"
+            } else {
+                out.ignored.push(name.clone())
+                skip_to = "</$name>"
+            }
+            continue
+        }
+        let word = first_word(line)
+        if line.len() > MAX_LINE || !listed(SAFE, word) {
+            if !listed(EXPECTED, word) { out.ignored.push(word.clone()) }
+            continue
+        }
+        if word == "remote" { servers += 1 }
+        if word == "cipher" { cipher = line.replace("--", "").replace("cipher", "").trim().clone() }
+        if word == "data-ciphers" || word == "ncp-ciphers" { has_ciphers = true }
+        if (word == "dev" || word == "dev-type") && line.contains("tap") {
+            out.problem = "This profile uses a TAP (bridged) connection, which this app does not support."
+        }
+        out.config.push("$line\n")
+    }
+    // Current OpenVPN no longer offers a profile's older `cipher` unless it is also listed here.
+    if !cipher.is_empty() && !has_ciphers {
+        out.config.push("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:$cipher\n")
+    }
+    if !skip_to.is_empty() || !copy_to.is_empty() { out.problem = "This profile is cut off: a section is missing its end." }
+    if servers == 0 && out.problem.is_empty() { out.problem = "This doesn't look like an OpenVPN profile. It has no server address." }
+    out
+}

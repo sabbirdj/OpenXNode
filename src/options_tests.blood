@@ -1,0 +1,17 @@
+namespace openxnode.options
+
+test "every choice survives being saved" {
+    let o = Options { tray: false, reconnect: true, notify: false, motion: false, update: false, told: true, resume: true, on: [3, 12] }
+    let back = read(write(o))
+    assert !back.tray && back.reconnect && !back.notify && !back.motion && !back.update && back.told && back.resume
+    assert back.on == [3, 12]
+    assert write(back) == write(o)
+    assert write(read(write(Options {}))) == write(Options {})
+}
+
+test "a missing or damaged file gives the usual choices" {
+    for bad in ["", "tray", "=1", "tray=yes\nreconnect=\n", "on=x -1 0\n", "future=1\n"] {
+        assert write(read(bad)) == write(Options {})
+    }
+    assert !read("tray=0\r\n").tray
+}

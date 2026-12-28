@@ -1,0 +1,68 @@
+namespace openxnode.rope
+
+fn run(mut r: Rope, seconds: f32, x2: f32, y2: f32, pin2: bool) {
+    for _ in 0..(seconds * 60.0).to_u64() { move_on(mut r, 1.0 / 60.0, 0.0, 0.0, x2, y2, true, pin2) }
+}
+
+test "a wire hangs between its plugs and comes to rest" {
+    let r = new(0.0, 0.0, 200.0, 0.0)
+    run(mut r, 0.1, 200.0, 0.0, true)
+    assert !resting(r)
+    run(mut r, 6.0, 200.0, 0.0, true)
+    assert resting(r)
+    assert r.x[0] == 0.0 && r.x[POINTS - 1] == 200.0 && r.y[POINTS - 1] == 0.0
+    let mid = at(r, 0.5)
+    assert mid.1 > 10.0 && mid.1 < 90.0
+    assert mid.0 > 90.0 && mid.0 < 110.0
+}
+
+test "moving a plug makes the wire swing, then rest again" {
+    let r = new(0.0, 0.0, 200.0, 0.0)
+    run(mut r, 6.0, 200.0, 0.0, true)
+    run(mut r, 0.2, 260.0, 80.0, true)
+    assert !resting(r)
+    run(mut r, 6.0, 260.0, 80.0, true)
+    assert resting(r)
+}
+
+test "an unplugged end falls and a broken wire parts in the middle" {
+    let r = new(0.0, 0.0, 200.0, 0.0)
+    run(mut r, 0.5, 200.0, 0.0, false)
+    assert r.y[POINTS - 1] > 60.0
+    let b = new(0.0, 0.0, 200.0, 0.0)
+    b.broken = true
+    run(mut b, 5.0, 200.0, 0.0, true)
+    let m = (POINTS - 1) / 2
+    assert std.f32.hypot(b.x[m + 1] - b.x[m], b.y[m + 1] - b.y[m]) > 60.0
+}
+
+test "a slow computer cannot make a wire explode" {
+    let r = new(0.0, 0.0, 200.0, 0.0)
+    for i in 0..40u64 { move_on(mut r, 2.0, 0.0, 0.0, if i % 2 == 0 { 900.0 } else { -900.0 }, 300.0, true, true) }
+    for i in 0..POINTS { assert std.f32.abs(r.x[i]) < 5000.0 && std.f32.abs(r.y[i]) < 5000.0 }
+}
+
+test "the nearest part of a wire" {
+    let r = new(0.0, 0.0, 100.0, 0.0)
+    let n = nearest(r, 75.0, 4.0)
+    assert n.0 < 5.0 && n.1 > 0.7 && n.1 < 0.8
+}
+
+/// Seconds until the wire rests, up to 10.
+fn time_to_rest(mut r: Rope, x2: f32, y2: f32) -> f32 {
+    for i in 0..600u64 {
+        move_on(mut r, 1.0 / 60.0, 0.0, 0.0, x2, y2, true, true)
+        if resting(r) { return i.to_f32() / 60.0 }
+    }
+    10.0
+}
+
+test "wires swing for a moment, not for ages" {
+    for gap in [40.0f32, 90.0, 200.0, 500.0, 900.0] {
+        let r = new(0.0, 0.0, gap, 0.0)
+        let t = time_to_rest(mut r, gap, 0.0)
+        assert t > 0.2 && t < 3.0
+        let again = time_to_rest(mut r, gap, 120.0)
+        assert again > 0.2 && again < 3.5
+    }
+}
