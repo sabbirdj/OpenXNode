@@ -14,10 +14,10 @@ $passed = ''
 function Show-All {
     foreach ($f in 'server.log') { if (Test-Path "$dir\$f") { "--- $f"; Get-Content "$dir\$f" -Tail 12 } }
     "--- status: $(& $xnode /status | Out-String)"
-    $open = Get-CimInstance Win32_Process | Where-Object Name -in 'OpenXNode.exe', 'xnode.exe', 'openvpn.exe', 'guest.exe', 'WerFault.exe' | ForEach-Object { "$($_.Name) in session $($_.SessionId)" }
+    $open = Get-CimInstance Win32_Process | Where-Object Name -in 'OpenXNode.exe', 'xnode.exe', 'openvpn.exe', 'guest.exe', 'WerFault.exe', 'conhost.exe' | ForEach-Object { "$($_.Name) in session $($_.SessionId)" }
     $task = schtasks /query /tn 'OpenXNode shortcuts' /fo list /v 2>&1 | Select-String 'Status|Last Result|Logon Mode' | Out-String
     # Shown on the run's page, also to people who can't open the log.
-    "::error title=Shortcut test::$(($open -join ', ')), this session $((Get-Process -Id $PID).SessionId). $($task -replace '\s+', ' ') Notes: $((Get-Guest) -join '; '). Rights: $((icacls $dir 2>&1 | Out-String) -replace '\s+', ' ')"
+    "::error title=Shortcut test::$(($open -join ', ')), this session $((Get-Process -Id $PID).SessionId). $($task -replace '\s+', ' ') Notes: $((Get-Guest) -join '; '). Stages: $((Get-ChildItem stage-*.txt | Sort-Object Name | ForEach-Object { $_.Name -replace '^stage-0*|\.txt$', '' }) -join ', '). Counter: $((Get-Settled) / 1KB) KB. Program: $(Get-Process guest -ErrorAction Ignore | ForEach-Object { "$($_.Threads.Count) threads, $($_.Threads[0].ThreadState) $($_.Threads[0].WaitReason), $($_.MainWindowTitle)" })"
 }
 function Wait-For($seconds, $test) { for ($i = 0; $i -lt $seconds * 5; $i++) { if (& $test) { return $true }; Start-Sleep -Milliseconds 200 }; $false }
 
@@ -41,16 +41,20 @@ Set-Content guest.c @'
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdio.h>
+static void stage(const char *what) { char name[60]; snprintf(name, sizeof name, "stage-%020llu-%s.txt", GetTickCount64(), what); FILE *f = fopen(name, "w"); if (f) fclose(f); }
 int main(int n, char **a) {
+    stage("started");
     BYTE room[100]; DWORD got; HANDLE t; WSADATA w; char data[1000] = { 0 };
     OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t);
     GetTokenInformation(t, TokenIntegrityLevel, room, sizeof room, &got);
     DWORD level = *GetSidSubAuthority(((TOKEN_MANDATORY_LABEL *)room)->Label.Sid, 0);
     WSAStartup(MAKEWORD(2, 2), &w);
+    stage("network");
     SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9999) };
     inet_pton(AF_INET, "203.0.113.5", &to.sin_addr);
     for (int i = 0; i < 400; i++) { sendto(s, data, sizeof data, 0, (struct sockaddr *)&to, sizeof to); if (i % 10 == 9) Sleep(5); }
+    stage("sent");
     char name[60]; // a new file each time: one from an earlier run may belong to an administrator
     snprintf(name, sizeof name, "notes-%020llu.txt", GetTickCount64());
     FILE *f = fopen(name, "w");
@@ -60,7 +64,7 @@ int main(int n, char **a) {
     for (int i = 0; i < 600 && GetFileAttributesA("close") == INVALID_FILE_ATTRIBUTES && !strstr(a[0], "other"); i++) Sleep(100);
 }
 '@
-& "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -D_CRT_SECURE_NO_WARNINGS guest.c -lws2_32 -ladvapi32 -fuse-ld=lld -o guest.exe
+& "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -D_CRT_SECURE_NO_WARNINGS guest.c -lws2_32 -ladvapi32 -fuse-ld=lld '-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup' -o guest.exe # without a terminal, like most apps
 Copy-Item guest.exe other.exe
 # Starts a program with the rights that people normally have: what Windows itself does for an administrator who hasn't approved anything.
 Set-Content lower.c @'
@@ -107,7 +111,7 @@ try {
     Assert "its traffic went through the VPN ($([int]($a / 1KB)) KB)" ($a -gt 400KB)
     Assert 'xnode says that it is on' ((& $xnode /status | Out-String) -match 'Connected: guest through test')
     Watch-Leaks
-    & .\other.exe
+    Start-Process .\other.exe -Wait
     $b = (Get-Settled) - $a
     $normal = Get-Leaked
     Assert "another program's traffic did not ($([int]($b / 1KB)) KB)" ($b -lt 40KB)
