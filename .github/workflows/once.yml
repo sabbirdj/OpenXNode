@@ -1,0 +1,20 @@
+# Runs once: makes 0.2.1 a normal release. Removed right after.
+name: Update the 0.2.1 release
+on:
+  push:
+    branches: [OpenXNode-Blood]
+    paths: ['.github/workflows/once.yml']
+permissions:
+  contents: write
+jobs:
+  edit:
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          gh release edit v0.2.1 --prerelease=false --notes "The first OpenXNode written entirely in Blood: the app, xnode and the installer. It looks and works the same as before.
+
+          - It no longer needs a file (VCRUNTIME140.dll) that a clean Windows doesn't have.
+          - It also runs on processors older than 2013."

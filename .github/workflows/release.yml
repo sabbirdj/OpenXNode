@@ -175,7 +175,4 @@ jobs:
 
       - name: Publish the release
         run: |
-          $options = @('--title', "OpenXNode $env:VERSION", '--target', (git rev-parse HEAD))
-          if ($env:GITHUB_REF_NAME -eq 'main') { $options += '--generate-notes' }
-          else { $options += '--prerelease', '--notes', 'For trying out. This version has not been tested with a real VPN yet.' }
-          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt @options
+          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt --target (git rev-parse HEAD) --title "OpenXNode $env:VERSION" --generate-notes
