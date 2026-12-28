@@ -1,10 +1,20 @@
+<img src="docs/images/icon.png" width="96" align="right" alt="">
+
 # OpenXNode
 
 A small Windows app that sends only the apps you choose through OpenVPN. Everything else keeps using your normal internet.
 
-Its window is a canvas of nodes joined by wires:
+**[Download for Windows](https://github.com/sabbirdj/OpenXNode/releases/latest)** · [xeroxviper.tech](https://xeroxviper.tech/apps/openxnode)
 
-    VPN profile  -->  Apps  -->  Connect
+![Two VPNs at once: Firefox and Telegram use Amsterdam, Steam and Discord use Tokyo.](docs/images/hero.png)
+
+Its window is a canvas of nodes joined by wires: a VPN profile goes into a group of apps, and the apps go into Connect.
+
+| | |
+|---|---|
+| ![A wire being dragged from the Tokyo profile to the Games apps.](docs/images/wires.png) | ![One VPN lost its connection: its wires are broken and its apps wait. The other one carries on.](docs/images/lost.png) |
+
+![The settings: start with Windows, keep running in the tray, reconnect, notifications, animations and automatic updates.](docs/images/settings.png)
 
 ## Install it
 
@@ -96,6 +106,10 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `native/update.c` | finds, checks and starts new versions |
 | `native/startup.c` | starts the app with Windows |
 | `setup/setup.c` | the installer and uninstaller |
+
+## Privacy
+
+No account, no ads, no statistics. [What stays on your PC and what doesn't](PRIVACY.md).
 
 ## License
 
