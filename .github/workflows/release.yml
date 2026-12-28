@@ -162,8 +162,8 @@ jobs:
       - name: Save the new version number
         run: |
           ./setup/set-version.ps1 -Wanted $env:VERSION
-          git config user.name 'release'
-          git config user.email 'release@users.noreply.github.com'
+          git config user.name 'OpenXNode release'
+          git config user.email 'release@openxnode.invalid'
           git diff --quiet -- package.blood
           if ($LASTEXITCODE) {
             git commit -m "Version $env:VERSION" -- package.blood
