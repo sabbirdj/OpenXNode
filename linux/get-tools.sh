@@ -7,7 +7,7 @@ mkdir -p .tools/dl .tools/linux
 root=$PWD
 
 get() { # address, name, SHA-256
-    if ! echo "$3  .tools/dl/$2" | sha256sum --check --status 2>/dev/null; then
+    if [ ! -f ".tools/dl/$2" ] || ! echo "$3  .tools/dl/$2" | sha256sum --check --status; then
         echo "downloading $2"
         curl -fsSL --retry 4 --retry-delay 5 -o ".tools/dl/$2" "$1"
         echo "$3  .tools/dl/$2" | sha256sum --check --quiet || { rm ".tools/dl/$2"; echo "$2 is not the expected file" >&2; exit 1; }
@@ -41,8 +41,7 @@ if [ ! -d .tools/windivert/WinDivert-2.2.2-A ]; then
     mkdir -p .tools/windivert
     unzip -q .tools/dl/WinDivert-2.2.2-A.zip -d .tools/windivert
 fi
-blood=$(find "$root/.tools/blood-linux" -type f -name blood -path '*bin*' | head -1)
-[ -n "$blood" ] || { echo 'Blood is not where it was expected:' >&2; find .tools/blood-linux -maxdepth 3 >&2; exit 1; }
+blood=$root/.tools/blood-linux/blood
 {
     echo "export PATH=\"$root/.tools/llvm-linux/bin:\$PATH\""
     echo "export BLOOD=\"$blood\" CLANG=\"$root/.tools/llvm-linux/bin/clang\" LLD=\"$root/.tools/llvm-linux/bin/lld-link\""
