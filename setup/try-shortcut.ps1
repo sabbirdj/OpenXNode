@@ -12,12 +12,12 @@ function Note($text) { $text; if ($env:GITHUB_STEP_SUMMARY) { "- $text" >> $env:
 function Assert($what, $ok) { if (-not $ok) { Show-All; throw "FAILED: $what" }; Note "ok: $what"; $script:passed += "$what. " }
 $passed = ''
 function Show-All {
-    foreach ($f in 'server.log', 'guest.txt') { if (Test-Path "$dir\$f") { "--- $f"; Get-Content "$dir\$f" -Tail 12 } }
+    foreach ($f in 'server.log') { if (Test-Path "$dir\$f") { "--- $f"; Get-Content "$dir\$f" -Tail 12 } }
     "--- status: $(& $xnode /status | Out-String)"
-    $open = Get-CimInstance Win32_Process | Where-Object Name -in 'OpenXNode.exe', 'xnode.exe', 'openvpn.exe' | ForEach-Object { "$($_.Name) in session $($_.SessionId)" }
+    $open = Get-CimInstance Win32_Process | Where-Object Name -in 'OpenXNode.exe', 'xnode.exe', 'openvpn.exe', 'guest.exe', 'WerFault.exe' | ForEach-Object { "$($_.Name) in session $($_.SessionId)" }
     $task = schtasks /query /tn 'OpenXNode shortcuts' /fo list /v 2>&1 | Select-String 'Status|Last Result|Logon Mode' | Out-String
     # Shown on the run's page, also to people who can't open the log.
-    "::error title=Shortcut test::$(($open -join ', ')), this session $((Get-Process -Id $PID).SessionId). $($task -replace '\s+', ' ')"
+    "::error title=Shortcut test::$(($open -join ', ')), this session $((Get-Process -Id $PID).SessionId). $($task -replace '\s+', ' ') Notes: $((Get-Guest) -join '; '). Rights: $((icacls $dir 2>&1 | Out-String) -replace '\s+', ' ')"
 }
 function Wait-For($seconds, $test) { for ($i = 0; $i -lt $seconds * 5; $i++) { if (& $test) { return $true }; Start-Sleep -Milliseconds 200 }; $false }
 
@@ -51,7 +51,12 @@ int main(int n, char **a) {
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9999) };
     inet_pton(AF_INET, "203.0.113.5", &to.sin_addr);
     for (int i = 0; i < 400; i++) { sendto(s, data, sizeof data, 0, (struct sockaddr *)&to, sizeof to); if (i % 10 == 9) Sleep(5); }
-    FILE *f = fopen("guest.txt", "a"); fprintf(f, "%s level %lu args %d %s\n", strrchr(a[0], '\\') + 1, level, n, n > 1 ? a[1] : ""); fclose(f);
+    char name[60]; // a new file each time: one from an earlier run may belong to an administrator
+    snprintf(name, sizeof name, "notes-%020llu.txt", GetTickCount64());
+    FILE *f = fopen(name, "w");
+    if (!f) return 80;
+    fprintf(f, "%s level %lu args %d %s\n", strrchr(a[0], '\\') + 1, level, n, n > 1 ? a[1] : "");
+    fclose(f);
     for (int i = 0; i < 600 && GetFileAttributesA("close") == INVALID_FILE_ATTRIBUTES && !strstr(a[0], "other"); i++) Sleep(100);
 }
 '@
@@ -76,7 +81,7 @@ int wmain(int n, wchar_t **a) {
 & "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -municode lower.c -ladvapi32 -fuse-ld=lld -o lower.exe
 if ($LASTEXITCODE) { throw 'lower.c could not be compiled' }
 function Get-Arrived { $l = Select-String -Path server.status -Pattern '^client,' -ErrorAction Ignore | Select-Object -First 1; if ($l) { [int64]$l.Line.Split(',')[2] } else { 0 } }
-function Get-Guest { @(Get-Content guest.txt -ErrorAction Ignore) }
+function Get-Guest { @(Get-ChildItem notes-*.txt | Sort-Object Name | ForEach-Object { Get-Content $_ -ErrorAction Ignore }) }
 
 try {
     Assert 'the test VPN server is ready' (Wait-For 20 { Select-String -Path server.log -Pattern 'Initialization Sequence Completed' -Quiet -ErrorAction Ignore })
