@@ -81,21 +81,37 @@ int wmain(int n, wchar_t **a) {
 & "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -municode lower.c -ladvapi32 -fuse-ld=lld -o lower.exe
 if ($LASTEXITCODE) { throw 'lower.c could not be compiled' }
 function Get-Arrived { $l = Select-String -Path server.status -Pattern '^client,' -ErrorAction Ignore | Select-Object -First 1; if ($l) { [int64]$l.Line.Split(',')[2] } else { 0 } }
+# The server counts once a second, so this waits until the number stands still.
+function Get-Settled { $was = -1; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 1300; $now = Get-Arrived; if ($now -eq $was) { break }; $was = $now }; $now }
+# What leaves over the normal connection to the test's address: Windows' own packet counter, on the main adapter only.
+function Get-Leaked {
+    pktmon stop 2>&1 | Out-Null
+    pktmon etl2txt watch.etl --out watch.txt 2>&1 | Out-Null
+    $main = (Get-NetAdapter -Physical -ErrorAction Ignore | Where-Object Status -eq 'Up' | Select-Object -First 1).MacAddress
+    @(Select-String -Path watch.txt -Pattern '> 203\.0\.113\.5' -Context 2, 0 -ErrorAction Ignore | Where-Object { "$($_.Context.PreContext) $($_.Line)" -match $main }).Count
+}
+function Watch-Leaks { pktmon filter remove 2>&1 | Out-Null; pktmon filter add -i 203.0.113.5 2>&1 | Out-Null; pktmon start --capture --pkt-size 64 --file-name watch.etl 2>&1 | Out-Null }
 function Get-Guest { @(Get-ChildItem notes-*.txt | Sort-Object Name | ForEach-Object { Get-Content $_ -ErrorAction Ignore }) }
 
 try {
     Assert 'the test VPN server is ready' (Wait-For 20 { Select-String -Path server.log -Pattern 'Initialization Sequence Completed' -Quiet -ErrorAction Ignore })
 
     # The first time, with permission: the app opens, sets the VPN up and makes its task.
+    Watch-Leaks
     $p = Start-Process $xnode "`"$dir\guest.exe`" /s /profile `"$dir\test.ovpn`" -- `"first time`"" -PassThru; $null = $p.Handle
     Assert 'xnode opens the program the first time' ($p.WaitForExit(90000) -and $p.ExitCode -eq 0)
     Assert 'the program got its arguments' (Wait-For 10 { @(Get-Guest)[-1] -like '*args 2 first time' })
-    Start-Sleep 2
-    $a = Get-Arrived
+    $a = Get-Settled
+    $leaked = Get-Leaked
+    Assert "none of its 400 packets left over the normal connection ($leaked)" ($leaked -eq 0)
     Assert "its traffic went through the VPN ($([int]($a / 1KB)) KB)" ($a -gt 400KB)
     Assert 'xnode says that it is on' ((& $xnode /status | Out-String) -match 'Connected: guest through test')
-    & .\other.exe; Start-Sleep 2
-    Assert "another program's traffic did not ($([int](((Get-Arrived) - $a) / 1KB)) KB)" ((Get-Arrived) - $a -lt 40KB)
+    Watch-Leaks
+    & .\other.exe
+    $b = (Get-Settled) - $a
+    $normal = Get-Leaked
+    Assert "another program's traffic did not ($([int]($b / 1KB)) KB)" ($b -lt 40KB)
+    Assert "it left over the normal connection instead ($normal packets)" ($normal -gt 300)
     Set-Content close ''
     Assert 'the VPN goes off when the program closes' (Wait-For 40 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
     Assert 'OpenXNode closes by itself' (Wait-For 40 { -not (Get-Process OpenXNode -ErrorAction Ignore) })
