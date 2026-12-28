@@ -1,60 +1,200 @@
-/// A tool for the build: finishes a program that Blood has built.
+/// A tool for the build: finishes a program that Blood has built. It uses nothing of Windows, so it also runs where
+/// the programs are built on Linux.
 ///
-///   pack <program> [/admin] [/about <text>] [<number>=<file> ...]
+///   pack <program> [/admin] [/about <text>] [/version <1.2.3>] [/icon <file>] [<number>=<file> ...]
 ///
-/// Every program is told to load DLLs from Windows' own folder only, never one that sits beside it.
+/// Every program gets the same manifest, and is told to load DLLs from Windows' own folder only, never one that
+/// sits beside it.
 /// /admin makes Windows ask for administrator, /about is the name that Windows shows for it, and each file goes
-/// inside the program as a resource with that number. Returns 0 if all of it worked.
+/// inside the program as a resource with that number. On Windows, Blood has given the program its version and icon
+/// already; on Linux it can't, so /version and /icon do. Returns 0 if all of it worked.
 namespace openxnode.pack
-
-pub shareable extern service Resources {
-    fn begin(@ptr path: [u16], fresh: i32) -> u64 = "BeginUpdateResourceW"
-    fn put(h: u64, kind: u64, name: u64, language: u16, data: u64, n: u32) -> i32 = "UpdateResourceW"
-    fn end(h: u64, forget: i32) -> i32 = "EndUpdateResourceW"
-}
-const MOST: u64 = 100_000_000
 
 fn u16_at(d: Vec<u8>, at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 }
 fn u32_at(d: Vec<u8>, at: u64) -> u64 { u16_at(d, at) | u16_at(d, at + 2) << 16 }
 
-/// Where a text of plain letters is in a file, from a place on.
-fn find(d: Vec<u8>, s: str, from: u64) -> Option<u64> {
-    if d.len() < s.len() { return .None }
-    for i in from..d.len() - s.len() + 1 {
-        if d[i] != s.byte(0) { continue }
-        let same = true
-        for k in 1..s.len() { if d[i + k] != s.byte(k) { same = false; break } }
-        if same { return .Some(i) }
+/// What Windows wants to know before it starts a program: the rights it needs, that it draws sharply on every
+/// screen, that its texts are UTF-8, and that it knows Windows 10 and 11.
+pub fn manifest(admin: bool) -> str {
+    let level = if admin { "requireAdministrator" } else { "asInvoker" }
+    let settings = "http://schemas.microsoft.com/SMI/"
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    for line in [
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>"
+        "    <requestedExecutionLevel level=\"$level\" uiAccess=\"false\"/>"
+        "  </requestedPrivileges></security></trustInfo>"
+        "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application>"
+        "    <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>"
+        "  </application></compatibility>"
+        "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>"
+        "    <dpiAwareness xmlns=\"${settings}2016/WindowsSettings\">PerMonitorV2</dpiAwareness>"
+        "    <longPathAware xmlns=\"${settings}2016/WindowsSettings\">true</longPathAware>"
+        "    <activeCodePage xmlns=\"${settings}2019/WindowsSettings\">UTF-8</activeCodePage>"
+        "  </windowsSettings></application>"
+        "</assembly>"
+    ] { out.push(line); out.push("\n") }
+    out
+}
+
+// ---- the parts of a program file ----
+
+/// One part of a program: where its description is in the file, where Windows loads it, and where it is in the file.
+@derive(Copy)
+struct Section { at: u64, start: u64, size: u64, file: u64, file_size: u64 }
+
+/// The parts of a Windows program for 64-bit PCs, in the order they are in the file. Empty if it is something else.
+fn sections(d: Vec<u8>) -> Vec<Section> {
+    let out: Vec<Section> = []
+    if d.len() < 1024 { return out }
+    let pe = u32_at(d, 60)
+    if pe + 400 > d.len() { return out }
+    if u32_at(d, pe) != 0x4550 || u16_at(d, pe + 4) != 0x8664 { return out }
+    let first = pe + 24 + u16_at(d, pe + 20)
+    for i in 0..u16_at(d, pe + 6) {
+        let at = first + i * 40
+        if at + 40 > d.len() { return [] }
+        let s = Section { at, size: u32_at(d, at + 8), start: u32_at(d, at + 12), file_size: u32_at(d, at + 16), file: u32_at(d, at + 20) }
+        if s.file + s.file_size > d.len() { return [] }
+        out.push(s)
     }
+    out
+}
+/// Where in the file something is that Windows loads at `address`.
+fn file_place(all: Vec<Section>, address: u64) -> Option<u64> {
+    for s in all { if address >= s.start && address < s.start + s.file_size { return .Some(address - s.start + s.file) } }
     .None
 }
-/// The manifest that Blood gave the program, or nothing.
-pub fn manifest_of(d: Vec<u8>) -> str {
-    let from = find(d, "<assembly xmlns=", 0) ?? return ""
-    let to = find(d, "</assembly>", from) ?? return ""
-    let out: Vec<u8> = []
-    for i in from..to + 11 { out.push(d[i]) }
-    std.text.from_utf8_lossy(out.view_of())
-}
+/// Where one of the program's tables is: 2 has the resources, 5 the places to correct when it is moved, 10 the loader's settings.
+fn table_at(d: Vec<u8>, which: u64) -> u64 { u32_at(d, 60) + 24 + 112 + which * 8 }
 
 /// Where the program says which folders its DLLs may come from: IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags.
 pub fn load_flags_at(d: Vec<u8>) -> Option<u64> {
-    if d.len() < 1024 { return .None }
-    let pe = u32_at(d, 60)
-    if pe + 300 > d.len() { return .None }
-    let first = pe + 24 + u16_at(d, pe + 20)
-    let config = u32_at(d, pe + 24 + 112 + 80)
+    let all = sections(d)
+    if all.is_empty() { return .None }
+    let config = u32_at(d, table_at(d, 10))
     if config == 0 { return .None }
-    for i in 0..u16_at(d, pe + 6) {
-        let s = first + i * 40
-        if s + 40 > d.len() { return .None }
-        let start = u32_at(d, s + 12)
-        if config >= start && config + 0x50 <= start + u32_at(d, s + 16) {
-            let at = config - start + u32_at(d, s + 20)
-            return if at + 0x50 <= d.len() && u32_at(d, at) >= 0x50 { .Some(at + 0x4E) } else { .None }
+    let at = file_place(all, config) ?? return .None
+    if at + 0x50 <= d.len() && u32_at(d, at) >= 0x50 { .Some(at + 0x4E) } else { .None }
+}
+
+// ---- resources: the icon, version, manifest and carried files ----
+
+struct Resource { kind: u64, name: u64, language: u64, data: Vec<u8> }
+
+/// The entries of one folder of the resources: each has a number, and where what it leads to is.
+fn folder(d: Vec<u8>, at: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if at + 16 > d.len() { return out }
+    for i in 0..u16_at(d, at + 12) + u16_at(d, at + 14) {
+        let e = at + 16 + i * 8
+        if e + 8 <= d.len() { out.push((u32_at(d, e), u32_at(d, e + 4) & 0x7FFFFFFF)) }
+    }
+    out
+}
+pub fn resources(d: Vec<u8>) -> Vec<Resource> {
+    let out: Vec<Resource> = []
+    let all = sections(d)
+    if all.is_empty() { return out }
+    let base = file_place(all, u32_at(d, table_at(d, 2))) ?? return out
+    for kind in folder(d, base) {
+        for name in folder(d, base + kind.1) {
+            for language in folder(d, base + name.1) {
+                let at = base + language.1
+                if at + 16 > d.len() { continue }
+                let from = file_place(all, u32_at(d, at)) ?? continue
+                let n = u32_at(d, at + 4)
+                if from + n <= d.len() { out.push(Resource { kind: kind.0, name: name.0, language: language.0, data: cut(d, from, n) }) }
+            }
         }
     }
-    .None
+    out
+}
+fn cut(d: Vec<u8>, from: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..from + n { out.push(d[i]) }
+    out
+}
+fn pad(mut d: Vec<u8>, to: u64) { while d.len() % to != 0 { d.push(0) } }
+
+fn folder_head(mut d: Vec<u8>, count: u64) { for _ in 0..3u64 { put32(mut d, 0) }; put16(mut d, 0); put16(mut d, count) }
+/// The resources the way they are in a program that has them at `start`. Windows wants every folder in order.
+fn resource_section(all: Vec<Resource>, start: u64) -> Vec<u8> {
+    let order: Vec<u64> = []
+    for i in 0..all.len() {
+        let k: u64 = 0
+        while k < order.len() { let a = all[order[k]]; if a.kind > all[i].kind || (a.kind == all[i].kind && a.name > all[i].name) { break }; k += 1 }
+        let _ = try order.insert(k, i)
+    }
+    // First the kinds, then for each kind its names, then for each name its one language, then where the data is.
+    let kinds: Vec<(u64, u64)> = [] // and how many it has
+    for i in order {
+        if !kinds.is_empty() { if kinds[kinds.len() - 1].0 == all[i].kind { kinds[kinds.len() - 1].1 += 1; continue } }
+        kinds.push((all[i].kind, 1))
+    }
+    let n = all.len()
+    let names_at = 16 + kinds.len() * 8
+    let languages_at = names_at + kinds.len() * 16 + n * 8
+    let places_at = languages_at + n * 24
+    let out: Vec<u8> = []
+    folder_head(mut out, kinds.len())
+    let at = names_at
+    for k in kinds { put32(mut out, k.0); put32(mut out, at | 0x80000000); at += 16 + k.1 * 8 }
+    let i: u64 = 0
+    for k in kinds {
+        folder_head(mut out, k.1)
+        for _ in 0..k.1 { put32(mut out, all[order[i]].name); put32(mut out, languages_at + i * 24 | 0x80000000); i += 1 }
+    }
+    for i in 0..n { folder_head(mut out, 1); put32(mut out, all[order[i]].language); put32(mut out, places_at + i * 16) }
+    let data = places_at + n * 16
+    for i in order {
+        put32(mut out, start + data)
+        put32(mut out, all[i].data.len())
+        put32(mut out, 0)
+        put32(mut out, 0)
+        data = (data + all[i].data.len() + 7) / 8 * 8
+    }
+    for i in order { pad(mut out, 8); append(mut out, all[i].data) }
+    out
+}
+fn append(mut to: Vec<u8>, d: Vec<u8>) { for i in 0..d.len() { to.push(d[i]) } }
+fn set32(mut d: Vec<u8>, at: u64, v: u64) { for i in 0..4u64 { d[at + i] = (v >> (i * 8) & 255).to_u8() } }
+
+/// The program with other resources. They have to be its last part, or the last but one, before the places to
+/// correct when Windows moves the program. Nothing if the program isn't like that.
+pub fn with_resources(d: Vec<u8>, all: Vec<Resource>) -> Option<Vec<u8>> {
+    let parts = sections(d)
+    if parts.len() < 2 { return .None }
+    let address = u32_at(d, table_at(d, 2))
+    let last = parts.len() - 1
+    let which = if parts[last].start == address { last } else { last - 1 }
+    if parts[which].start != address { return .None }
+    let old = parts[which]
+    if which != last { if u32_at(d, table_at(d, 5)) != parts[last].start { return .None } }
+    let page = u32_at(d, u32_at(d, 60) + 24 + 32)
+    let block = u32_at(d, u32_at(d, 60) + 24 + 36)
+    if page == 0 || block == 0 { return .None }
+
+    let new = resource_section(all, old.start)
+    let size = new.len()
+    pad(mut new, block)
+    let out = cut(d, 0, old.file)
+    append(mut out, new)
+    set32(mut out, old.at + 8, size)
+    set32(mut out, old.at + 16, new.len())
+    set32(mut out, table_at(d, 2) + 4, size)
+    let end = old.start + (size + page - 1) / page * page
+    if which != last {
+        let moved = parts[last]
+        set32(mut out, moved.at + 12, end)
+        set32(mut out, moved.at + 20, out.len())
+        set32(mut out, table_at(d, 5), end)
+        append(mut out, cut(d, moved.file, moved.file_size))
+        end += (moved.size + page - 1) / page * page
+    }
+    set32(mut out, u32_at(d, 60) + 24 + 56, end) // how much memory the program takes
+    set32(mut out, u32_at(d, 60) + 24 + 64, 0) // a checksum that only drivers need
+    .Some(out)
 }
 
 // ---- what Windows shows about the program ----
@@ -106,53 +246,85 @@ pub fn version_resource(version: u64, about: str) -> Vec<u8> {
     part("VS_VERSION_INFO", fixed, false, info)
 }
 
-fn put_resource(h: u64, kind: u64, name: u64, d: Vec<u8>) -> bool needs { Resources, openxnode.win.Api } {
-    Resources.put(h, kind, name, 1033, openxnode.win.addr_of(d.view_of()), d.len().to_u32()) != 0
+/// The version that a program's own version resource gives.
+fn version_of(d: Vec<u8>) -> u64 {
+    if d.len() < 60 { return 0 }
+    u16_at(d, 50) << 32 | u16_at(d, 48) << 16 | u16_at(d, 54)
 }
-fn run() -> str needs { std.Unsafe, Resources, openxnode.win.Api, openxnode.win.Http } {
-    let args = openxnode.win.arguments()
+fn set_resource(mut all: Vec<Resource>, kind: u64, name: u64, data: Vec<u8>) {
+    for i in 0..all.len() { if all[i].kind == kind && all[i].name == name { all[i].data = data.clone(); return } }
+    all.push(Resource { kind, name, language: 1033, data: data.clone() })
+}
+/// An .ico file is a list of pictures. In a program each picture is a resource, and so is the list.
+fn set_icon(mut all: Vec<Resource>, d: Vec<u8>) -> bool {
+    if d.len() < 6 { return false }
+    let n = u16_at(d, 4)
+    if u32_at(d, 0) != 0x10000 || n == 0 || d.len() < 6 + n * 16 { return false }
+    let list = cut(d, 0, 6)
+    for i in 0..n {
+        let e = 6 + i * 16
+        let size = u32_at(d, e + 8)
+        let from = u32_at(d, e + 12)
+        if from + size > d.len() { return false }
+        append(mut list, cut(d, e, 12))
+        put16(mut list, i + 1)
+        set_resource(mut all, 3, i + 1, cut(d, from, size))
+    }
+    set_resource(mut all, 14, 1, list)
+    true
+}
+fn bytes_of(s: str) -> Vec<u8> { let out: Vec<u8> = []; for i in 0..s.len() { out.push(s.byte(i)) }; out }
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } { try { std.sys.Fs.read(path)? } catch { _ => [] } }
+
+fn run(args: Vec<str>) -> str needs { std.sys.Fs } {
     if args.is_empty() { return "which program?" }
     let exe = args[0].clone()
-    let data = openxnode.win.read_all(exe, MOST)
-    if data.is_empty() { return "can't read $exe" }
-    if args.len() > 1 {
-        let h = Resources.begin(openxnode.win.wide(exe), 0)
-        if h == 0 { return "can't change $exe" }
-        let problem: str = ""
-        let i: u64 = 1
-        while i < args.len() && problem.is_empty() {
-            let a = args[i].clone()
+    let data = read(exe)
+    let all = resources(data)
+    if all.is_empty() { return "$exe is not a program that Blood built" }
+    set_resource(mut all, 24, 1, bytes_of(manifest(false)))
+    let version: u64 = 0
+    for r in all { if r.kind == 16 { version = version_of(r.data) } }
+    let about = "OpenXNode"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "/admin" { set_resource(mut all, 24, 1, bytes_of(manifest(true))) } else if a == "/about" && i < args.len() { about = args[i].clone(); i += 1 } else if a == "/version" && i < args.len() {
+            version = openxnode.win.version_number(args[i])
             i += 1
-            if a == "/admin" {
-                let text = manifest_of(data)
-                let new = text.replace("level=\"asInvoker\"", "level=\"requireAdministrator\"")
-                if new == text || !put_resource(h, 24, 1, std.bytes.of_str(new)) { problem = "no manifest" }
-            } else if a == "/about" && i < args.len() {
-                if !put_resource(h, 16, 1, version_resource(openxnode.win.file_version(exe), args[i])) { problem = "no version" }
-                i += 1
-            } else {
-                let cut = a.find("=") ?? 0
-                let number = std.num.parse_u64(a[0..cut].clone()) ?? 0
-                let path = a[std.num.min(cut + 1, a.len())..].clone()
-                let file = openxnode.win.read_all(path, MOST)
-                if number == 0 || file.is_empty() { problem = "can't use $a" } else if !put_resource(h, 10, number, file) { problem = "no room for $path" }
-            }
+            if version == 0 { return "that is not a version" }
+        } else if a == "/icon" && i < args.len() {
+            if !set_icon(mut all, read(args[i])) { return "can't use the icon ${args[i]}" }
+            i += 1
+        } else {
+            let cut_at = a.find("=") ?? 0
+            let number = std.num.parse_u64(a[0..cut_at].clone()) ?? 0
+            let file = read(a[std.num.min(cut_at + 1, a.len())..].clone())
+            if number == 0 || file.is_empty() { return "can't use $a" }
+            set_resource(mut all, 10, number, file)
         }
-        if Resources.end(h, if problem.is_empty() { 0 } else { 1 }) == 0 && problem.is_empty() { problem = "can't write $exe" }
-        if !problem.is_empty() { return problem }
     }
-    let done = openxnode.win.read_all(exe, MOST)
+    set_resource(mut all, 16, 1, version_resource(version, about))
+    let done = with_resources(data, all) ?? return "can't change the resources of $exe"
+    // Reads it all back, so that a mistake here can't end up in an installer.
+    let there = resources(done)
+    if there.len() != all.len() { return "the resources of $exe came out wrong" }
+    for want in all {
+        let found = false
+        for r in there { if r.kind == want.kind && r.name == want.name && r.data == want.data { found = true } }
+        if !found { return "a resource of $exe came out wrong" }
+    }
     let at = load_flags_at(done) ?? return "no load settings in $exe"
     done[at] = 0
     done[at + 1] = 8
-    if openxnode.win.write_all(exe, done.view_of()) { "" } else { "can't write $exe" }
+    try { std.sys.Fs.write(exe, done)?; "" } catch { _ => "can't write $exe" }
 }
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { Resources, openxnode.win.Api, openxnode.win.Http, openxnode.win.Desk, openxnode.win.Opener } {
-        openxnode.win.ready()
-        let problem = run()
+    provide { std.sys.Host } {
+        let problem = run(std.os.args())
         if problem.is_empty() { return 0 }
-        let _ = openxnode.win.print("pack: $problem\r\n")
+        std.sys.Stdio.eprintln("pack: $problem")
         1
-    } }
+    }
 }

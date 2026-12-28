@@ -5,3 +5,18 @@ test "a version resource has the parts Windows looks for" {
     assert u16_at(r, 0) <= r.len() && r.len() % 4 == 0 && u16_at(r, 2) == 52
     assert u32_at(r, 40) == 0xFEEF04BD && u32_at(r, 48) == 0x10002 && u32_at(r, 52) == 0x30000
 }
+
+test "resources come back the way they went in, in the order Windows wants" {
+    let all: Vec<Resource> = []
+    for r in [(24u64, 1u64), (10, 900), (3, 2), (10, 101), (3, 1)] { set_resource(mut all, r.0, r.1, bytes_of("data ${r.0} ${r.1}")) }
+    set_resource(mut all, 10, 101, bytes_of("newer"))
+    let d = resource_section(all, 0x5000)
+    let seen: Vec<(u64, u64)> = []
+    for kind in folder(d, 0) { for name in folder(d, kind.1) { for language in folder(d, name.1) {
+        assert language.0 == 1033
+        seen.push((kind.0, name.0))
+        let want = if name.0 == 101 { "newer" } else { "data ${kind.0} ${name.0}" }
+        assert cut(d, u32_at(d, language.1) - 0x5000, u32_at(d, language.1 + 4)) == bytes_of(want)
+    } } }
+    assert seen == [(3, 1), (3, 2), (10, 101), (10, 900), (24, 1)]
+}

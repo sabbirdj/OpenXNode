@@ -115,6 +115,10 @@ Everything is written in [Blood](https://github.com/anomalyco/blood): the app, `
 
 You need Windows 10 or 11, PowerShell 7, Node.js 22.15 or newer, and Visual Studio's C++ tools with the Windows SDK, whose libraries every Windows program is linked with. `pwsh -File get-tools.ps1` gets the rest: Blood 0.0.25, LLVM 23.1.7 and WinDivert 2.2.2, each checked before it is used.
 
+### Building on Linux
+
+`linux/get-tools.sh` and then `linux/build.sh` build the same programs on Ubuntu, without Windows and without Microsoft's libraries: `linux/functions.txt` says which part of Windows holds each function, and `linux/start.ll` starts a program. Trying them out still needs Windows.
+
 ### Making a release
 
 On GitHub, open Actions, choose **Build and release**, press **Run workflow**, and type the new version (or leave it empty for the next one). GitHub then builds and tests it, installs and removes it on a clean PC, saves the new number in `package.blood`, and publishes the release. Installed copies pick it up by themselves. If any step fails, nothing is published.
@@ -144,6 +148,7 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `src/xnode.blood`, `src/open.blood` | `xnode.exe` |
 | `src/setup.blood`, `src/install.blood` | the installer and uninstaller |
 | `src/pack.blood` | puts the files into the installer when it is built |
+| `linux/` | the same build on Linux |
 | `src/guest.blood`, `src/lower.blood` | stand-ins for the test with a real VPN, `setup/try-shortcut.ps1` |
 
 ## Privacy

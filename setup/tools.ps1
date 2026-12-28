@@ -11,6 +11,6 @@ function Build-Program([string]$Main, [string]$Out) {
 }
 # Runs src\pack.blood on a program. The pipe makes PowerShell wait for it.
 function Complete-Program {
-    & "$root\.tools\pack.exe" @args | Out-Host
+    & "$root\.tools\pack.exe" @args 2>&1 | Out-Host
     if ($LASTEXITCODE) { throw "$($args[0]) could not be finished" }
 }

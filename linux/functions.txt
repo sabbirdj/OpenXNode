@@ -1,0 +1,120 @@
+# Which part of Windows holds each function that OpenXNode uses. The linker needs to know it, and on Linux there are
+# no libraries of Microsoft's to look it up in. If a build says "undefined symbol", add that function here: its page
+# on learn.microsoft.com names the DLL.
+
+advapi32.dll
+    CloseServiceHandle CloseTrace ControlService ControlTraceW ConvertSidToStringSidW
+    ConvertStringSecurityDescriptorToSecurityDescriptorW CredDeleteW CredEnumerateW CredFree EnableTraceEx2
+    EventRegister EventUnregister EventWrite GetTokenInformation OpenProcessToken OpenSCManagerW OpenServiceW
+    OpenTraceW ProcessTrace QueryServiceConfigW QueryServiceStatus QueryServiceStatusEx RegCloseKey RegCreateKeyExW
+    RegDeleteTreeW RegGetValueW RegOpenKeyExW RegQueryValueExW RegSetValueExW StartTraceW
+
+api-ms-win-core-synch-l1-2-0.dll
+    WaitOnAddress WakeByAddressAll
+
+api-ms-win-crt-environment-l1-1-0.dll
+    __p__environ getenv
+
+api-ms-win-crt-heap-l1-1-0.dll
+    _aligned_free _aligned_malloc free malloc
+
+api-ms-win-crt-runtime-l1-1-0.dll
+    __p___argc __p___argv _configure_narrow_argv _exit _initialize_narrow_environment _initterm _set_app_type exit
+
+api-ms-win-crt-stdio-l1-1-0.dll
+    __acrt_iob_func __stdio_common_vfprintf __stdio_common_vsprintf _setmode fflush putchar
+
+api-ms-win-crt-string-l1-1-0.dll
+    strlen
+
+comdlg32.dll
+    GetOpenFileNameW
+
+credui.dll
+    CredUIConfirmCredentialsW CredUIPromptForCredentialsW
+
+dwmapi.dll
+    DwmGetWindowAttribute DwmSetWindowAttribute
+
+gdi32.dll
+    BitBlt CreateBitmap CreateCompatibleBitmap CreateCompatibleDC CreateFontW CreatePatternBrush CreateRoundRectRgn
+    CreateSolidBrush DeleteDC DeleteObject GetStockObject SelectClipRgn SelectObject SetBkColor SetBkMode
+    SetBrushOrgEx SetDCBrushColor SetTextColor
+
+gdiplus.dll
+    GdipAddPathArc GdipClosePathFigure GdipCreateFromHDC GdipCreatePath GdipCreatePen1 GdipCreateSolidFill
+    GdipDeleteBrush GdipDeleteGraphics GdipDeletePath GdipDeletePen GdipDrawCurve GdipDrawPath GdipFillEllipse
+    GdipFillPath GdipFlush GdipSetPenDashArray GdipSetPenDashOffset GdipSetPenLineCap197819 GdipSetPixelOffsetMode
+    GdipSetSmoothingMode GdiplusStartup
+
+iphlpapi.dll
+    ConvertInterfaceAliasToLuid ConvertInterfaceLuidToIndex CreateIpForwardEntry2 GetBestRoute2 GetExtendedTcpTable
+    GetExtendedUdpTable GetIpInterfaceEntry GetUnicastIpAddressEntry InitializeIpForwardEntry
+    InitializeIpInterfaceEntry InitializeUnicastIpAddressEntry SetIpInterfaceEntry
+
+kernel32.dll
+    AcquireSRWLockExclusive AcquireSRWLockShared AssignProcessToJobObject AttachConsole CallNamedPipeW CloseHandle
+    CompareStringOrdinal ConnectNamedPipe CopyFileW CreateDirectoryW CreateEventW CreateFileW CreateJobObjectW
+    CreateMutexW CreateNamedPipeW CreatePipe CreateProcessW CreateThread CreateToolhelp32Snapshot
+    CreateWaitableTimerExW DeleteFileW DeleteProcThreadAttributeList DisconnectNamedPipe FindClose FindFirstFileW
+    FindNextFileW FindResourceW FlsAlloc FlsSetValue FlushFileBuffers FreeLibrary GetCommandLineW GetCurrentProcess
+    GetCurrentProcessId GetEnvironmentVariableW GetExitCodeProcess GetFileAttributesExW GetFileAttributesW
+    GetFileSizeEx GetFileType GetFullPathNameW GetLastError GetModuleFileNameA GetModuleFileNameW GetModuleHandleExA
+    GetModuleHandleW GetNamedPipeServerProcessId GetProcAddress GetProcessHeap GetProcessTimes GetStdHandle
+    GetSystemDirectoryW GetSystemInfo GetSystemTimePreciseAsFileTime GetTickCount64 GetWindowsDirectoryW HeapAlloc
+    HeapFree InitializeProcThreadAttributeList LoadLibraryExA LoadLibraryExW LoadResource LocalFree LockResource
+    MoveFileExW MultiByteToWideChar OpenProcess Process32FirstW Process32NextW ProcessIdToSessionId
+    QueryFullProcessImageNameW QueryPerformanceCounter QueryPerformanceFrequency ReadFile ReleaseSRWLockExclusive
+    ReleaseSRWLockShared RemoveDirectoryW ResetEvent ResumeThread RtlCaptureStackBackTrace RtlLookupFunctionEntry
+    SearchPathW SetDefaultDllDirectories SetErrorMode SetEvent SetHandleInformation SetInformationJobObject
+    SetLastError SetThreadPriority SetThreadStackGuarantee SetUnhandledExceptionFilter SetWaitableTimer
+    SizeofResource Sleep SleepConditionVariableSRW TerminateProcess TlsAlloc TlsGetValue TlsSetValue
+    UpdateProcThreadAttribute VirtualAlloc VirtualFree WaitForMultipleObjects WaitForSingleObject WaitNamedPipeW
+    WakeAllConditionVariable WideCharToMultiByte WriteFile
+
+msimg32.dll
+    AlphaBlend
+
+ntdll.dll
+    __chkstk
+
+ole32.dll
+    CoCreateInstance CoInitializeEx CoUninitialize
+
+oleaut32.dll
+    SysAllocString SysFreeString
+
+shell32.dll
+    CommandLineToArgvW SHCreateDirectoryExW SHDefExtractIconW SHGetFolderPathW ShellExecuteExW ShellExecuteW
+    Shell_NotifyIconW
+
+shlwapi.dll
+    PathUnquoteSpacesW
+
+ucrtbase.dll
+    memcmp memcpy memmove memset
+
+urlmon.dll
+    URLDownloadToFileW
+
+user32.dll
+    AdjustWindowRectExForDpi AllowSetForegroundWindow AppendMenuW BeginPaint CallWindowProcW
+    ChangeWindowMessageFilterEx CreatePopupMenu CreateWindowExW DefWindowProcW DestroyIcon DestroyMenu DestroyWindow
+    DispatchMessageW DrawIconEx DrawTextW EndPaint EnumWindows FillRect FindWindowW GetClientRect GetDC
+    GetDpiForSystem GetDpiForWindow GetForegroundWindow GetKeyState GetMessageW GetSystemMetrics GetWindow
+    GetWindowTextLengthW GetWindowTextW GetWindowThreadProcessId InvalidateRect IsIconic IsWindowVisible IsZoomed
+    LoadCursorW LoadIconW LoadImageW MessageBoxW PostMessageW RegisterClassW RegisterWindowMessageW ReleaseCapture
+    ReleaseDC ScreenToClient SendMessageTimeoutW SendMessageW SetCapture SetCursor SetFocus SetForegroundWindow
+    SetMenuDefaultItem SetThreadDpiAwarenessContext SetWindowLongPtrW SetWindowPos ShowWindow SystemParametersInfoW
+    TrackMouseEvent TrackPopupMenu TranslateMessage UpdateWindow
+
+version.dll
+    GetFileVersionInfoSizeW GetFileVersionInfoW VerQueryValueW
+
+winhttp.dll
+    WinHttpCloseHandle WinHttpConnect WinHttpOpen WinHttpOpenRequest WinHttpQueryHeaders WinHttpReadData
+    WinHttpReceiveResponse WinHttpSendRequest WinHttpSetTimeouts
+
+ws2_32.dll
+    WSAGetLastError WSAIoctl WSAPoll WSAStartup accept bind closesocket connect getsockname ioctlsocket listen recv
+    recvfrom send sendto setsockopt shutdown socket

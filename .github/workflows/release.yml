@@ -26,6 +26,7 @@ defaults:
 
 jobs:
   build:
+    if: github.server_url == 'https://github.com' # elsewhere there may be no Windows PCs: see linux.yml
     runs-on: windows-2025
     timeout-minutes: 30
     outputs:
