@@ -55,6 +55,24 @@ int main(int n, char **a) {
 '@
 & "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -D_CRT_SECURE_NO_WARNINGS guest.c -lws2_32 -ladvapi32 -fuse-ld=lld -o guest.exe
 Copy-Item guest.exe other.exe
+# Starts a program with the rights that people normally have: what Windows itself does for an administrator who hasn't approved anything.
+Set-Content lower.c @'
+#include <windows.h>
+#include <sddl.h>
+int wmain(int n, wchar_t **a) {
+    HANDLE me, low; PSID medium; STARTUPINFOW si = { .cb = sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &me) || !CreateRestrictedToken(me, LUA_TOKEN, 0, NULL, 0, NULL, 0, NULL, &low)) return 91;
+    ConvertStringSidToSidW(L"S-1-16-8192", &medium);
+    TOKEN_MANDATORY_LABEL label = { { medium, SE_GROUP_INTEGRITY } };
+    if (!SetTokenInformation(low, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(medium))) return 92;
+    if (!CreateProcessAsUserW(low, NULL, a[1], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 93;
+    WaitForSingleObject(pi.hProcess, 90000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    return code;
+}
+'@
+& "$PSScriptRoot\..\.tools\llvm\bin\clang.exe" -w -municode lower.c -ladvapi32 -fuse-ld=lld -o lower.exe
+if ($LASTEXITCODE) { throw 'lower.c could not be compiled' }
 function Get-Arrived { $l = Select-String -Path server.status -Pattern '^client,' -ErrorAction Ignore | Select-Object -First 1; if ($l) { [int64]$l.Line.Split(',')[2] } else { 0 } }
 function Get-Guest { @(Get-Content guest.txt -ErrorAction Ignore) }
 
@@ -79,8 +97,9 @@ try {
 
     # From then on, as a shortcut does it: without administrator rights, and without a prompt.
     $before = @(Get-Guest).Count
-    runas /trustlevel:0x20000 "`"$xnode`" `"$dir\guest.exe`" /s" | Out-Null
-    Assert 'a second time without administrator rights' (Wait-For 60 { @(Get-Guest | Where-Object { $_ -like 'guest*' }).Count -gt ($before - 1) })
+    $p = Start-Process .\lower.exe "`"\`"$xnode\`" \`"$dir\guest.exe\`" /s`"" -PassThru; $null = $p.Handle
+    Assert 'xnode works without administrator rights' ($p.WaitForExit(100000) -and $p.ExitCode -eq 0)
+    Assert 'and opens the program, without a prompt' (Wait-For 60 { @(Get-Guest | Where-Object { $_ -like 'guest*' }).Count -gt ($before - 1) })
     $last = Get-Guest | Where-Object { $_ -like 'guest*' } | Select-Object -Last 1
     Assert "the program has none either ($last)" ($last -match 'level (\d+)' -and [int]$Matches[1] -lt 12288)
     Set-Content close ''
