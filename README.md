@@ -123,7 +123,7 @@ You need Windows 10 or 11, PowerShell 7, Node.js 22.15 or newer, and Visual Stud
 
 On GitHub, open Actions, choose **Build and release**, press **Run workflow**, and type the new version (or leave it empty for the next one). GitHub then builds and tests it, installs and removes it on a clean PC, saves the new number in `package.blood`, and publishes the release. Installed copies pick it up by themselves. If any step fails, nothing is published.
 
-It works the same way on a site that only has Linux, such as gitx. There it can't be tried out, so run it on GitHub first. A release from any branch but `main` is marked as a pre-release.
+It works the same way on a site that only has Linux, such as gitx. There it can't be tried out, so test it on Windows first.
 
 Every push to `main` is built and tested the same way, without a release.
 
