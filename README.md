@@ -71,18 +71,13 @@ Starting with Windows and updating need the copy that Setup installed. Any other
 
 `pwsh -File build.ps1` builds `dist\OpenXNode.exe`, and `build-installer.ps1` builds that and `dist\OpenXNode-Setup.exe`. `blood test --engine vm` runs the graph, wire, window, settings and profile tests. `native/engine_test.c` checks the native engine; its header explains how. `native/make-icon.ps1` redraws the app icon.
 
-You need Windows 10 or 11, PowerShell 7 and:
-
-- [Blood](https://github.com/anomalyco/blood) 0.0.25
-- [LLVM](https://github.com/llvm/llvm-project/releases) (clang and lld), unpacked so that `.tools\llvm\bin\clang.exe` exists
-- [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases) (`WinDivert-2.2.2-A.zip`), unpacked into `.tools\windivert`
-- the Windows SDK, for the installer only
+You need Windows 10 or 11, PowerShell 7, Node.js 22.15 or newer, and Visual Studio's C++ tools with the Windows SDK. `pwsh -File get-tools.ps1` gets the rest: Blood 0.0.25, LLVM 23.1.7 and WinDivert 2.2.2, each checked before it is used. `pwsh -File test.ps1` runs all the tests.
 
 ### Making a release
 
-1. Raise `version` in `package.blood` and run `build-installer.ps1`.
-2. On GitHub, make a release with the tag `v` and that version, such as `v0.2.0`.
-3. Attach `OpenXNode-Setup.exe` and `latest.txt` from `dist`. Installed copies read `latest.txt` to learn the new version and to check the download.
+On GitHub, open Actions, choose **Build and release**, press **Run workflow**, and type the new version (or leave it empty for the next one). GitHub then builds and tests it, installs and removes it on a clean PC, saves the new number in `package.blood`, and publishes the release. Installed copies pick it up by themselves. If any step fails, nothing is published.
+
+Every push to `main` is built and tested the same way, without a release.
 
 Anyone who can publish a release here can put a program on every PC that updates itself, so protect the GitHub account with two-factor sign-in.
 
