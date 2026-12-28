@@ -135,7 +135,12 @@ fn State.poll(mut s: State, seconds: f32) -> bool needs { Engine, Window } {
     let buf = Vec.filled<u8>(8192, 0)
     let n = Engine.picked(KIND_PROFILE, mut buf)
     if n > 0 {
-        if graph.index_of(s.g, s.picking) is .Some(i) { s.mark(); s.g.nodes[i].path = text_of(buf, n); s.changed() }
+        if graph.index_of(s.g, s.picking) is .Some(i) {
+            s.mark()
+            s.g.nodes[i].path = text_of(buf, n)
+            s.g.nodes[i].name = "" // the old name may say the wrong place
+            s.changed()
+        }
         changed = true
     }
     n = Engine.picked(KIND_APP, mut buf)
@@ -254,7 +259,7 @@ fn State.keep_outside(mut s: State) -> bool needs { Engine, Window } {
 fn State.tell(s: State, old: u32, now: Live) needs { Window } {
     if !s.opts.notify || old == now.engine { return }
     let name: str = "A VPN"
-    if graph.index_of(s.g, now.id % 1_000_000) is .Some(i) { name = graph.wrapped_name(s.g.nodes[i].path) }
+    if graph.index_of(s.g, now.id % 1_000_000) is .Some(i) { name = graph.title(s.g.nodes[i]) }
     match now.engine {
         ON => Window.notify(if old == RECONNECTING { "VPN is back" } else { "VPN connected" }, name)
         RECONNECTING => Window.notify("VPN connection lost", "$name: its apps are paused until it is back.")
@@ -276,9 +281,13 @@ fn State.node_hits(s: State, n: graph.Node) -> Vec<Hit> {
     let h = graph.height(n)
     out.push(Hit { x: x + graph.W - 40.0, y: y + 6.0, w: 34.0, h: 32.0, act: .More(n.id) })
     match n.kind {
-        .Profile => out.push(Hit { x: x + 12.0, y: y + 81.0, w: graph.W - 24.0, h: 30.0, act: .Choose(n.id) })
+        .Profile => {
+            let name = graph.title(n)
+            if !n.path.is_empty() { out.push(Hit { x: x + 8.0, y: y + 31.0, w: name_box(name, graph.W - 16.0), h: if name_wraps(name) { 44.0 } else { 26.0 }, act: .Rename(n.id) }) }
+            out.push(Hit { x: x + 12.0, y: y + 81.0, w: graph.W - 24.0, h: 30.0, act: .Choose(n.id) })
+        }
         .Apps => {
-            out.push(Hit { x: x + 12.0, y: y + 9.0, w: std.f32.min(n.name.len().to_f32() * 8.0 + 8.0, graph.W - 60.0), h: 26.0, act: .Rename(n.id) })
+            out.push(Hit { x: x + 8.0, y: y + 9.0, w: name_box(n.name, graph.W - 52.0), h: 26.0, act: .Rename(n.id) })
             for i in 0..n.apps.len() { out.push(Hit { x: x + graph.W - 38.0, y: y + graph.HEAD + i.to_f32() * graph.ROW, w: 30.0, h: 30.0, act: .RemoveApp(n.id, i) }) }
             out.push(Hit { x: x + 12.0, y: y + h - 40.0, w: graph.W - 24.0, h: 30.0, act: .AddApp(n.id) })
         }
@@ -443,7 +452,9 @@ fn State.add_menu(mut s: State, sx: f32, sy: f32) {
 }
 fn State.node_menu(mut s: State, id: u64, sx: f32, sy: f32) {
     let items: Vec<Item> = []
-    if graph.kind_of(s.g, id) == .Some(.Apps) { items.push(Item { label: "Rename", pick: .Rename }) }
+    if graph.index_of(s.g, id) is .Some(i) {
+        if s.g.nodes[i].kind == .Apps || !s.g.nodes[i].path.is_empty() { items.push(Item { label: "Rename", pick: .Rename }) }
+    }
     items.push(Item { label: "Duplicate", pick: .Duplicate })
     if graph.after(s.g, id) != 0 || graph.before(s.g, id) != 0 { items.push(Item { label: "Unplug its wires", pick: .Unplug }) }
     items.push(Item { label: "Delete", hint: "Del", pick: .Delete })
@@ -499,7 +510,8 @@ fn State.rename(mut s: State, id: u64) needs { Window } {
     let .Some(k) = s.look(id) else { return }
     s.renaming = id
     Window.view(s.x, s.y, s.z)
-    Window.edit(s.looks[k].x + 12.0, s.looks[k].y + 11.0, graph.W - 60.0, 22.0, s.g.nodes[i].name, 14.0)
+    let profile = s.g.nodes[i].kind == .Profile
+    Window.edit(s.looks[k].x + 12.0, s.looks[k].y + (if profile { 33.0 } else { 11.0 }), graph.W - (if profile { 24.0 } else { 60.0 }), 22.0, graph.title(s.g.nodes[i]), 14.0)
 }
 fn State.act(mut s: State, act: Act, sx: f32, sy: f32) needs { Engine, Window } {
     s.note = ""
@@ -706,8 +718,10 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             let buf = Vec.filled<u8>(1024, 0)
             let n = Window.edited(mut buf)
             let name = text_of(buf, n).trim().clone()
-            if e.amount != 0 && !name.is_empty() {
-                if graph.index_of(s.g, s.renaming) is .Some(i) { if s.g.nodes[i].name != name { s.mark(); s.g.nodes[i].name = move name; s.changed() } }
+            if e.amount != 0 {
+                s.mark()
+                graph.rename(mut s.g, s.renaming, name)
+                s.changed()
             }
             s.renaming = 0
         }

@@ -59,9 +59,14 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
         .Profile => {
             let locked = is_active(s.profile_state(id))
             let hot = steps_of(s.glow(.Choose(id)))
-            if Window.card(id, "p|$zoom|${n.path}|$locked|$hot|$more", graph.W, h, NODE) != 0 {
+            let name = graph.title(n)
+            let lit = s.glow(.Rename(id))
+            if Window.card(id, "p|$zoom|$name|${n.path}|$locked|$hot|$more|${s.renaming == id}|${steps_of(lit)}", graph.W, h, NODE) != 0 {
                 head("VPN profile", more)
-                Window.text(14.0, 33.0, graph.W - 28.0, 42.0, if n.path.is_empty() { "None yet" } else { graph.wrapped_name(n.path) }, 14.0, 400, if n.path.is_empty() { FAINT } else { TEXT }, 2)
+                if s.renaming != id {
+                    field(31.0, name_box(name, graph.W - 16.0), if name_wraps(name) { 44.0 } else { 26.0 }, lit)
+                    Window.text(14.0, 33.0, graph.W - 28.0, 42.0, if n.path.is_empty() { "None yet" } else { name }, 14.0, 400, if n.path.is_empty() { FAINT } else { TEXT }, 2)
+                }
                 button(12.0, 81.0, graph.W - 24.0, 30.0, if n.path.is_empty() { "Choose file" } else { "Change file" }, hot.to_f32() / 12.0, !locked, false)
                 Window.card_end()
             }
@@ -70,7 +75,10 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
             let look: str = "a|$zoom|${n.name}|$more|${s.renaming == id}|${steps_of(s.glow(.AddApp(id)))}|${steps_of(s.glow(.Rename(id)))}"
             for i in 0..n.apps.len() { look.push("|${n.apps[i]}:${steps_of(s.glow(.RemoveApp(id, i)))}") }
             if Window.card(id, look, graph.W, h, NODE) != 0 {
-                if s.renaming != id { Window.text(14.0, 10.0, graph.W - 60.0, 24.0, n.name, 14.0, 600, mix(TEXT, 0xFFFFFF, s.glow(.Rename(id))), 0) }
+                if s.renaming != id {
+                    field(9.0, name_box(n.name, graph.W - 52.0), 26.0, s.glow(.Rename(id)))
+                    Window.text(14.0, 10.0, graph.W - 60.0, 24.0, n.name, 14.0, 600, mix(TEXT, 0xFFFFFF, s.glow(.Rename(id))), 0)
+                }
                 dots_button(more)
                 for i in 0..n.apps.len() {
                     let y = graph.HEAD + i.to_f32() * graph.ROW
@@ -102,6 +110,13 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
     }
     Window.put(id, s.looks[l].x, s.looks[l].y, 11.0, s.looks[l].alpha, s.looks[l].edge.hex(), 1.0)
 }
+/// Behind a name while the mouse is on it, to show that it can be changed.
+fn field(y: f32, w: f32, h: f32, glow: f32) needs { Window } {
+    if glow > 0.0 { Window.box(8.0, y, w, h, 6.0, mix(NODE, HOVER, glow * 0.7), 0, 0.0) }
+}
+/// About how wide a name and the box around it are.
+fn name_box(name: str, most: f32) -> f32 { std.f32.min(name.len().to_f32() * 8.0 + 14.0, most) }
+fn name_wraps(name: str) -> bool { name.len().to_f32() * 7.0 > graph.W - 28.0 }
 fn head(title: str, more: u64) needs { Window } {
     Window.text(14.0, 9.0, graph.W - 60.0, 22.0, title, 12.0, 600, MUTED, 0)
     dots_button(more)

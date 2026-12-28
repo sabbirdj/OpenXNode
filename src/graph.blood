@@ -12,8 +12,9 @@ pub struct Node {
     kind: Kind
     x: f32 = 0.0
     y: f32 = 0.0
-    /// Apps only.
+    /// A profile without one shows the name of its file. Connect has none.
     name: str = ""
+    /// Apps only.
     apps: Vec<str> = []
     /// Profile only: the .ovpn file.
     path: str = ""
@@ -246,6 +247,15 @@ pub fn short_name(path: str) -> str {
 /// Underscores become spaces, so that a long profile name wraps between words.
 pub fn wrapped_name(path: str) -> str { short_name(path).replace("_", " ") }
 
+/// What a node is called: the name the user gave it, or else the one of its file.
+pub fn title(n: Node) -> str { if n.kind == .Profile && n.name.is_empty() { wrapped_name(n.path) } else { n.name.clone() } }
+/// Gives a node a new name. An empty one, or the name of its file, takes a profile back to following its file.
+pub fn rename(mut g: Graph, id: u64, name: str) {
+    let .Some(i) = index_of(g, id) else { return }
+    if g.nodes[i].kind == .Profile { g.nodes[i].name = if name == wrapped_name(g.nodes[i].path) { "" } else { name.clone() } }
+    else if !name.is_empty() { g.nodes[i].name = name.clone() }
+}
+
 // ---- saved as text ----
 
 pub fn write(g: Graph) -> str {
@@ -254,7 +264,10 @@ pub fn write(g: Graph) -> str {
         let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect" }
         out.push("node=${n.id} $kind ${n.x.to_i64()} ${n.y.to_i64()}\n")
         if n.kind == .Apps { out.push("name=${n.name}\n") }
-        if n.kind == .Profile { out.push("path=${n.path}\n") }
+        if n.kind == .Profile {
+            if !n.name.is_empty() { out.push("name=${n.name}\n") }
+            out.push("path=${n.path}\n")
+        }
         for a in n.apps { out.push("app=$a\n") }
     }
     for w in g.wires { out.push("wire=${w.from} ${w.to}\n") }

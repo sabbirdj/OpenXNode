@@ -135,3 +135,29 @@ test "names" {
     assert short_name("C:\\Program Files\\Mozilla Firefox\\firefox.exe") == "firefox"
     assert wrapped_name("C:\\p\\23_us_811_High.ovpn") == "23 us 811 High"
 }
+
+test "a profile can have a name of its own, and goes back to its file's" {
+    let g = Graph {}
+    let _ = add_row(mut g, 0.0, 0.0)
+    g.nodes[0].path = "C:\\p\\23_us_811.ovpn"
+    let id = g.nodes[0].id
+    assert title(g.nodes[0]) == "23 us 811"
+    let before = write(g)
+    rename(mut g, id, "Tokyo")
+    assert title(g.nodes[0]) == "Tokyo"
+    assert title(read(write(g)).nodes[0]) == "Tokyo"
+    assert read(write(g)).nodes[0].path == g.nodes[0].path
+    for same in ["", "23 us 811"] {
+        rename(mut g, id, "Tokyo")
+        rename(mut g, id, same)
+        assert write(g) == before
+    }
+}
+
+test "a group of apps always keeps a name" {
+    let g = Graph {}
+    let apps = add_row(mut g, 0.0, 0.0)
+    rename(mut g, apps, "Work")
+    rename(mut g, apps, "")
+    assert index_of(g, apps) is .Some(i) && title(g.nodes[i]) == "Work"
+}

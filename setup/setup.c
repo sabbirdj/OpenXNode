@@ -420,6 +420,7 @@ void wn_view(float, float, float);
 void wn_box(float, float, float, float, float, uint32_t, uint32_t, float);
 void wn_dot(float, float, float, uint32_t);
 void wn_wire(const float *, size_t, uint32_t, float, float, float);
+uint32_t wn_icon(float, float, float, const uint8_t *, size_t);
 void wn_text(float, float, float, float, const uint8_t *, size_t, float, int32_t, uint32_t, uint32_t);
 uint32_t wn_card(uint64_t, const uint8_t *, size_t, float, float, uint32_t);
 void wn_card_end(void);
@@ -544,10 +545,10 @@ static void draw(void) {
             wn_dot(x, y, 6, 0x5046E08A);
             wn_dot(x, y, 3, 0xDDFFE9);
         }
-    // The user's apps on one side, the VPN on the other.
-    tile(X1 - 64, edge);
-    static const uint32_t squares[] = { 0x6D5BD0, 0x3F74C4, 0x2F8F83, 0xB4573A };
-    for (int i = 0; i < 4; i++) wn_box(X1 - 64 + 16 + (float)(i % 2) * 18, Y - 16 + (float)(i / 2) * 18, 14, 14, 4, squares[i], 0, 0);
+    // The app's logo on one side, taken from this program's own icon, and the VPN on the other.
+    static char me[MAX_PATH * 3];
+    if (!*me) { wchar_t exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH); WideCharToMultiByte(CP_UTF8, 0, exe, -1, me, sizeof me, NULL, NULL); }
+    if (!wn_icon(X1 - 66, Y - 34, 68, (const uint8_t *)me, strlen(me))) tile(X1 - 64, edge);
     tile(X2, edge);
     const float arch[] = { X2 + 24, Y - 2, X2 + 24, Y - 10, X2 + 27, Y - 15, X2 + 32, Y - 17, X2 + 37, Y - 15, X2 + 40, Y - 10, X2 + 40, Y - 2 };
     wn_wire(arch, 14, TEXT, 3, 0, 0);
