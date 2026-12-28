@@ -1,10 +1,14 @@
-<img src="docs/images/icon.png" width="96" align="right" alt="">
+<!-- h3, because GitHub draws a line under bigger headings -->
+<div align="center">
+<img src="docs/images/icon.png" width="112" alt="">
+<h3>OpenXNode</h3>
 
-# OpenXNode
-
-A small Windows app that sends only the apps you choose through OpenVPN. Everything else keeps using your normal internet.
+A small Windows app that sends only the apps you choose through OpenVPN.<br>
+Everything else keeps using your normal internet.
 
 **[Download for Windows](https://github.com/sabbirdj/OpenXNode/releases/latest)** · [xeroxviper.tech](https://xeroxviper.tech/apps/openxnode)
+
+</div>
 
 ![Two VPNs at once: Firefox and Telegram use Amsterdam, Steam and Discord use Tokyo.](docs/images/hero.png)
 
