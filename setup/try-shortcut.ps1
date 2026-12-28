@@ -5,6 +5,8 @@ $app = "$env:ProgramFiles\OpenXNode"
 $xnode = "$app\bin\xnode.exe"
 $ovpn = "$env:ProgramFiles\OpenVPN\bin\openvpn.exe"
 $dir = New-Item -ItemType Directory -Force "$env:SystemDrive\xnode-test" | ForEach-Object FullName
+icacls $dir /grant "$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value | ForEach-Object { "*$_" }):(OI)(CI)F" | Out-Null # the program writes here without administrator rights
+if ($LASTEXITCODE) { throw 'icacls failed' }
 $openssl = Get-ChildItem "$env:ProgramFiles\Git\*\bin\openssl.exe" | Select-Object -First 1 -ExpandProperty FullName
 function Note($text) { $text; if ($env:GITHUB_STEP_SUMMARY) { "- $text" >> $env:GITHUB_STEP_SUMMARY } }
 function Assert($what, $ok) { if (-not $ok) { Show-All; throw "FAILED: $what" }; Note "ok: $what"; $script:passed += "$what. " }
