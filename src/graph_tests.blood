@@ -198,3 +198,99 @@ test "setting up uses what is on the canvas" {
     g.nodes[5].on = true
     assert group_for(g, "C:\\a.exe") == g.nodes[4].id
 }
+
+test "each dropped file gets a profile node of its own, and none covers another" {
+    let g = Graph {}
+    let _ = add_row(mut g, 0.0, 0.0)
+    let d = drop_files(mut g, ["C:\\v\\tokyo.ovpn", "C:\\v\\PARIS.OVPN", "C:\\v\\oslo.conf"], 600.0, 30.0) // on the row
+    assert d.added.len() == 3 && d.known == 0 && !d.too_many
+    assert g.nodes.len() == 6 && g.wires.len() == 2
+    for i in 3..6 { assert g.nodes[i].kind == .Profile }
+    assert title(g.nodes[4]) == "PARIS"
+    assert g.nodes[3].path == "C:\\v\\tokyo.ovpn"
+    for a in 0..g.nodes.len() {
+        for b in 0..a {
+            let p = g.nodes[a]
+            let q = g.nodes[b]
+            assert p.x >= q.x + W || q.x >= p.x + W || p.y >= q.y + height(q) || q.y >= p.y + height(p)
+        }
+    }
+    assert write(read(write(g))) == write(g)
+}
+
+test "a file dropped in the open lands under the mouse" {
+    let g = Graph {}
+    let d = drop_files(mut g, ["C:\\v\\tokyo.ovpn"], 500.0, 400.0)
+    let n = g.nodes[0]
+    assert d.added == [n.id]
+    assert n.x < 500.0 && n.x + W > 500.0 && n.y < 400.0 && n.y + height(n) > 400.0
+}
+
+test "an empty profile node takes the file that is dropped on it" {
+    let g = read("") // a new canvas has one empty row
+    let p = g.nodes[0].id
+    let x = g.nodes[0].x + 50.0
+    let y = g.nodes[0].y + 50.0
+    let d = drop_files(mut g, ["C:\\v\\tokyo.ovpn", "C:\\v\\paris.ovpn"], x, y)
+    assert d.added.len() == 2 && d.added[0] == p && g.nodes.len() == 4
+    assert g.nodes[0].path == "C:\\v\\tokyo.ovpn" && g.wires.len() == 2
+    // It has a file now, so another one gets its own node.
+    let e = drop_files(mut g, ["C:\\v\\oslo.ovpn"], x, y)
+    assert e.added.len() == 1 && e.added[0] != p && g.nodes[0].path == "C:\\v\\tokyo.ovpn"
+}
+
+test "a file that is on the canvas already is not added twice" {
+    let g = Graph {}
+    let d = drop_files(mut g, ["C:\\v\\tokyo.ovpn", "c:\\V\\Tokyo.ovpn"], 0.0, 0.0)
+    assert d.added.len() == 1 && d.known == 0
+    let e = drop_files(mut g, ["C:\\v\\TOKYO.ovpn"], 900.0, 0.0)
+    assert e.added.is_empty() && e.known == d.added[0] && g.nodes.len() == 1
+}
+
+test "a drop of thousands of files adds only the first ones" {
+    let g = Graph {}
+    let files: Vec<str> = []
+    for i in 0..500u64 { files.push("C:\\v\\server$i.ovpn") }
+    let d = drop_files(mut g, files, 0.0, 0.0)
+    assert d.too_many && d.added.len() == MOST_DROPPED && g.nodes.len() == MOST_DROPPED
+}
+
+test "programs dropped on a group join it, and only once" {
+    let g = Graph {}
+    let apps = add_row(mut g, 0.0, 0.0)
+    let d = drop_apps(mut g, ["C:\\a.exe", "C:\\b.exe", "c:\\A.EXE"], STEP_X + 100.0, 50.0)
+    assert d.group == apps && !d.is_new && d.added == ["C:\\a.exe", "C:\\b.exe"] && g.nodes.len() == 3
+    let e = drop_apps(mut g, ["C:\\B.exe"], STEP_X + 100.0, 50.0)
+    assert e.group == apps && e.added.is_empty()
+    assert index_of(g, apps) is .Some(i) && g.nodes[i].apps.len() == 2 && g.nodes[i].name == "Apps 1"
+}
+
+test "programs dropped elsewhere get a group of their own that covers nothing" {
+    let g = Graph {}
+    let _ = add_row(mut g, 0.0, 0.0)
+    let d = drop_apps(mut g, ["C:\\opera.exe"], 100.0, 60.0) // on the profile
+    assert d.is_new && g.nodes.len() == 4 && g.nodes[3].name == "Opera" && g.nodes[3].y >= g.nodes[0].y + height(g.nodes[0])
+    let e = drop_apps(mut g, ["C:\\a.exe", "C:\\b.exe"], 100.0, 600.0)
+    assert e.is_new && g.nodes[4].apps.len() == 2 && g.nodes[4].name == "Apps 3"
+    let none = drop_apps(mut g, [], 900.0, 900.0)
+    assert none.group == 0 && g.nodes.len() == 5
+}
+
+fn same(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for x in b { if !a.contains(x) { return false } }
+    a.len() == b.len()
+}
+test "a row is what only its own groups use" {
+    let g = Graph {}
+    let one = add_row(mut g, 0.0, 0.0)   // 1 profile, 2 apps, 3 connect
+    let two = add_row(mut g, 0.0, 240.0) // 4 profile, 5 apps, 6 connect
+    for id in [1u64, 2, 3] { assert same(row_of(g, id), [1, 2, 3]) }
+    // One profile for both rows: it stays when one of them goes, and takes both with it.
+    assert join(mut g, 1, two)
+    assert same(row_of(g, one), [2, 3]) && same(row_of(g, 3), [2, 3]) && same(row_of(g, two), [5, 6])
+    assert same(row_of(g, 1), [1, 2, 3, 5, 6]) && same(row_of(g, 4), [4])
+    // Two groups on one Connect node.
+    assert join(mut g, two, 3)
+    assert same(row_of(g, two), [5]) && same(row_of(g, 3), [1, 2, 3, 5]) && same(row_of(g, 6), [6])
+    assert row_of(g, 99).is_empty()
+}

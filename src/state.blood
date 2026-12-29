@@ -8,7 +8,7 @@ enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), AddApp(u64), RemoveAp
 
 /// What a menu item does.
 @derive(Eq)
-enum Pick { NewNode(graph.Kind), NewRow, Rename, Duplicate, Unplug, Delete, App(str), Shortcut(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
+enum Pick { NewNode(graph.Kind), NewRow, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, App(str), Shortcut(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
 struct Item { label: str, icon: str = "", hint: str = "", pick: Pick }
 struct Menu {
     x: f32

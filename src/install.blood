@@ -198,23 +198,6 @@ fn make_app_link(at: str) -> bool needs { std.Unsafe, Api, Com } {
     release(link)
     ok
 }
-/// The program that a shortcut opens, or nothing.
-fn link_target(at: str) -> str needs { std.Unsafe, Api, Com } {
-    let link = new_link()
-    if link == 0 { return "" }
-    let out: str = ""
-    let file = file_part(link)
-    if file != 0 {
-        let path = wide(at)
-        let m = alloc(2048)
-        if Com.m2(method(file, 5), file, addr_of16(path.view_of()), 0) >= 0 { let _ = Com.m4(method(link, 3), link, m, 1000, 0, 0); out = text_at(m) }
-        free(m)
-        keep(path)
-        release(file)
-    }
-    release(link)
-    out
-}
 /// What is in a folder with names like `pattern`.
 fn names_in(at: str, pattern: str) -> Vec<str> needs { std.Unsafe, Api, Installer } {
     let out: Vec<str> = []
@@ -452,7 +435,7 @@ fn remove_app_links() needs { std.Unsafe, Api, Com, Installer } {
     if at.is_empty() { return }
     let ours = std.text.lower(in_dir("bin\\xnode.exe"))
     for name in names_in(at, "* (VPN).lnk") {
-        if std.text.lower(link_target("$at\\$name")) == ours { let _ = delete("$at\\$name") }
+        if std.text.lower(link_target("$at\\$name").0) == ours { let _ = delete("$at\\$name") }
     }
 }
 fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk } {

@@ -123,3 +123,37 @@ test "in the smallest window every setting can still be reached" {
     }
     assert seen.len() == ROWS
 }
+
+test "deleting a row asks first, and a double-click doesn't answer" {
+    let s = sample()
+    let _ = run(mut s, 3.0)
+    s.node_menu(3, 300.0, 100.0)
+    let last: u64 = 0
+    if s.menu is .Some(m) { last = m.items.len() - 1; assert m.items[last].pick == .AskRow }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    if s.menu is .Some(m) { x = m.x + 40.0; y = m.y + 6.0 + (last.to_f32() + 0.5) * MENU_ROW }
+    assert s.act_at(x, y) == .Some(.Item(last)) && !s.on_question(x, y)
+    s.ask_row()
+    assert s.on_question(x, y) && !s.on_question(x, y - MENU_ROW)
+    if s.menu is .Some(m) { assert !m.closing && m.items[last].label == "Click again to delete 3 nodes" }
+    assert s.g.nodes.len() == 6 && s.note == "This deletes Apps 1."
+    s.g.nodes[0].path = "C:\\v\\tokyo.ovpn"
+    s.close_menu()
+    s.node_menu(3, 300.0, 100.0)
+    s.ask_row()
+    assert s.note == "This deletes tokyo and Apps 1."
+    // Closing the menu forgets the question.
+    s.close_menu()
+    assert !s.on_question(x, y) && s.note == ""
+    s.node_menu(3, 300.0, 100.0)
+    if s.menu is .Some(m) { assert m.items[last].pick == .AskRow }
+}
+
+test "a node on its own has no row to delete" {
+    let s = State { g: graph.Graph {} }
+    let id = graph.add(mut s.g, .Connect, 0.0, 0.0)
+    s.sync()
+    s.node_menu(id, 100.0, 100.0)
+    if s.menu is .Some(m) { for i in m.items { assert i.pick != .AskRow } }
+}

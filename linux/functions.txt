@@ -85,8 +85,8 @@ oleaut32.dll
     SysAllocString SysFreeString
 
 shell32.dll
-    CommandLineToArgvW SHCreateDirectoryExW SHDefExtractIconW SHGetFolderPathW ShellExecuteExW ShellExecuteW
-    Shell_NotifyIconW
+    CommandLineToArgvW DragAcceptFiles DragFinish DragQueryFileW DragQueryPoint SHCreateDirectoryExW SHDefExtractIconW
+    SHGetFolderPathW ShellExecuteExW ShellExecuteW Shell_NotifyIconW
 
 shlwapi.dll
     PathUnquoteSpacesW

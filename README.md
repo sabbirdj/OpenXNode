@@ -42,8 +42,11 @@ OpenVPN's own window (OpenVPN GUI) doesn't need to run. To use OpenXNode without
 | Wire two nodes | Drag from one plug to another. Plugs that fit light up. |
 | Unplug a wire | Pull its end off and let go in the open. |
 | Add a node | Double-click or right-click the background, press Add, or drop a new wire in the open. |
+| Add VPN profiles from files | Drop `.ovpn` files on the canvas. Each one gets a node of its own, or fills the empty profile node you drop it on. |
+| Add apps | Press Add app, or drop programs or their shortcuts on a group of apps. Dropped elsewhere, they get a new group. |
 | Rename a VPN profile or a group of apps | Click its name. A profile's own file keeps its name; clear the box to show that again. |
 | Duplicate or delete a node | Click its "...". Delete also works on the selected node. |
+| Delete a whole row | Click "..." on one of its nodes, then Delete whole row twice. What another row uses stays. |
 | Move around | Drag the background, or use the wheel (Shift for sideways, Ctrl to zoom). F fits everything. |
 | Undo | Ctrl+Z |
 

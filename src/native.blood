@@ -26,6 +26,7 @@ const EV_DOUBLE: i32 = 11
 const EV_KEY: i32 = 12
 const EV_ZOOM: i32 = 13
 const EV_TRAY: i32 = 14
+const EV_DROP: i32 = 15
 
 // What an EV_TRAY asks for.
 const TRAY_OPEN: i32 = 1
@@ -56,6 +57,7 @@ extern service Engine {
     fn pick(kind: u32) = "at_pick"
     fn picked(kind: u32, mut out: [u8]) -> u64 = "at_picked"
     fn running(mut out: [u8]) -> u64 = "at_running"
+    fn program(path: [u8], mut out: [u8]) -> u64 = "at_program"
     fn read(path: [u8], mut out: [u8]) -> u64 = "at_read"
     fn load(mut out: [u8]) -> u64 = "at_load"
     fn save(text: [u8]) = "at_save"
@@ -101,6 +103,8 @@ pub extern service Window {
     fn cursor(kind: u32) = "wn_cursor"
     fn edit(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32) = "wn_edit"
     fn edited(mut out: [u8]) -> u64 = "wn_edited"
+    fn take_files() = "wn_take_files"
+    fn dropped(mut out: [u8]) -> u64 = "wn_dropped"
     fn tray(tip: [u8], vpns_on: u32) = "wn_tray"
     fn tray_end() = "wn_tray_end"
     fn notify(title: [u8], text: [u8]) = "wn_notify"

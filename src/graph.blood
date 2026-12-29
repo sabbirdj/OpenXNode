@@ -86,6 +86,25 @@ pub fn remove(mut g: Graph, id: u64) {
     g.wires.retain { w => w.from != id && w.to != id }
     g.nodes.retain { n => n.id != id }
 }
+/// The row that a node is in: its groups of apps, and what only they are wired to. A profile or Connect node that
+/// another row uses as well is not part of it.
+pub fn row_of(g: Graph, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if index_of(g, id) is .None { return out }
+    out.push(id)
+    for n in g.nodes { if n.kind == .Apps && n.id != id && (before(g, n.id) == id || after(g, n.id) == id) { out.push(n.id) } }
+    for n in g.nodes {
+        if n.kind == .Apps || n.id == id { continue }
+        let ours = false
+        let others = false
+        for w in g.wires {
+            if w.from != n.id && w.to != n.id { continue }
+            if out.contains(if w.from == n.id { w.to } else { w.from }) { ours = true } else { others = true }
+        }
+        if ours && !others { out.push(n.id) }
+    }
+    out
+}
 /// Profile, Apps and Connect, already wired. Returns the Apps node.
 pub fn add_row(mut g: Graph, x: f32, y: f32) -> u64 {
     let p = add(mut g, .Profile, x, y)
@@ -94,6 +113,81 @@ pub fn add_row(mut g: Graph, x: f32, y: f32) -> u64 {
     let _ = join(mut g, p, a)
     let _ = join(mut g, a, c)
     a
+}
+
+// ---- dropping files ----
+
+/// The most profiles, and the most apps, that one drop adds. Some VPN providers hand out thousands of files.
+pub const MOST_DROPPED: u64 = 40
+
+/// What came of dropping profiles: the nodes that have a new file, and one whose file was there already (or 0).
+pub struct Dropped { added: Vec<u64> = [], known: u64 = 0, too_many: bool = false }
+
+pub fn is_profile(file: str) -> bool {
+    let name = std.text.lower(file)
+    name.ends_with(".ovpn") || name.ends_with(".conf")
+}
+/// Makes a VPN profile of each file, one below the other from the place where they were dropped. A profile node
+/// there that has no file yet takes the first one.
+pub fn drop_files(mut g: Graph, files: Vec<str>, x: f32, y: f32) -> Dropped {
+    let out = Dropped {}
+    let empty: u64 = 0
+    for n in g.nodes {
+        if n.kind == .Profile && n.path.is_empty() && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(n) { empty = n.id }
+    }
+    for file in files {
+        let there: u64 = 0
+        for n in g.nodes { if n.kind == .Profile && std.text.eq_ignore_ascii_case(n.path, file) { there = n.id } }
+        if there != 0 { if !out.added.contains(there) { out.known = there }; continue }
+        if out.added.len() >= MOST_DROPPED { out.too_many = true; break }
+        let id = empty
+        empty = 0
+        if id == 0 {
+            let left = std.f32.round((x - W / 2.0) / 12.0) * 12.0
+            id = add(mut g, .Profile, left, free_below(g, left, y - 20.0, height(Node { id: 0, kind: .Profile })))
+        }
+        if index_of(g, id) is .Some(i) { g.nodes[i].path = file.clone(); g.nodes[i].name = "" }
+        out.added.push(id)
+    }
+    out
+}
+/// What came of dropping programs: their group, and which of them are new in it.
+pub struct DroppedApps { group: u64 = 0, added: Vec<str> = [], is_new: bool = false, too_many: bool = false }
+
+/// Puts programs in the group of apps they were dropped on, or in a new one if they were dropped elsewhere.
+pub fn drop_apps(mut g: Graph, apps: Vec<str>, x: f32, y: f32) -> DroppedApps {
+    let out = DroppedApps {}
+    if apps.is_empty() { return out }
+    for n in g.nodes { if n.kind == .Apps && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(n) { out.group = n.id } } // later ones are in front
+    if out.group == 0 {
+        let left = std.f32.round((x - W / 2.0) / 12.0) * 12.0
+        let rows = std.num.min(apps.len(), MOST_DROPPED)
+        out.group = add(mut g, .Apps, left, free_below(g, left, y - 20.0, HEAD + rows.to_f32() * ROW + 46.0))
+        out.is_new = true
+    }
+    let .Some(i) = index_of(g, out.group) else { return out }
+    for exe in apps {
+        if has(g.nodes[i], exe) { continue }
+        if out.added.len() >= MOST_DROPPED { out.too_many = true; break }
+        g.nodes[i].apps.push(exe.clone())
+        out.added.push(exe.clone())
+    }
+    if out.is_new && out.added.len() == 1 { g.nodes[i].name = group_name(out.added[0]) }
+    out
+}
+/// The first place from `y` down where a new node, `tall` high, covers no other.
+priv fn free_below(g: Graph, x: f32, y: f32, tall: f32) -> f32 {
+    let at = std.f32.round(y / 12.0) * 12.0
+    let moved = true
+    while moved {
+        moved = false
+        for n in g.nodes {
+            if x >= n.x + W || n.x >= x + W || at >= n.y + height(n) || n.y >= at + tall { continue }
+            at = std.f32.ceil((n.y + height(n) + 20.0) / 12.0) * 12.0
+            moved = true
+        }
+    }
+    at
 }
 
 // ---- which VPNs to run ----
@@ -152,6 +246,11 @@ pub fn set_up(mut g: Graph, exe: str, file: str) {
         let _ = join(mut g, apps, connect)
     }
 }
+/// What a group with one app is called: "Opera" for "C:\Opera\opera.exe".
+priv fn group_name(exe: str) -> str {
+    let name = short_name(exe)
+    if name.is_empty() || name.byte(0) >= 128 { name } else { "${std.text.upper(name[0..1].clone())}${name[1..]}" }
+}
 /// A group for a new app: the empty row that a new canvas starts with, or a new group below everything.
 priv fn room_for(mut g: Graph, exe: str) -> u64 {
     let id: u64 = 0
@@ -165,8 +264,7 @@ priv fn room_for(mut g: Graph, exe: str) -> u64 {
     }
     if id == 0 { id = add(mut g, .Apps, left + STEP_X, std.f32.ceil(end / 12.0) * 12.0) }
     if index_of(g, id) is .Some(i) {
-        let name = short_name(exe)
-        g.nodes[i].name = if name.is_empty() || name.byte(0) >= 128 { name } else { "${std.text.upper(name[0..1].clone())}${name[1..]}" }
+        g.nodes[i].name = group_name(exe)
         g.nodes[i].apps.push(exe.clone())
     }
     id
@@ -301,8 +399,9 @@ pub fn short_name(path: str) -> str {
     let from: u64 = 0
     for i in 0..path.len() { if path.byte(i) == '\\' { from = i + 1 } }
     let end = path.len()
-    for ending in [".exe", ".EXE", ".ovpn", ".conf"] {
-        if end == path.len() && end > from + ending.len() && path.ends_with(ending) { end -= ending.len() }
+    let small = std.text.lower(path)
+    for ending in [".exe", ".ovpn", ".conf"] {
+        if end == path.len() && end > from + ending.len() && small.ends_with(ending) { end -= ending.len() }
     }
     path[from..end].clone()
 }

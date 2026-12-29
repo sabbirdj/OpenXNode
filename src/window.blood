@@ -49,6 +49,10 @@ pub shareable extern service Ui {
     fn system_setting(what: u32, arg: u32, out: u64, flags: u32) -> i32 = "SystemParametersInfoW"
     fn set_dwm(w: u64, what: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
     fn allow_message(w: u64, m: u32, how: u32, out: u64) -> i32 = "ChangeWindowMessageFilterEx"
+    fn take_drops(w: u64, on: i32) = "DragAcceptFiles"
+    fn dropped_file(drop: u64, i: u32, to: u64, cap: u32) -> u32 = "DragQueryFileW"
+    fn dropped_at(drop: u64, point: u64) -> i32 = "DragQueryPoint"
+    fn end_drop(drop: u64) = "DragFinish"
     fn new_menu() -> u64 = "CreatePopupMenu"
     fn add_item(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
     fn default_item(menu: u64, id: u32, by_place: u32) -> i32 = "SetMenuDefaultItem"
@@ -134,6 +138,7 @@ const H_DOUBLE: i32 = 11
 const H_KEY: i32 = 12
 const H_ZOOM: i32 = 13
 const H_TRAY: i32 = 14
+const H_DROP: i32 = 15
 
 const ASK_EDIT: u32 = 0x8002
 const FROM_TRAY: u32 = 0x8003
@@ -167,6 +172,7 @@ const W_CAN_DISCONNECT: u64 = WINDOW + 0x130
 const W_ASKED_QUIT: u64 = WINDOW + 0x138
 const W_ASKED_SHOW: u64 = WINDOW + 0x13C
 const W_NEW_TASKBAR: u64 = WINDOW + 0x140
+const W_DROP: u64 = WINDOW + 0x148 // files that were dropped and not asked for yet
 const W_EDITED: u64 = WINDOW + 0x200
 const W_TRAY: u64 = WINDOW + 0x800  // Windows' own description of the icon
 const QUEUE: u64 = WINDOW + 0x1000  // 256 of 24 bytes
@@ -352,6 +358,18 @@ pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
                 return 0
             }
             0x100 => { push_event(Happened { kind: H_KEY, amount: a.to_i32(), w: if Ui.key_state(17) < 0 { 1 } else { 0 } }); return 0 }
+            0x233 => {
+                let p = alloc(8)
+                let _ = Ui.dropped_at(a, p)
+                Api.lock(W_LOCK)
+                let old = r64(W_DROP)
+                w64(W_DROP, a)
+                Api.unlock(W_LOCK)
+                if old != 0 { Ui.end_drop(old) }
+                push_event(Happened { kind: H_DROP, x: unit(r32(p).to_i32()), y: unit(r32(p + 4).to_i32()) })
+                free(p)
+                return 0
+            }
             0x20 => {
                 if b & 0xFFFF == 1 && a == w {
                     let kind = r32(W_CURSOR)
@@ -886,6 +904,42 @@ pub fn wn_edited(mut out: [u8]) -> u64 {
         let text = get_text(W_EDITED)
         Api.unlock(W_LOCK)
         hand_over(text, mut out)
+    }
+}
+
+/// Lets files be dropped on the window.
+@export("wn_take_files")
+pub fn wn_take_files() {
+    provide { std.Unsafe, Ui } {
+        let w = r64(W_MAIN)
+        // Explorer has fewer rights than this window: let it send the files, and Windows copy their names over.
+        let _ = Ui.allow_message(w, 0x233, 1, 0)
+        let _ = Ui.allow_message(w, 0x49, 1, 0)
+        Ui.take_drops(w, 1)
+    }
+}
+/// The files that were just dropped, one on each line. Those that don't fit are left out.
+@export("wn_dropped")
+pub fn wn_dropped(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Ui } {
+        Api.lock(W_LOCK)
+        let drop = r64(W_DROP)
+        w64(W_DROP, 0)
+        Api.unlock(W_LOCK)
+        if drop == 0 { return 0 }
+        let all: str = ""
+        for i in 0..Ui.dropped_file(drop, 0xFFFFFFFF, 0, 0) {
+            let n = Ui.dropped_file(drop, i, 0, 0)
+            let m = alloc((n.to_u64() + 1) * 2)
+            let _ = Ui.dropped_file(drop, i, m, n + 1)
+            let path = text_at(m)
+            free(m)
+            if all.len() + path.len() + 1 > out.len() { break }
+            if !all.is_empty() { all.push("\n") }
+            all.push(path)
+        }
+        Ui.end_drop(drop)
+        hand_over(all, mut out)
     }
 }
 

@@ -69,7 +69,69 @@ fn save_link(link: u64, at: Vec<u16>) -> bool needs { std.Unsafe, Api, Com } {
     ok
 }
 
+/// The program that a shortcut opens, and what it is started with.
+fn link_target(at: str) -> (str, str) needs { std.Unsafe, Api, Com } {
+    let link = new_link()
+    if link == 0 { return ("", "") }
+    let to: str = ""
+    let args: str = ""
+    let file = file_part(link)
+    if file != 0 {
+        let path = wide(at)
+        let m = alloc(4096)
+        if Com.m2(method(file, 5), file, addr_of16(path.view_of()), 0) >= 0 {
+            if Com.m4(method(link, 3), link, m, 1000, 0, 0) >= 0 { to = text_at(m) }
+            w16(m, 0)
+            if Com.m2(method(link, 10), link, m, 2000) >= 0 { args = text_at(m) }
+        }
+        free(m)
+        keep(path)
+        release(file)
+    }
+    release(link)
+    (move to, move args)
+}
+/// The app that an updater such as Discord's starts: "Update.exe --processStart Discord.exe" is the newest
+/// "app-1.2.3\Discord.exe" beside it. Nothing if this isn't one.
+fn started_by_updater(updater: str, args: str) -> str needs { std.Unsafe, Api, Installer } {
+    let at = std.text.lower(args).find("--processstart ") ?? INVALID
+    if at == INVALID { return "" }
+    let name = args[at + 15..].trim().clone()
+    let quoted = name.starts_with("\"")
+    if quoted { name = name[1..].clone() }
+    let end = name.find(if quoted { "\"" } else { " " }) ?? name.len()
+    name = name[0..end].clone()
+    if name.is_empty() || name.contains("\\") || name.contains("/") { return "" }
+    let best: str = ""
+    for folder in names_in(parent(updater), "app-*") {
+        if (folder.len() > best.len() || (folder.len() == best.len() && folder > best)) && exists("${parent(updater)}\\$folder\\$name") { best = folder.clone() }
+    }
+    if best.is_empty() { "" } else { "${parent(updater)}\\$best\\$name" }
+}
+/// The program that a dropped file stands for: itself, or what a shortcut opens. Nothing if a VPN is no use to it.
+fn program_of(file: str) -> str needs { std.Unsafe, Api, Com, Installer } {
+    let exe = file.clone()
+    if std.text.lower(file).ends_with(".lnk") {
+        let started = Api.com_start(0, 2)
+        let to = link_target(file)
+        if started >= 0 { Api.com_end() }
+        exe = to.0.clone()
+        if std.text.lower(exe).ends_with("\\update.exe") {
+            let app = started_by_updater(exe, to.1)
+            if !app.is_empty() { exe = move app }
+        }
+    }
+    let small = std.text.lower(exe)
+    if !small.ends_with(".exe") || small.ends_with("\\explorer.exe") || small.ends_with("\\xnode.exe") || small == std.text.lower(my_path()) { "" } else { exe }
+}
+
 // ---- called by the app ----
+
+/// The program that a dropped file stands for. 0 bytes: none.
+@export("at_program")
+pub fn at_program(path: [u8], mut out: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { Api, Com, Installer } { hand_over(program_of(std.text.from_utf8_lossy(path)), mut out) } }
+}
 
 /// A shortcut for this program. The app gets its silent start at the same time. Returns 0 if it couldn't be made.
 @export("at_shortcut")

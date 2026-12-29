@@ -77,9 +77,53 @@ test "a shortcut leads where it should" {
         put_text(I_DIR, 1000, "C:\\Program Files\\OpenXNode")
         let at = "${folder(0x1C)}\\Temp\\openxnode-test.lnk"
         assert make_app_link(at)
-        assert std.text.lower(link_target(at)).ends_with("\\openxnode\\openxnode.exe")
+        assert std.text.lower(link_target(at).0).ends_with("\\openxnode\\openxnode.exe")
         assert delete(at)
-        assert link_target(at) == ""
+        assert link_target(at).0 == ""
+        Api.com_end()
+    } }
+}
+
+/// A shortcut to `exe`, started with `args`.
+fn test_link(at: str, exe: str, args: str) -> bool needs { std.Unsafe, Api, Com } {
+    let link = new_link()
+    if link == 0 { return false }
+    let to = wide(exe)
+    let with = wide(args)
+    let _ = Com.m1(method(link, 20), link, addr_of16(to.view_of()))
+    let _ = Com.m1(method(link, 11), link, addr_of16(with.view_of()))
+    let ok = save_link(link, wide(at))
+    keep(to)
+    keep(with)
+    release(link)
+    ok
+}
+test "a dropped shortcut stands for the app that it opens" {
+    provide { std.Unsafe } { provide { Api, Com, Installer } {
+        let _ = Api.com_start(0, 2)
+        let home = "${folder(0x1C)}\\Temp\\openxnode-drop-test"
+        let _ = Api.create_folder(wide(home), 0)
+        let at = "$home\\app.LNK"
+        assert test_link(at, "$home\\opera.exe", "--private \"a b\"")
+        assert std.text.eq_ignore_ascii_case(program_of(at), "$home\\opera.exe")
+        // Discord's shortcut opens its updater. The newest version is the app.
+        for v in ["app-1.0.9", "app-1.0.10", "app-1.0.11"] {
+            let _ = Api.create_folder(wide("$home\\$v"), 0)
+            if v != "app-1.0.11" { assert write_all("$home\\$v\\Chat.exe", std.bytes.of_str("x").view_of()) } // 11 is half installed
+        }
+        for args in ["--processStart Chat.exe", "--processStart \"Chat.exe\" --process-start-args \"x\""] {
+            assert test_link(at, "$home\\Update.exe", args)
+            assert std.text.eq_ignore_ascii_case(program_of(at), "$home\\app-1.0.10\\Chat.exe")
+        }
+        // None of these is an app that could use a VPN.
+        for exe in ["$home\\bin\\xnode.exe", "C:\\Windows\\explorer.exe", "$home\\letter.docx"] {
+            assert test_link(at, exe, "")
+            assert program_of(at) == ""
+        }
+        assert program_of("C:\\a\\Opera.EXE") == "C:\\a\\Opera.EXE" && program_of("C:\\a\\notes.txt") == "" && program_of("$home\\none.lnk") == "" && program_of(my_path()) == ""
+        assert delete(at)
+        for v in ["app-1.0.9", "app-1.0.10", "app-1.0.11"] { let _ = delete("$home\\$v\\Chat.exe"); assert Installer.remove_folder(wide("$home\\$v")) != 0 }
+        assert Installer.remove_folder(wide(home)) != 0
         Api.com_end()
     } }
 }

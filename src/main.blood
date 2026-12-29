@@ -49,12 +49,64 @@ fn State.delete(mut s: State, id: u64) needs { Engine } {
     s.note = "Deleted. Press Ctrl+Z to bring it back."
     s.changed()
 }
+/// Deletes a whole row in one go, so that one undo brings it back.
+fn State.delete_row(mut s: State, id: u64) needs { Engine } {
+    let row = graph.row_of(s.g, id)
+    if row.is_empty() { return }
+    s.mark()
+    for n in row { graph.remove(mut s.g, n) }
+    if row.contains(s.selected) { s.selected = 0 }
+    s.note = "Deleted the row. Press Ctrl+Z to bring it back."
+    s.changed()
+}
 fn State.add_app(mut s: State, id: u64, path: str) needs { Engine } {
     let .Some(i) = graph.index_of(s.g, id) else { return }
     for a in s.g.nodes[i].apps { if std.text.eq_ignore_ascii_case(a, path) { return } }
     s.mark()
     s.g.nodes[i].apps.push(path.clone())
     s.changed()
+}
+
+/// Files dropped on the window: VPN profiles get a node each, and programs go to the group of apps they land on.
+fn State.drop(mut s: State, files: Vec<str>, sx: f32, sy: f32) needs { Engine } {
+    s.close_menu()
+    s.close_settings()
+    let profiles: Vec<str> = []
+    let apps: Vec<str> = []
+    let buf = Vec.filled<u8>(4096, 0)
+    for f in files {
+        if graph.is_profile(f) { profiles.push(f.clone()); continue }
+        let n = Engine.program(f, mut buf)
+        if n > 0 { apps.push(text_of(buf, n)) }
+    }
+    let p = s.world(sx, std.f32.min(sy, s.h - BAR_H))
+    s.mark()
+    let d = graph.drop_files(mut s.g, profiles, p.0, p.1)
+    let a = graph.drop_apps(mut s.g, apps, p.0, p.1)
+    if a.group != 0 { s.selected = a.group }
+    else if !d.added.is_empty() { s.selected = d.added[d.added.len() - 1] }
+    else if d.known != 0 { s.selected = d.known }
+    if !d.added.is_empty() || !a.added.is_empty() { s.changed() }
+    s.note = s.drop_note(d, a, apps)
+}
+fn State.drop_note(s: State, d: graph.Dropped, a: graph.DroppedApps, apps: Vec<str>) -> str {
+    let n = d.added.len()
+    let m = a.added.len()
+    let id = if n > 0 { d.added[0] } else { d.known }
+    let name = if graph.index_of(s.g, id) is .Some(i) { graph.title(s.g.nodes[i]) } else { "" }
+    let group = if graph.index_of(s.g, a.group) is .Some(i) { graph.title(s.g.nodes[i]) } else { "" }
+    if d.too_many { "Added the first $n VPN profiles. Drop fewer at a time to choose which." }
+    else if a.too_many { "Added the first $m apps. Drop fewer at a time to choose which." }
+    else if n > 0 && m > 0 { "Added $n VPN ${if n == 1 { "profile" } else { "profiles" }} and $m ${if m == 1 { "app" } else { "apps" }}." }
+    else if n > 1 { "Added $n VPN profiles." }
+    else if n == 1 { "Added $name. Drag a wire from it to a group of apps." }
+    else if m > 0 {
+        let what = if m == 1 { graph.short_name(a.added[0]) } else { "$m apps" }
+        if a.is_new { "Added $what. Drag a wire from a VPN profile to use it." } else { "Added $what to $group." }
+    }
+    else if !apps.is_empty() { if apps.len() == 1 { "${graph.short_name(apps[0])} is in $group already." } else { "Those apps are in $group already." } }
+    else if d.known != 0 { "$name is on the canvas already." }
+    else { "Only VPN profiles (.ovpn files) and programs can be dropped here." }
 }
 
 // ---- keeping the VPNs in step with the graph ----
@@ -441,7 +493,10 @@ fn State.open_menu(mut s: State, sx: f32, sy: f32, node: u64, move items: Vec<It
     s.hover = .None
 }
 fn State.close_menu(mut s: State) {
-    if s.menu is .Some(m) { s.menu = .Some(Menu { closing: true, ..m.clone() }) }
+    if s.menu is .Some(m) {
+        for i in m.items { if i.pick == .DeleteRow { s.note = "" } } // the question is gone
+        s.menu = .Some(Menu { closing: true, ..m.clone() })
+    }
     s.hover = .None
 }
 fn State.add_menu(mut s: State, sx: f32, sy: f32) {
@@ -463,8 +518,32 @@ fn State.node_menu(mut s: State, id: u64, sx: f32, sy: f32) {
         for a in s.g.nodes[i].apps { items.push(Item { label: "Desktop shortcut for ${graph.short_name(a)}", icon: a.clone(), pick: .Shortcut(a.clone()) }) }
     }
     items.push(Item { label: "Delete", hint: "Del", pick: .Delete })
+    if graph.row_of(s.g, id).len() > 1 { items.push(Item { label: "Delete whole row", pick: .AskRow }) }
     s.selected = id
     s.open_menu(sx, sy, id, move items)
+}
+/// Turns "Delete whole row" into the question whether to do it, and says at the bottom what would go.
+fn State.ask_row(mut s: State) {
+    let .Some(open) = s.menu else { return }
+    let m = open.clone()
+    let names: Vec<str> = []
+    let on = false
+    let row = graph.row_of(s.g, m.node)
+    for n in s.g.nodes {
+        if !row.contains(n.id) { continue }
+        if n.kind == .Connect { on = on || is_active(s.connect_state(n.id)) } else if !graph.title(n).is_empty() { names.push(graph.title(n)) }
+    }
+    for i in 0..m.items.len() { if m.items[i].pick == .AskRow { m.items[i] = Item { label: "Click again to delete ${row.len()} nodes", pick: .DeleteRow } } }
+    s.menu = .Some(move m)
+    let what: str = "This deletes "
+    for i in 0..names.len() { if i > 0 { what.push(if i + 1 == names.len() { " and " } else { ", " }) }; what.push(names[i]) }
+    s.note = "$what.${if on { " The VPN turns off." } else { "" }}"
+}
+/// Whether a click here would delete a row.
+fn State.on_question(s: State, sx: f32, sy: f32) -> bool {
+    let .Some(m) = s.menu else { return false }
+    if s.act_at(sx, sy) is .Some(a) { if a is .Item(i) { return m.items[i].pick == .DeleteRow } }
+    false
 }
 fn State.app_menu(mut s: State, id: u64, sx: f32, sy: f32) needs { Engine } {
     let .Some(i) = graph.index_of(s.g, id) else { return }
@@ -479,6 +558,7 @@ fn State.app_menu(mut s: State, id: u64, sx: f32, sy: f32) needs { Engine } {
 fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
     let .Some(open) = s.menu else { return }
     let m = open.clone()
+    if i < m.items.len() { if m.items[i].pick == .AskRow { s.ask_row(); return } }
     s.close_menu()
     if i >= m.items.len() { return }
     let id = m.node
@@ -499,6 +579,8 @@ fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
         }
         .Unplug => { s.mark(); s.g.wires.retain { w => w.from != id && w.to != id }; s.changed() }
         .Delete => s.delete(id)
+        .DeleteRow => s.delete_row(id)
+        .AskRow => {}
         .App(path) => s.add_app(id, path)
         .Shortcut(path) => {
             let name = graph.short_name(path)
@@ -575,6 +657,7 @@ fn State.press(mut s: State, e: Event) needs { Engine, Window } {
     }
     if s.menu is .Some(m) {
         if !m.closing {
+            if e.kind == EV_DOUBLE && s.on_question(sx, sy) { return } // a double-click on "Delete whole row" only asks
             if s.act_at(sx, sy) is .Some(a) { s.act(a, sx, sy) } else { s.close_menu() }
             return
         }
@@ -724,6 +807,14 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             TRAY_SETTINGS => { s.once = false; Window.show(); if !s.panel_open() { s.open_settings() } }
             _ => s.leave = 1
         }
+        EV_DROP => {
+            let buf = Vec.filled<u8>(65536, 0)
+            let n = Window.dropped(mut buf)
+            if n == 0 { return false }
+            let files: Vec<str> = []
+            for f in text_of(buf, n).split("\n") { files.push(f.clone()) }
+            s.drop(files, sx, sy)
+        }
         EV_EDITED => {
             let buf = Vec.filled<u8>(1024, 0)
             let n = Window.edited(mut buf)
@@ -744,6 +835,7 @@ pub fn main() -> u8 {
     provide { Engine, Window } {
         if Engine.boot() != 0 { return 0 }
         if Window.open("OpenXNode", 980, 620) == 0 { return 1 }
+        Window.take_files()
         let buf = Vec.filled<u8>(262_144, 0)
         let n = Engine.load(mut buf)
         let s = State { g: graph.read(text_of(buf, n)) }
