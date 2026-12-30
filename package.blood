@@ -1,7 +1,7 @@
 /// OpenXNode: sends the apps you choose, or the whole PC, through OpenVPN connections. Windows only.
 Package {
     name: "openxnode"
-    version: "0.2.2"
+    version: "3.0.0"
     deps: []
     ffi: Ffi {
         symbols: ["*", "@indirect"]
