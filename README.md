@@ -3,8 +3,8 @@
 <img src="docs/images/icon.png" width="112" alt="">
 <h3>OpenXNode</h3>
 
-A small Windows app that sends only the apps you choose through OpenVPN.<br>
-Everything else keeps using your normal internet.
+A small Windows app that sends the apps you choose, or the whole PC, through OpenVPN.<br>
+Different apps can use different VPNs at the same time, and a VPN can go through another VPN.
 
 **[Download for Windows](https://github.com/sabbirdj/OpenXNode/releases/latest)** · [xeroxviper.tech](https://xeroxviper.tech/apps/openxnode)
 
@@ -17,8 +17,7 @@ Its window is a canvas of nodes joined by wires: a VPN profile goes into a group
 | | |
 |---|---|
 | ![A wire being dragged from the Tokyo profile to the Games apps.](docs/images/wires.png) | ![One VPN lost its connection: its wires are broken and its apps wait. The other one carries on.](docs/images/lost.png) |
-
-![The settings: start with Windows, keep running in the tray, reconnect, notifications, animations and automatic updates.](docs/images/settings.png)
+| ![Two profiles wired into a multi-hop node: Amsterdam first, and then Tokyo, which is what sites see.](docs/images/multihop.png) | ![The settings: kill switch, start with Windows, keep running in the tray, reconnect, notifications, animations and automatic updates.](docs/images/settings.png) |
 
 ## Install it
 
@@ -30,8 +29,9 @@ Setup is not code-signed, so Windows may warn about it on other PCs. `/S` instal
 
 1. Open OpenXNode and allow the administrator prompt.
 2. Choose your `.ovpn` file on the VPN profile node, and add programs to the Apps node.
-3. Press Connect. If the VPN needs a sign-in, Windows asks for it and can remember it.
-4. Restart any chosen app that was already open, so that all of its connections use the VPN.
+3. Press Connect. If the VPN needs a sign-in, Windows asks for it and can remember it. The Connect node then shows for how long it has been on.
+
+Apps that are already open need no restart: their older connections are ended, and they make new ones through the VPN.
 
 OpenVPN's own window (OpenVPN GUI) doesn't need to run. To use OpenXNode without Setup, install OpenVPN 2.7 yourself and keep `WinDivert.dll` and `WinDivert64.sys` beside `OpenXNode.exe`.
 
@@ -44,10 +44,14 @@ OpenVPN's own window (OpenVPN GUI) doesn't need to run. To use OpenXNode without
 | Add a node | Double-click or right-click the background, press Add, or drop a new wire in the open. |
 | Add VPN profiles from files | Drop `.ovpn` files on the canvas. Each one gets a node of its own, or fills the empty profile node you drop it on. |
 | Add apps | Press Add app, or drop programs or their shortcuts on a group of apps. Dropped elsewhere, they get a new group. |
-| Rename a VPN profile or a group of apps | Click its name. A profile's own file keeps its name; clear the box to show that again. |
-| Duplicate or delete a node | Click its "...". Delete also works on the selected node. |
+| Put the whole PC on a VPN | Press Add app on an empty group and choose Whole PC, or Add, Whole PC. |
+| Keep an app off that VPN | Press Keep an app out, or drop the program on the Whole PC node. |
+| Send a VPN through another VPN | Press Add, Multi-hop. Wire your profiles into it, and it into a group of apps. |
+| Rename a node | Click its name. A profile's own file keeps its name; clear the box to show that again. |
+| Select several nodes | Drag a rectangle over them on the background. Shift or Ctrl adds to the selection, and Ctrl+A selects everything. |
+| Move, duplicate or delete what is selected | Drag one of the nodes, right-click one, or press Delete. |
 | Delete a whole row | Click "..." on one of its nodes, then Delete whole row twice. What another row uses stays. |
-| Move around | Drag the background, or use the wheel (Shift for sideways, Ctrl to zoom). F fits everything. |
+| Move around | Drag with the right or middle mouse button, or with the left one while you hold the space bar. The wheel works too (Shift for sideways, Ctrl to zoom). F fits everything. |
 | Undo | Ctrl+Z |
 
 - One profile can feed several groups of apps, and one Connect node can switch on several groups at once.
@@ -56,12 +60,51 @@ OpenVPN's own window (OpenVPN GUI) doesn't need to run. To use OpenXNode without
 - Wires show what is going on: amber dashes while connecting, dots while there is traffic, and a broken wire when the VPN is lost.
 - Animations stop when nothing is happening, and follow Windows' "Animation effects" setting.
 
+## Kill switch
+
+From the moment you press Connect until you turn the VPN off, its apps only have internet through the VPN. They never fall back to your real IP address:
+
+| If | Then its apps |
+|---|---|
+| The VPN drops | wait until it is back. OpenXNode reconnects by itself. |
+| The VPN can't connect | stay offline until you press Try again or Turn off, or choose another file. |
+| OpenXNode crashes or is ended | are blocked by Windows itself, until you open OpenXNode again or restart Windows. OpenXNode then switches the same VPNs on again. |
+| OpenXNode restarts for an update | are blocked until the new version is connected. |
+
+- Other VPNs and other apps are not affected, and devices on your own network stay reachable.
+- Quitting OpenXNode yourself turns its VPNs off, so its apps go back to your normal internet.
+- While OpenXNode isn't running, Windows may still look up site names for a blocked app. The app can't reach those sites.
+- With the kill switch off in Settings, apps go back to your normal internet if their VPN can't connect or OpenXNode crashes. An app whose VPN drops still waits.
+
+## Multi-hop
+
+A Multi-hop node sends one VPN through another. The first server knows your IP address but not the sites you visit, and the last one knows the sites but not your IP address. Sites see the address of the last one.
+
+- Wire two or more profiles into it. The arrow moves a profile up, and the last one in the list is the one that sites see.
+- The profiles connect one after the other. If one of them fails, everything behind it waits.
+- Apps always go through all of them, even those that pick a network adapter themselves, as torrent programs do.
+- It is as slow as the slowest server on the way, and each one adds its delay.
+- A profile in a Multi-hop node can also have apps of its own. With the same Connect node, both share one VPN.
+- The servers must give this PC different addresses. If two give the same one, OpenXNode connects again by itself to get another.
+
+## The whole PC
+
+A Whole PC node sends everything through its VPN, as an ordinary VPN program does:
+
+- Every app uses it, and so do Windows itself, site lookups (DNS) and ping. An app in another group keeps the VPN of that group, and apps that you keep out use your normal internet. That also goes for apps that pick a network adapter themselves, as torrent programs do.
+- The PC has no internet while the VPN is connecting, has dropped or has failed. Without the kill switch, your normal internet carries on until the VPN is connected.
+- IPv6, and anything else that can't go through the VPN, is blocked while it is on. Ping works, but `tracert` only shows its last step.
+- An app that you keep out still relies on Windows for a few things, such as checking certificates. Windows does those through the VPN.
+- Only one VPN at a time can have the whole PC.
+- Virtual machines, WSL and phones that use this PC's hotspot are not covered.
+
 ## Settings
 
 Open them with the sliders button at the bottom right, Ctrl+comma, or the tray icon.
 
 | Setting | What it does | At first |
 |---|---|---|
+| Kill switch | Keeps apps offline if their VPN can't connect or OpenXNode crashes ([more](#kill-switch)) | on |
 | Start with Windows | Opens in the tray when you sign in, without the administrator prompt | off |
 | Keep running in the tray | Closing the window leaves the app and your VPNs running. Quit from the tray icon. | on |
 | Reconnect when it opens | Turns on the VPNs that were on last time | off |
@@ -98,15 +141,16 @@ It takes a name that Windows' Run box knows, or a path. Exit codes: 0 done, 1 it
 
 ## Good to know
 
-- If a VPN drops, its apps are blocked until it is back or you turn it off. Other VPNs are not affected. If OpenXNode itself is closed or crashes, all apps go back to your normal internet.
 - Site lookups (DNS) made for chosen apps go through the VPN, to the VPN's own DNS server or to 1.1.1.1 if it has none. Other apps' lookups stay on your normal connection. An answer Windows already has saved is shared by all apps.
+- If you turned on encrypted DNS in Windows, nobody can tell which app a lookup is for. Those of single apps then use your normal connection, and only a Whole PC node takes them along. A browser's own secure DNS goes through the VPN.
 - Names on your home network, such as `nas` or `tv.local`, are still looked up at home.
 - Chosen apps use IPv4 only while the VPN is on. Devices on your own network stay reachable directly.
 - Programs that a chosen app starts from its own folder use the VPN too.
 - Scripts and plugins in a profile are ignored, because they would run as administrator.
 - Up to 16 VPNs can run at once. An app can only use one of them at a time.
 - Each VPN gets its own network adapter, "OpenXNode 1" and so on. It is made when you connect and removed when you disconnect, or at the next start if OpenXNode crashed.
-- Two servers that give this PC the same address cannot run together. Connecting again may give a different one.
+- Torrent programs and a few others use every network adapter that they find. So they also use VPNs that you turned on for other apps, unless they are in a group themselves or a Whole PC node is on.
+- Two servers may give this PC the same address. OpenXNode then tries a few times to get another one. If a server only ever gives that one, the two cannot run together.
 - Some antivirus and game anti-cheat tools object to the WinDivert driver. It is unloaded when the last VPN disconnects.
 - TAP (bridged) profiles are not supported.
 
@@ -146,6 +190,7 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `src/engine.blood`, `src/session.blood` | run OpenVPN and make the adapters |
 | `src/match.blood`, `src/dns.blood` | find which app owns a connection, or asked for a site lookup |
 | `src/route.blood`, `src/packets.blood`, `src/relay.blood` | move chosen apps' traffic to their VPN |
+| `src/guard.blood` | the kill switch: Windows' own rules for when the app itself is gone |
 | `src/update.blood` | finds, checks and starts new versions |
 | `src/startup.blood` | starts the app without an administrator prompt: with Windows, or for a shortcut |
 | `src/remote.blood`, `src/shortcut.blood` | the pipe to `xnode.exe`, and desktop shortcuts |

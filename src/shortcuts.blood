@@ -53,18 +53,22 @@ fn State.run_for(mut s: State, exe: str, file: str, now: f64) -> str needs { Eng
     }
     let apps = graph.group_for(s.g, exe)
     if apps == 0 { return "profile" }
-    let .Some(p) = graph.index_of(s.g, graph.before(s.g, apps)) else { return "profile" }
     let .Some(c) = graph.index_of(s.g, graph.after(s.g, apps)) else { return "profile" }
     let buf = Vec.filled<u8>(1_048_576, 0)
-    if Engine.read(s.g.nodes[p].path, mut buf) == 0 { return "profile" } // moved or deleted
+    let one = graph.kind_of(s.g, graph.before(s.g, apps)) == .Some(.Profile)
+    for id in graph.way(s.g, apps) {
+        let .Some(p) = graph.index_of(s.g, id) else { return "profile" }
+        if Engine.read(s.g.nodes[p].path, mut buf) != 0 { continue }
+        return if one { "profile" } else { "error\nCan't read the file of ${graph.title(s.g.nodes[p])}. Choose it again in OpenXNode." } // moved or deleted
+    }
     let id = s.g.nodes[c].id
     let engine = s.apps_state(apps)
     if !s.g.nodes[c].on || engine == ERROR {
         if !s.g.nodes[c].on && !s.lent.contains(id) { s.lent.push(id) }
-        s.runs.retain { r => r.id / 1_000_000 != id } // forget failed tries
+        s.runs.retain { r => graph.connect_of(r.id) != id } // forget failed tries
         s.g.nodes[c].on = true
         s.note = ""
-    }
+    } else if has_failed(engine) { s.try_again(id) }
     s.guests.retain { g => !same(g.exe, exe) || g.opened }
     if !s.is_guest(exe) { s.guests.push(Guest { connect: id, exe: exe.clone(), last: now }) }
     "wait\nStarting"
@@ -85,9 +89,14 @@ fn State.look_for(mut s: State, exe: str, now: f64) -> str {
     let l = s.live[k]
     if l.engine == ON { return "on" }
     if !known { return "wait\nStarting" }
-    if l.engine == ERROR || l.engine == LOST { return "error\n${l.message}" }
-    let name: str = if graph.index_of(s.g, graph.before(s.g, apps)) is .Some(p) { graph.title(s.g.nodes[p]) } else { "" }
-    "wait\n${if l.message.is_empty() { "Starting" } else { l.message }}\n$name"
+    let doing = l
+    for one in graph.sessions_of(s.g, apps) { // any of the VPNs on the way can fail, and the first that isn't up is the one that is waited for
+        let .Some(i) = s.live_of(one) else { continue }
+        if s.live[i].engine == ERROR || has_failed(s.live[i].engine) { return "error\n${s.live[i].message}" }
+        if doing.id == id && s.live[i].engine != ON { doing = s.live[i] }
+    }
+    let name: str = if graph.index_of(s.g, graph.profile_of(doing.id)) is .Some(p) { graph.title(s.g.nodes[p]) } else { "" }
+    "wait\n${if doing.message.is_empty() { "Starting" } else { doing.message }}\n$name"
 }
 fn State.off_for(mut s: State, exe: str) -> str {
     if exe.is_empty() { s.disconnect_all(); return "ok" }
@@ -99,12 +108,14 @@ fn State.off_for(mut s: State, exe: str) -> str {
 fn State.status_text(s: State) -> str {
     let out: str = ""
     for n in s.g.nodes {
-        if n.kind != .Apps || n.apps.is_empty() { continue }
-        let .Some(p) = graph.index_of(s.g, graph.before(s.g, n.id)) else { continue }
-        if graph.after(s.g, n.id) == 0 || s.g.nodes[p].path.is_empty() { continue }
+        if n.kind != .Apps || graph.rows(n) == 0 { continue }
+        if graph.after(s.g, n.id) == 0 || !graph.way_is_ready(s.g, n.id) { continue }
+        let way: Vec<str> = []
+        for id in graph.way(s.g, n.id) { if graph.index_of(s.g, id) is .Some(p) { way.push(graph.title(s.g.nodes[p])) } }
         let names: Vec<str> = []
         for a in n.apps { names.push(graph.short_name(a)) }
-        out.push("${state_name(s.apps_state(n.id))}: ${std.text.join(names, ", ")} through ${graph.title(s.g.nodes[p])}\n")
+        let who = if !n.all { std.text.join(names, ", ") } else if names.is_empty() { "the whole PC" } else { "the whole PC except ${std.text.join(names, ", ")}" }
+        out.push("${state_name(s.apps_state(n.id))}: $who through ${std.text.join(way, ", then ")}\n")
     }
     if out.is_empty() { "No app has a VPN yet.\n" } else { out }
 }

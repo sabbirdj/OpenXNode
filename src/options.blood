@@ -2,6 +2,8 @@
 namespace openxnode.options
 
 pub struct Options {
+    /// The kill switch: apps stay offline if their VPN can't connect, or if this app ends without switching it off.
+    guard: bool = true
     /// Closing the window leaves the app and its VPNs running.
     tray: bool = true
     /// Turn on the VPNs that were on last time.
@@ -22,7 +24,7 @@ priv fn line(name: str, v: bool) -> str { if v { "$name=1\n" } else { "$name=0\n
 pub fn write(o: Options) -> str {
     let ids: Vec<str> = []
     for id in o.on { ids.push("$id") }
-    "${line("tray", o.tray)}${line("reconnect", o.reconnect)}${line("notify", o.notify)}${line("motion", o.motion)}${line("update", o.update)}${line("told", o.told)}${line("resume", o.resume)}on=${std.text.join(ids, " ")}\n"
+    "${line("guard", o.guard)}${line("tray", o.tray)}${line("reconnect", o.reconnect)}${line("notify", o.notify)}${line("motion", o.motion)}${line("update", o.update)}${line("told", o.told)}${line("resume", o.resume)}on=${std.text.join(ids, " ")}\n"
 }
 
 /// Anything missing or damaged keeps its usual value.
@@ -42,6 +44,7 @@ pub fn read(text: str) -> Options {
         }
         if value != "0" && value != "1" { continue }
         let v = value == "1"
+        if key == "guard" { o.guard = v }
         if key == "tray" { o.tray = v }
         if key == "reconnect" { o.reconnect = v }
         if key == "notify" { o.notify = v }

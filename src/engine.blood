@@ -40,13 +40,15 @@ fn find_session(id: u64) -> u64 needs { std.Unsafe } {
     MAX_VPNS
 }
 
-/// 0: started. 1: this VPN is still closing. 2: too many are running.
+/// Starts a VPN, or gives one that is running or has failed a new try without letting its apps out in between.
+/// `via`: the VPN that it goes through, or 0. 0: started. 1: this VPN is still closing. 2: too many are running.
 @export("at_start")
-pub fn at_start(id: u64, config: [u8], path: [u8], apps: [u8]) -> i32 {
+pub fn at_start(id: u64, via: u64, config: [u8], path: [u8], apps: [u8]) -> i32 {
     provide { std.Unsafe, Api, Net, Run } {
         ready()
         let slot = find_session(id)
-        if slot < MAX_VPNS && alive(slot) { return 1 }
+        let again = slot < MAX_VPNS && alive(slot)
+        if again { let state = r32(session(slot) + S_STATE); if state == ST_STOPPING || state == ST_ERROR || state == ST_OFF { return 1 } }
         for pass in 0..2u64 { // prefer a slot with no message left to show
             for i in 0..MAX_VPNS {
                 if slot == MAX_VPNS && !alive(i) && (pass == 1 || r32(session(i) + S_STATE) != ST_ERROR) { slot = i }
@@ -63,19 +65,27 @@ pub fn at_start(id: u64, config: [u8], path: [u8], apps: [u8]) -> i32 {
             free(m)
         }
         let s = session(slot)
-        if r64(s + S_THREAD) != 0 { let _ = Api.close_handle(r64(s + S_THREAD)); w64(s + S_THREAD, 0) }
-        if r64(s + S_ID) != id { w32(s + S_RETRY, 0) }
-        w64(s + S_ID, id)
-        if r64(s + S_STOP) == 0 { w64(s + S_STOP, Run.new_event(0, 1, 0, 0)) }
-        let _ = Run.reset_event(r64(s + S_STOP))
-        put_text(s + S_PATH, 2000, std.text.from_utf8_lossy(path))
         let copy = alloc(config.len() + 1)
         if copy == 0 { return 2 }
         let _ = Api.copy(copy, addr_of(config), config.len())
+        if !again {
+            if r64(s + S_THREAD) != 0 { let _ = Api.close_handle(r64(s + S_THREAD)); w64(s + S_THREAD, 0) }
+            if r64(s + S_ID) != id { w32(s + S_RETRY, 0) }
+            w64(s + S_ID, id)
+            if r64(s + S_STOP) == 0 { w64(s + S_STOP, Run.new_event(0, 1, 0, 0)) }
+            let _ = Run.reset_event(r64(s + S_STOP))
+        }
+        Api.lock(ENGINE_LOCK)
+        drop_config(slot)
+        put_text(s + S_PATH, 2000, std.text.from_utf8_lossy(path))
         w64(s + S_CONFIG, copy)
         w64(s + S_CONFIG_LEN, config.len())
+        w32(s + S_SWAP, if again { 1 } else { 0 })
+        Api.unlock(ENGINE_LOCK)
+        vpn_via(slot, via)
         vpn_apps(slot, std.text.from_utf8_lossy(apps))
         say(slot, ST_CONNECTING, "Starting")
+        if again { route_recheck(); let _ = Run.set_event(r64(s + S_STOP)); return 0 }
         w64(s + S_THREAD, Api.create_thread(0, 0, Run.session_main().raw(), slot, 0, 0))
         if r64(s + S_THREAD) != 0 { 0 } else { 2 }
     }
@@ -86,17 +96,27 @@ pub fn at_stop(id: u64) {
         ready()
         let slot = find_session(id)
         if slot == MAX_VPNS || !alive(slot) { return }
+        Api.lock(ENGINE_LOCK)
+        w32(session(slot) + S_SWAP, 0)
+        Api.unlock(ENGINE_LOCK)
         say(slot, ST_STOPPING, "Disconnecting")
         let _ = Run.set_event(r64(session(slot) + S_STOP))
     }
 }
-/// Called as the app closes: finishes undoing everything first.
+/// Called as the app closes: finishes undoing everything first. `hold`: a new version takes over in a moment, so the
+/// kill switch keeps blocking the apps of the VPNs that are on.
 @export("at_quit")
-pub fn at_quit() {
-    provide { std.Unsafe, Api, Run } {
+pub fn at_quit(hold: u32) {
+    provide { std.Unsafe, Api, Run, Wall } {
         ready()
-        for i in 0..MAX_VPNS { if alive(i) { let _ = Run.set_event(r64(session(i) + S_STOP)) } }
+        Api.lock(G_LOCK)
+        w32(G_HOLD, hold)
+        if hold != 0 { close_gate() } // Windows blocks them from here, before their VPNs stop
+        else if r32(G_LEFT) == 1 { w32(G_LEFT, 2) }
+        Api.unlock(G_LOCK)
+        for i in 0..MAX_VPNS { if alive(i) { w32(session(i) + S_SWAP, 0); let _ = Run.set_event(r64(session(i) + S_STOP)) } }
         for i in 0..MAX_VPNS { if r64(session(i) + S_THREAD) != 0 { let _ = Api.wait(r64(session(i) + S_THREAD), 60000) } }
+        guard_update()
     }
 }
 @export("at_set_apps")
@@ -129,7 +149,9 @@ pub fn at_message(id: u64, mut out: [u8]) -> u64 {
         if slot == MAX_VPNS { return 0 }
         Api.lock_shared(ENGINE_LOCK)
         let text = get_text(session(slot) + S_MESSAGE)
+        let on = r32(session(slot) + S_STATE) == ST_ON
         Api.unlock_shared(ENGINE_LOCK)
+        if on && guard_on() && r32(G_PROBLEM) != 0 { text.push(". The kill switch only works while OpenXNode is open (error ${r32(G_PROBLEM)})") }
         hand_over(text, mut out)
     }
 }
@@ -328,6 +350,7 @@ pub fn engine_boot_main(unused: u64) -> u32 {
     provide { std.Unsafe } { provide { Api, Com, Task, Run, Http } {
         if asked(" --once") { allow_shortcuts() }
         clean_adapters()
+        w32(CLEANING, 0)
         clean_update()
     } }
     0
@@ -346,7 +369,7 @@ fn is_administrator() -> bool needs { std.Unsafe, Api, Task } {
 /// 0: carry on. 1: leave, because an administrator copy is starting, one is already open, or the user said no.
 @export("at_boot")
 pub fn at_boot() -> u32 {
-    provide { std.Unsafe } { provide { Api, Task, Desk, Http, Log, Pipe } {
+    provide { std.Unsafe } { provide { Api, Task, Desk, Http, Log, Pipe, Wall } {
         ready()
         if asked("\" --pick") { show_picker(asked("\" --pick1")); return 1 }
         let tray = asked(" --tray")
@@ -377,8 +400,10 @@ pub fn at_boot() -> u32 {
         note_update(updated)
         start_remote()
         clean_log()
+        w64(W_SIGN_OUT, Wall.sign_out().raw())
+        w32(CLEANING, 1)
         let t = Api.create_thread(0, 0, Desk.boot_main().raw(), 0, 0, 0)
-        if t != 0 { let _ = Api.close_handle(t) }
+        if t != 0 { let _ = Api.close_handle(t) } else { w32(CLEANING, 0) }
         0
     } }
 }

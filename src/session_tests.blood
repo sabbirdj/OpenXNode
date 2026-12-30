@@ -14,6 +14,17 @@ test "the VPN's DNS server is found in what the server sends" {
     for bad in ["", "1.2.3", "1.2.3.256", "1.2.3.4.5", "a.b.c.d", "1..2.3"] { assert parse_ip(bad) == 0 }
 }
 
+test "an address that another VPN has already isn't used a second time" {
+    provide { std.Unsafe } { provide { Api, Net, Run, Log } {
+        ready()
+        w32(session(3) + S_ADDRESS, 0x0500080A)
+        let v = Vpn { slot: 4, dir: "", name: "", config: "" }
+        assert v.on_line(0, ">STATE:1,ASSIGN_IP,,10.8.0.6,,,,") && !v.taken && r32(session(4) + S_ADDRESS) == 0x0600080A
+        assert !v.on_line(0, ">STATE:2,ASSIGN_IP,,10.8.0.5,,,,") && v.taken && v.problem.contains("10.8.0.5")
+        for slot in [3u64, 4] { w32(session(slot) + S_ADDRESS, 0); w32(session(slot) + S_STATE, 0) }
+    } }
+}
+
 test "a log line counts as bad news only when it is" {
     assert bad_news("2026-12-28 12:00:00 Options error: Unrecognized option") == "Options error: Unrecognized option"
     assert bad_news("2026-12-28 12:00:00 WARNING: something failed") == ""

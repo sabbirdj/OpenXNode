@@ -34,3 +34,86 @@ test "a program never routes itself, and a chosen one is found" {
         vpn_apps(3, "")
     }
 }
+
+test "the whole PC goes to one VPN, except for the apps that have another or stay out" {
+    provide { std.Unsafe, Api, Net, Run } {
+        ready()
+        let _ = Api.fill(ROUTE, 0, 0x200000)
+        // A program to look for. It waits for something to be typed.
+        let inward = new_pipe(false)
+        let out = new_pipe(true)
+        let at = alloc(1024)
+        let _ = Api.system_folder(at, 500)
+        let cmd = "${text_at(at)}\\cmd.exe"
+        free(at)
+        let it = spawn(cmd, "\"$cmd\"", inward.0, out.1)
+        assert it.0 != 0
+
+        vpn_apps(3, "*")
+        assert vpn_of(it.1) == NO_VPN && whole_slot() == NO_VPN // not before that VPN is up
+        assert !whole_starts(2) && whole_starts(3) && !whole_starts(3)
+        assert vpn_of(it.1) == 3 && vpn_of(4) == 3 && vpn_of(0) == 3 && vpn_of(Api.my_pid()) == 3
+        vpn_pid(5, it.1) // an OpenVPN must reach its server
+        assert vpn_of(it.1) == NO_VPN && vpn_of(0) == 3
+        vpn_pid(5, 0)
+        vpn_apps(3, "C:\\x.exe\n*\n$cmd")
+        assert vpn_of(it.1) == NO_VPN && vpn_of(4) == 3
+        vpn_apps(1, cmd) // a VPN of its own comes first
+        assert vpn_of(it.1) == 1
+        vpn_apps(1, "")
+        vpn_apps(3, "*")
+        assert vpn_of(it.1) == 3
+
+        // Another VPN takes over without a gap, and the old one ending changes nothing.
+        vpn_apps(6, "*")
+        assert whole_slot() == 6
+        vpn_apps(3, "")
+        assert whole_slot() == 6 && vpn_of(it.1) == 6
+        vpn_apps(6, cmd)
+        assert whole_slot() == NO_VPN && vpn_of(it.1) == 6 && vpn_of(4) == NO_VPN
+        vpn_apps(6, "")
+        assert vpn_of(it.1) == NO_VPN
+
+        let _ = Run.terminate(it.0, 0)
+        for h in [it.0, inward.0, inward.1, out.0, out.1] { let _ = Api.close_handle(h) }
+    }
+}
+
+test "an OpenVPN goes out directly, or through the VPN that it is wired behind" {
+    provide { std.Unsafe, Api } {
+        ready()
+        let _ = Api.fill(ROUTE, 0, 0x200000)
+        let me = Api.my_pid()
+        w64(session(2) + S_ID, 77)
+        w64(session(4) + S_ID, 88)
+        vpn_pid(4, me)
+        assert vpn_of(me) == NO_VPN && way_out(4) == NO_VPN
+        vpn_via(4, 77)
+        assert vpn_of(me) == 2
+        vpn_via(2, 88) // that can't happen, but must not hang
+        assert Vpn { slot: 4, dir: "", name: "", config: "" }.around() == 16
+        vpn_via(2, 0)
+        assert Vpn { slot: 4, dir: "", name: "", config: "" }.around() == 1
+        w64(session(2) + S_ID, 0) // gone: then nothing of it may go out directly
+        assert vpn_of(me) == NOWHERE && r32(vpn(NOWHERE) + V_ADDRESS) == 0
+        vpn_apps(1, "*")
+        w32(WHOLE_ON, 1)
+        assert vpn_of(me) == NOWHERE && vpn_of(4) == 1
+        vpn_apps(1, "")
+        vpn_via(4, 0)
+        vpn_pid(4, 0)
+        w64(session(4) + S_ID, 0)
+    }
+}
+
+test "with the kill switch, the whole PC waits for its VPN from the start" {
+    provide { std.Unsafe, Api } {
+        ready()
+        w32(G_ON, 1)
+        vpn_apps(3, "*")
+        assert whole_slot() == 3
+        vpn_apps(3, "")
+        assert whole_slot() == NO_VPN
+        w32(G_ON, 0)
+    }
+}

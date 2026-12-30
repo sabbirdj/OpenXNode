@@ -110,7 +110,7 @@ test "lines from the last version become rows" {
     assert g.nodes.len() == 6 && g.wires.len() == 4
     assert g.nodes[1].name == "My VPN" && g.nodes[0].path == "C:\\a.ovpn" && g.nodes[1].apps[0] == "C:\\x.exe"
     assert g.nodes[4].name == "VPN 2" && g.nodes[3].path == "C:\\b.ovpn"
-    assert g.nodes[4].y > g.nodes[1].y + height(g.nodes[1])
+    assert g.nodes[4].y > g.nodes[1].y + height(g, g.nodes[1])
     assert read("profile=C:\\v.ovpn\napp=C:\\x.exe\n").nodes[1].name == "My VPN"
     assert read("").nodes.len() == 3
 }
@@ -126,7 +126,7 @@ test "tidying leaves no nodes on top of each other" {
         for j in 0..i {
             let a = g.nodes[i]
             let b = g.nodes[j]
-            assert a.x != b.x || a.y >= b.y + height(b) || b.y >= a.y + height(a)
+            assert a.x != b.x || a.y >= b.y + height(g, b) || b.y >= a.y + height(g, a)
         }
     }
 }
@@ -212,7 +212,7 @@ test "each dropped file gets a profile node of its own, and none covers another"
         for b in 0..a {
             let p = g.nodes[a]
             let q = g.nodes[b]
-            assert p.x >= q.x + W || q.x >= p.x + W || p.y >= q.y + height(q) || q.y >= p.y + height(p)
+            assert p.x >= q.x + W || q.x >= p.x + W || p.y >= q.y + height(g, q) || q.y >= p.y + height(g, p)
         }
     }
     assert write(read(write(g))) == write(g)
@@ -223,7 +223,7 @@ test "a file dropped in the open lands under the mouse" {
     let d = drop_files(mut g, ["C:\\v\\tokyo.ovpn"], 500.0, 400.0)
     let n = g.nodes[0]
     assert d.added == [n.id]
-    assert n.x < 500.0 && n.x + W > 500.0 && n.y < 400.0 && n.y + height(n) > 400.0
+    assert n.x < 500.0 && n.x + W > 500.0 && n.y < 400.0 && n.y + height(g, n) > 400.0
 }
 
 test "an empty profile node takes the file that is dropped on it" {
@@ -269,7 +269,7 @@ test "programs dropped elsewhere get a group of their own that covers nothing" {
     let g = Graph {}
     let _ = add_row(mut g, 0.0, 0.0)
     let d = drop_apps(mut g, ["C:\\opera.exe"], 100.0, 60.0) // on the profile
-    assert d.is_new && g.nodes.len() == 4 && g.nodes[3].name == "Opera" && g.nodes[3].y >= g.nodes[0].y + height(g.nodes[0])
+    assert d.is_new && g.nodes.len() == 4 && g.nodes[3].name == "Opera" && g.nodes[3].y >= g.nodes[0].y + height(g, g.nodes[0])
     let e = drop_apps(mut g, ["C:\\a.exe", "C:\\b.exe"], 100.0, 600.0)
     assert e.is_new && g.nodes[4].apps.len() == 2 && g.nodes[4].name == "Apps 3"
     let none = drop_apps(mut g, [], 900.0, 900.0)
@@ -293,4 +293,186 @@ test "a row is what only its own groups use" {
     assert join(mut g, two, 3)
     assert same(row_of(g, two), [5]) && same(row_of(g, 3), [1, 2, 3, 5]) && same(row_of(g, 6), [6])
     assert row_of(g, 99).is_empty()
+}
+
+test "a group can stand for the whole PC, and its apps then stay out" {
+    let g = two()
+    set_all(mut g, 2, true)
+    assert g.nodes[1].all && g.nodes[1].apps.is_empty() && g.nodes[1].name == "Whole PC" && rows(g.nodes[1]) == 1
+    g.nodes[2].on = true
+    let s = sessions(g, none()).0
+    assert s.len() == 1 && s[0].whole && lines(s[0]) == "*" && has_whole(lines(s[0]))
+    let d = drop_apps(mut g, ["C:\\bank.exe"], STEP_X + 100.0, 50.0)
+    assert d.group == 2 && group_for(g, "C:\\bank.exe") == 0 // not an app of that VPN
+    assert lines(sessions(g, none()).0[0]) == "*\nC:\\bank.exe"
+    let b = read(write(g))
+    assert b.nodes[1].all && !b.nodes[4].all && b.nodes[1].apps == ["C:\\bank.exe"] && write(b) == write(g)
+    // A group on the same VPN keeps its own apps, whichever comes first.
+    let _ = join(mut g, 1, 5)
+    let _ = join(mut g, 5, 3)
+    let one = sessions(g, none()).0
+    assert one.len() == 1 && lines(one[0]) == "C:\\w\\three.exe\n*\nC:\\bank.exe"
+    set_all(mut g, 2, false)
+    assert g.nodes[1].apps.is_empty() && g.nodes[1].name == "Apps"
+    assert !has_whole(lines(sessions(g, none()).0[0]))
+    set_all(mut g, 1, true)
+    assert !g.nodes[0].all // only a group can
+}
+
+test "the whole PC is on one VPN at a time, next to others for single apps" {
+    let g = two()
+    set_all(mut g, 2, true)
+    g.nodes[2].on = true
+    g.nodes[5].on = true
+    let both = sessions(g, none())
+    assert both.0.len() == 2 && both.1 is .None
+    set_all(mut g, 5, true)
+    let running: Vec<u64> = [session_id(6, 4)]
+    let r = sessions(g, running)
+    assert r.0.len() == 1 && r.0[0].id == session_id(6, 4)
+    let .Some(c) = r.1 else { fail std.NotFound {} }
+    assert c.app == "The whole PC"
+}
+
+test "an app for a shortcut never joins the group for the whole PC" {
+    let g = read("")
+    let whole = g.nodes[1].id
+    set_all(mut g, whole, true)
+    set_up(mut g, "C:\\opera.exe", "C:\\v.ovpn")
+    let apps = group_for(g, "C:\\opera.exe")
+    assert apps != 0 && apps != whole && g.nodes[1].apps.is_empty()
+}
+
+/// 1 and 2 Profile - 3 Hop - 4 Apps (one) - 5 Connect
+fn hopping() -> Graph {
+    let g = Graph {}
+    for path in ["C:\\a.ovpn", "C:\\b.ovpn"] { let id = add(mut g, .Profile, 0.0, 0.0); if index_of(g, id) is .Some(i) { g.nodes[i].path = path.clone() } }
+    let _ = add(mut g, .Hop, 300.0, 0.0)
+    let _ = add(mut g, .Apps, 600.0, 0.0)
+    let _ = add(mut g, .Connect, 900.0, 0.0)
+    g.nodes[3].name = "Work"
+    g.nodes[3].apps = ["C:\\one.exe"]
+    for w in [(1u64, 3u64), (2, 3), (3, 4), (4, 5)] { let _ = join(mut g, w.0, w.1) }
+    g.nodes[4].on = true
+    g
+}
+fn ids_of(all: Vec<Session>) -> Vec<u64> { let out: Vec<u64> = []; for s in all { out.push(s.id) }; out }
+
+test "a multi-hop node takes profiles in order, and gives them to groups of apps" {
+    let g = hopping()
+    assert g.wires.len() == 4 && hops(g, 3) == [1, 2] && way(g, 4) == [1, 2] && way_is_ready(g, 4)
+    assert can_join(g, 1, 4) && !can_join(g, 1, 5) && !can_join(g, 3, 5) && !can_join(g, 3, 1) && !can_join(g, 4, 3)
+    assert join(mut g, 1, 3) // the same one again goes to the end
+    assert hops(g, 3) == [2, 1] && g.wires.len() == 4
+    move_up(mut g, 3, 1)
+    assert hops(g, 3) == [1, 2]
+    move_up(mut g, 3, 0) // the first one can't go further, and there is no third
+    move_up(mut g, 3, 2)
+    assert hops(g, 3) == [1, 2] && way(g, 4) == [1, 2]
+    // A profile can feed a group as well, and a group has one way in.
+    let more = add(mut g, .Apps, 600.0, 300.0)
+    assert join(mut g, 1, more) && way(g, more) == [1] && hops(g, 3) == [1, 2]
+    assert join(mut g, 3, more) && way(g, more) == [1, 2]
+    assert index_of(g, 3) is .Some(i) && title(g.nodes[i]) == "Multi-hop"
+    let b = read(write(g))
+    assert write(b) == write(g) && b.nodes[2].kind == .Hop && hops(b, 3) == [1, 2]
+}
+
+test "the second VPN of a multi-hop goes through the first, and has the apps" {
+    let g = hopping()
+    let s = sessions(g, none()).0
+    let first = session_id(5, 1)
+    let last = hop_id(5, 3, 2)
+    assert ids_of(s) == [first, last] && s[0].via == 0 && s[1].via == first
+    assert s[0].apps.is_empty() && s[1].apps == ["C:\\one.exe"] && s[0].path == "C:\\a.ovpn" && s[1].path == "C:\\b.ovpn"
+    assert sessions_of(g, 4) == [first, last] && session_of(g, 4) == last
+    assert connect_of(last) == 5 && profile_of(last) == 2 && connect_of(first) == 5 && profile_of(first) == 1
+    let start: Vec<Step> = [.Start(first), .Start(last)] // in the order that they need each other
+    assert steps([], s, none()) == start
+    // A group that uses the first profile directly shares its VPN, whichever comes first on the canvas.
+    let more = add(mut g, .Apps, 600.0, 300.0)
+    g.nodes[5].apps = ["C:\\two.exe"]
+    let _ = join(mut g, 1, more)
+    let _ = join(mut g, more, 5)
+    let both = sessions(g, none()).0
+    assert ids_of(both) == [first, last] && both[0].apps == ["C:\\two.exe"] && both[1].apps == ["C:\\one.exe"]
+    // The whole PC can go that way too.
+    set_all(mut g, 4, true)
+    let whole = sessions(g, none()).0
+    assert ids_of(whole) == [first, last] && whole[1].whole && !whole[0].whole
+}
+
+test "a multi-hop with one profile is an ordinary VPN, and one with none or without a file waits" {
+    let g = hopping()
+    cut(mut g, Wire { from: 2, to: 3 })
+    assert ids_of(sessions(g, none()).0) == [session_id(5, 1)] && session_of(g, 4) == session_id(5, 1)
+    cut(mut g, Wire { from: 1, to: 3 })
+    assert sessions(g, none()).0.is_empty() && session_of(g, 4) == 0 && !way_is_ready(g, 4)
+    let _ = join(mut g, 1, 3)
+    let _ = join(mut g, 2, 3)
+    g.nodes[1].path = ""
+    assert sessions(g, none()).0.is_empty() && !way_is_ready(g, 4) && group_for(g, "C:\\one.exe") == 0
+}
+
+test "a VPN with another file or another way out starts over itself, so that its apps never get out" {
+    let g = hopping()
+    let third = add(mut g, .Profile, 0.0, 500.0)
+    g.nodes[5].path = "C:\\c.ovpn"
+    let _ = join(mut g, third, 3) // 1, 2, 3rd
+    let was = sessions(g, none()).0
+    let runs: Vec<Run> = []
+    for s in was { runs.push(Run { id: s.id, path: s.path.clone(), apps: lines(s), via: s.via }) }
+    let busy = ids_of(was)
+    assert was.len() == 3 && was[2].via == was[1].id && steps(runs, was, busy).is_empty()
+    g.nodes[5].path = "C:\\other.ovpn"
+    let again: Vec<Step> = [.Start(was[2].id)]
+    assert steps(runs, sessions(g, busy).0, busy) == again
+    g.nodes[5].path = "C:\\c.ovpn"
+    move_up(mut g, 3, 1) // 2, 1, 3rd: the last one stays the last, but goes through another
+    let now = sessions(g, busy).0
+    assert now.len() == 3 && now[2].id == was[2].id && now[2].via != was[2].via
+    let all = steps(runs, now, busy)
+    assert all.contains(.Start(was[2].id)) && !all.contains(.Stop(was[2].id))
+}
+
+test "a row with a multi-hop node, and tidying it" {
+    let g = hopping()
+    for id in [1u64, 2, 3, 4, 5] { assert same(row_of(g, id), [1, 2, 3, 4, 5]) }
+    let other = add_row(mut g, 0.0, 600.0) // 6 profile, 7 apps, 8 connect
+    assert join(mut g, 1, other) // the first profile feeds both rows now
+    assert same(row_of(g, 4), [2, 3, 4, 5]) && same(row_of(g, 3), [2, 3, 4, 5]) && same(row_of(g, other), [7, 8])
+    assert join(mut g, 3, other)
+    assert same(row_of(g, 4), [4, 5]) && same(row_of(g, 3), [1, 2, 3, 4, 5, 7, 8])
+    let lonely = add(mut g, .Hop, 0.0, 0.0)
+    assert same(row_of(g, lonely), [lonely])
+    let _ = join(mut g, 6, lonely)
+    tidy(mut g)
+    for i in 0..g.nodes.len() {
+        for j in 0..i {
+            let a = g.nodes[i]
+            let b = g.nodes[j]
+            assert a.x != b.x || a.y >= b.y + height(g, b) || b.y >= a.y + height(g, a)
+        }
+    }
+    if index_of(g, 3) is .Some(h) { assert g.nodes[h].x == STEP_X && g.nodes[3].x == STEP_X * 2.0 && g.nodes[4].x == STEP_X * 3.0 }
+}
+
+test "a shortcut fills in what a multi-hop still needs" {
+    let g = hopping()
+    g.nodes[1].path = ""
+    set_up(mut g, "C:\\one.exe", "C:\\new.ovpn")
+    assert g.nodes.len() == 5 && g.nodes[1].path == "C:\\new.ovpn" && group_for(g, "C:\\one.exe") == 4
+    let empty = hopping()
+    cut(mut empty, Wire { from: 1, to: 3 })
+    cut(mut empty, Wire { from: 2, to: 3 })
+    set_up(mut empty, "C:\\one.exe", "C:\\new.ovpn")
+    assert empty.nodes.len() == 6 && hops(empty, 3) == [6] && empty.nodes[5].path == "C:\\new.ovpn"
+}
+
+test "copies of several nodes are wired like the originals" {
+    let g = hopping()
+    let new = copy_nodes(mut g, [2, 3, 4, 99])
+    assert new == [6, 7, 8] && g.wires.len() == 6
+    assert hops(g, 7) == [6] && before(g, 8) == 7 && after(g, 8) == 0 // the wires to nodes that weren't copied stay out
+    assert hops(g, 3) == [1, 2] && g.nodes[7].name == "Work copy" && g.nodes[7].x == 630.0
 }

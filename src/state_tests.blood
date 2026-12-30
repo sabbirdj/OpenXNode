@@ -82,7 +82,7 @@ test "the settings panel opens, comes to rest and closes" {
     s.panel = .Some(Panel {})
     assert run(mut s, 0.05) == 2
     assert run(mut s, 2.0) == 0
-    assert s.knobs == [0.0, 1.0, 0.0, 1.0, 1.0, 1.0]
+    assert s.knobs == [1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0]
     s.opts.reconnect = true
     assert run(mut s, 0.05) == 2
     assert run(mut s, 2.0) == 0
@@ -107,7 +107,8 @@ test "an open panel covers the canvas and the bar" {
 test "a copy that Setup did not install can't start with Windows or update itself" {
     let s = sample()
     s.panel = .Some(Panel { shown: 1.0 })
-    for h in s.panel_hits() { assert h.act != .Set(0) && h.act != .Set(5) }
+    for h in s.panel_hits() { assert h.act != .Set(1) && h.act != .Set(6) }
+    assert s.can_set(0) // the kill switch is for every copy
 }
 
 test "in the smallest window every setting can still be reached" {
@@ -116,7 +117,7 @@ test "in the smallest window every setting can still be reached" {
     s.w = 460.0
     s.h = 340.0
     let seen: Vec<u64> = []
-    for scroll in [0.0f32, 40.0, 80.0, 110.0] {
+    for scroll in [0.0f32, 40.0, 80.0, 120.0, 160.0] {
         s.panel = .Some(Panel { shown: 1.0, scroll })
         for h in s.panel_hits() { if h.act is .Set(i) { if h.h > 30.0 && !seen.contains(i) { seen.push(i) } } }
         assert s.panel_hits().len() <= ROWS + 2
@@ -156,4 +157,228 @@ test "a node on its own has no row to delete" {
     s.sync()
     s.node_menu(id, 100.0, 100.0)
     if s.menu is .Some(m) { for i in m.items { assert i.pick != .AskRow } }
+}
+
+test "the bar says that the whole PC is on a VPN, and which apps are not" {
+    let s = sample()
+    graph.set_all(mut s.g, 2, true)
+    let id = graph.session_of(s.g, 2)
+    s.runs.push(graph.Run { id, path: "x", apps: "*" })
+    s.live.push(Live { id, engine: ON })
+    assert s.status().0 == "1 VPN is on, for the whole PC."
+    s.runs[0].apps = "C:\\a.exe\n*\nC:\\bank.exe\nC:\\game.exe"
+    assert s.status().0 == "1 VPN is on, for the whole PC except bank, game."
+    s.runs[0].apps = "C:\\a.exe"
+    assert s.status().0 == "1 VPN is on. All other apps use your normal internet."
+}
+
+test "it is noticed when an app loses its VPN, but not when the whole PC's takes it" {
+    let s = sample()
+    let a = graph.session_of(s.g, 2)
+    s.g.nodes[2].on = true
+    s.live.push(Live { id: a, engine: ON })
+    s.runs.push(graph.Run { id: a, path: "x", apps: "C:\\a.exe" })
+    let want: Vec<graph.Session> = []
+    assert s.now_exposed(a, want) == .Some("a")
+    want.push(graph.Session { id: 9, connect: 9, profile: 9, name: "", path: "y", apps: [], whole: true })
+    assert s.now_exposed(a, want) is .None
+    want[0].out = ["C:\\A.exe"]
+    assert s.now_exposed(a, want) == .Some("a")
+    s.runs[0].apps = "*\nC:\\b.exe"
+    assert s.now_exposed(a, want) is .None
+    want[0].whole = false
+    assert s.now_exposed(a, want) == .Some("This PC")
+}
+
+test "the whole PC's row turns it back into a group, and the others are apps" {
+    let s = sample()
+    let _ = run(mut s, 3.0)
+    graph.set_all(mut s.g, 2, true)
+    s.g.nodes[1].apps.push("C:\\bank.exe")
+    let x = s.g.nodes[1].x + graph.W - 23.0
+    for i in 0..2u64 { assert hit_at(s.node_hits(s.g.nodes[1]), x, s.g.nodes[1].y + graph.HEAD + (i.to_f32() + 0.5) * graph.ROW) == .Some(.RemoveApp(2, i)) }
+    assert s.keeps_out(2) && !s.keeps_out(5) && !s.keeps_out(99)
+    s.node_menu(2, 100.0, 100.0)
+    if s.menu is .Some(m) { for i in m.items { assert !i.label.starts_with("Desktop") } }
+}
+
+/// 1 and 2 Profile - 3 Hop - 4 Apps - 5 Connect
+fn hop_sample() -> State {
+    let g = graph.Graph {}
+    for path in ["C:\\tokyo.ovpn", "C:\\oslo.ovpn"] { let id = graph.add(mut g, .Profile, 0.0, id_y(g)); if graph.index_of(g, id) is .Some(i) { g.nodes[i].path = path.clone() } }
+    let _ = graph.add(mut g, .Hop, 306.0, 0.0)
+    let _ = graph.add(mut g, .Apps, 612.0, 0.0)
+    let _ = graph.add(mut g, .Connect, 918.0, 0.0)
+    g.nodes[3].apps = ["C:\\one.exe"]
+    for w in [(1u64, 3u64), (2, 3), (3, 4), (4, 5)] { let _ = graph.join(mut g, w.0, w.1) }
+    let s = State { g: move g }
+    s.sync()
+    s.fit()
+    let _ = run(mut s, 3.0)
+    s
+}
+fn id_y(g: graph.Graph) -> f32 { g.nodes.len().to_f32() * 160.0 }
+/// The middle of a node on the screen.
+fn middle(s: State, id: u64) -> (f32, f32) {
+    let .Some(i) = graph.index_of(s.g, id) else { return (0.0, 0.0) }
+    ((s.g.nodes[i].x + graph.W / 2.0) * s.z + s.x, (s.g.nodes[i].y + graph.height(s.g, s.g.nodes[i]) / 2.0) * s.z + s.y)
+}
+fn drag_box(mut s: State, x1: f32, y1: f32, x2: f32, y2: f32, adding: bool) {
+    let p = s.world(x1, y1)
+    s.start_box(p.0, p.1, adding)
+    s.last_x = x2
+    s.last_y = y2
+    s.box_select()
+    s.drag = .None
+}
+fn same_ids(a: Vec<u64>, b: Vec<u64>) -> bool { for x in b { if !a.contains(x) { return false } }; a.len() == b.len() }
+
+test "dragging over nodes selects them, in any direction" {
+    let s = sample() // two rows: 1 2 3 and 4 5 6
+    let _ = run(mut s, 3.0)
+    let a = middle(s, 1)
+    let b = middle(s, 2)
+    drag_box(mut s, a.0 - 5.0, a.1 - 5.0, b.0, b.1, false)
+    assert same_ids(s.chosen, [1, 2]) && s.selected != 0
+    drag_box(mut s, b.0, b.1, a.0, a.1, false) // from the bottom right
+    assert same_ids(s.chosen, [1, 2])
+    let c = middle(s, 6)
+    drag_box(mut s, c.0, c.1, c.0 + 3.0, c.1 + 3.0, true) // with Shift, the others stay
+    assert same_ids(s.chosen, [1, 2, 6])
+    drag_box(mut s, 2.0, 2.0, 4.0, 4.0, true)
+    assert same_ids(s.chosen, [1, 2, 6])
+    drag_box(mut s, 2.0, 2.0, s.w, s.h, false)
+    assert s.chosen.len() == 6
+    drag_box(mut s, 2.0, 2.0, 4.0, 4.0, false)
+    assert s.chosen.is_empty() && s.selected == 0
+}
+
+test "the rectangle grows with a canvas that moves under the mouse" {
+    let s = sample()
+    let _ = run(mut s, 3.0)
+    let a = middle(s, 2)
+    let p = s.world(a.0, a.1)
+    s.start_box(p.0, p.1, false)
+    s.last_x = a.0 + 2.0
+    s.last_y = a.1 + 2.0
+    s.box_select()
+    assert same_ids(s.chosen, [2])
+    s.to_y -= 260.0 // the wheel
+    let _ = run(mut s, 1.0)
+    assert same_ids(s.chosen, [2, 5])
+}
+
+test "nodes that are selected together move together, and leave the selection when they are deleted" {
+    let s = sample()
+    s.pick(1)
+    s.also(2)
+    assert same_ids(s.chosen, [1, 2]) && s.selected == 2
+    let x1 = s.g.nodes[0].x
+    let x2 = s.g.nodes[1].x
+    let x3 = s.g.nodes[2].x
+    s.drag_nodes(24.0, 12.0)
+    assert s.g.nodes[0].x == x1 + 24.0 && s.g.nodes[1].x == x2 + 24.0 && s.g.nodes[2].x == x3 && s.looks[0].x == x1 + 24.0
+    s.g.nodes[1].x = 306.0
+    s.g.nodes[0].x = 5.0
+    s.settle(1) // the one in the hand goes to the grid, and the other keeps its place beside it
+    assert s.g.nodes[0].x == 0.0 && s.g.nodes[1].x == 301.0
+    s.also(2)
+    assert same_ids(s.chosen, [1]) && s.selected == 1
+    s.pick_all()
+    assert s.chosen.len() == 6
+    graph.remove(mut s.g, 6)
+    s.sync()
+    assert s.chosen.len() == 5 && s.selected == 0
+    s.node_menu(3, 100.0, 100.0)
+    if s.menu is .Some(m) { assert m.items.len() == 3 && m.items[2].label == "Delete 5 nodes" && m.items[0].pick == .CopyAll }
+    s.menu = .None
+    s.pick(4)
+    s.node_menu(3, 100.0, 100.0) // one that isn't selected is on its own
+    assert same_ids(s.chosen, [3])
+    if s.menu is .Some(m) { assert m.items.len() > 3 }
+}
+
+test "a right click finds the node under any part of it" {
+    let s = sample()
+    let _ = run(mut s, 3.0)
+    let n = s.g.nodes[1]
+    assert s.node_at(n.x + 1.0, n.y + 1.0) == .Some(2) && s.node_at(n.x + graph.W - 2.0, n.y + graph.height(s.g, n) - 2.0) == .Some(2)
+    assert s.node_at(n.x - 2.0, n.y + 5.0) is .None
+    s.right_click(s.x + (n.x + 20.0) * s.z, s.y + (n.y + graph.height(s.g, n) - 20.0) * s.z) // on its button
+    if s.menu is .Some(m) { assert m.node == 2 }
+    s.right_click(3.0, 3.0)
+    if s.menu is .Some(m) { assert m.node == 0 && m.items[0].pick == .NewRow && m.items[2].label == "Multi-hop" }
+}
+
+test "the timer counts from when the VPN came up" {
+    assert clock_text(0) == "0:00" && clock_text(59) == "0:59" && clock_text(249) == "4:09" && clock_text(3849) == "1:04:09" && clock_text(360000) == "100:00:00"
+    let s = sample()
+    assert s.on_time(3, 500.0) == ""
+    s.live.push(Live { id: graph.session_of(s.g, 2), engine: ON, since: 251.5 })
+    assert s.on_time(3, 500.0) == "4:08" && s.on_time(6, 500.0) == ""
+    s.live[0].engine = RECONNECTING
+    assert s.on_time(3, 500.0) == ""
+    // Two VPNs on one Connect node: the one that has been on longest counts.
+    let _ = graph.join(mut s.g, 5, 3)
+    s.live[0].engine = ON
+    s.live.push(Live { id: graph.session_of(s.g, 5), engine: ON, since: 100.0 })
+    assert s.on_time(3, 500.0) == "6:40"
+}
+
+test "a VPN that failed can be tried again or switched off" {
+    let s = sample()
+    let _ = run(mut s, 3.0)
+    let id = graph.session_of(s.g, 2)
+    s.live.push(Live { id, engine: BLOCKED, message: "Wrong password. Its apps stay offline until you turn it off." })
+    let n = s.g.nodes[2]
+    let y = n.y + graph.height(s.g, n) - 25.0
+    assert hit_at(s.node_hits(n), n.x + 30.0, y) == .Some(.Again(3)) && hit_at(s.node_hits(n), n.x + graph.W - 30.0, y) == .Some(.Go(3))
+    assert s.connect_state(3) == BLOCKED && is_active(BLOCKED) && s.connect_detail(3, BLOCKED).starts_with("Wrong password")
+    assert s.status().0.starts_with("Wrong password") && s.can_choose(1) // another file may help
+    s.live[0].engine = LOST
+    assert hit_at(s.node_hits(n), n.x + 30.0, y) == .Some(.Again(3))
+    for e in [ON, CONNECTING, RECONNECTING, ERROR, OFF] {
+        s.live[0].engine = e
+        assert hit_at(s.node_hits(n), n.x + 30.0, y) == .Some(.Go(3)) && s.can_choose(1) == (e == ERROR || e == OFF)
+    }
+}
+
+test "a multi-hop shows where on the way it stands" {
+    let s = hop_sample()
+    let first = graph.session_id(5, 1)
+    let last = graph.hop_id(5, 3, 2)
+    s.runs.push(graph.Run { id: first, path: "", apps: "" })
+    s.runs.push(graph.Run { id: last, path: "", apps: "C:\\one.exe", via: first })
+    s.live.push(Live { id: first, engine: ON, bytes: 5_000_000, conns: 1, speed: 9000.0, message: "VPN address 10.0.0.2" })
+    s.live.push(Live { id: last, engine: CONNECTING, message: "Signing in" })
+    let wires = [graph.Wire { from: 1, to: 3 }, graph.Wire { from: 2, to: 3 }, graph.Wire { from: 3, to: 4 }, graph.Wire { from: 4, to: 5 }]
+    assert s.wire_state(wires[0]) == (ON, 9000.0) && s.wire_state(wires[1]).0 == CONNECTING && s.wire_state(wires[2]).0 == CONNECTING && s.wire_state(wires[3]).0 == CONNECTING
+    assert s.connect_state(5) == CONNECTING && s.connect_detail(5, CONNECTING) == "Signing in" && s.profile_state(1) == ON
+    s.live[1].engine = ON
+    s.live[1].bytes = 4_194_304
+    s.live[1].conns = 7
+    s.live[1].speed = 2048.0
+    assert s.connect_detail(5, ON) == "2 KB/s, 4.0 MB in all\n2 VPNs, 7 connections" // the outer VPN isn't counted twice
+    assert s.hop_state(3) == ON && s.wire_state(wires[3]) == (ON, 2048.0)
+    s.live[0].engine = BLOCKED // the first one is gone: so is everything behind it
+    s.live[0].message = "No answer. Its apps stay offline until you turn it off."
+    assert s.apps_state(4) == BLOCKED && s.connect_state(5) == BLOCKED && s.connect_detail(5, BLOCKED).starts_with("No answer")
+}
+
+test "the rows of a multi-hop can be moved up and unplugged" {
+    let s = hop_sample()
+    let n = s.g.nodes[2]
+    let y = n.y + graph.HEAD + graph.ROW + 15.0
+    assert hit_at(s.node_hits(n), n.x + graph.W - 51.0, y) == .Some(.HopUp(3, 1)) && hit_at(s.node_hits(n), n.x + graph.W - 23.0, y) == .Some(.Unhop(3, 1))
+    assert hit_at(s.node_hits(n), n.x + graph.W - 51.0, y - graph.ROW) == .Some(.Body(3)) // the first can't go further up
+}
+
+test "the bar warns when a VPN is on but something of it doesn't work" {
+    let s = sample()
+    let id = graph.session_of(s.g, 2)
+    s.runs.push(graph.Run { id, path: "x", apps: "C:\\a.exe" })
+    s.live.push(Live { id, engine: ON, message: "VPN address 10.8.0.2" })
+    assert s.status().1 == GREEN
+    s.live[0].message = "VPN address 10.8.0.2. Site lookups still use your normal connection"
+    assert s.status().0 == "Site lookups still use your normal connection." && s.status().1 == AMBER
 }

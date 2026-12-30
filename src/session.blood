@@ -10,6 +10,7 @@ const ST_RECONNECTING: u32 = 3
 const ST_ERROR: u32 = 4
 const ST_STOPPING: u32 = 5
 const ST_LOST: u32 = 6
+const ST_BLOCKED: u32 = 7 // it never connected, and the kill switch keeps its apps offline
 
 pub shareable extern service Net {
     fn startup(version: u16, data: u64) -> i32 = "WSAStartup"
@@ -66,6 +67,7 @@ pub shareable extern service Run {
 const ENGINE_LOCK: u64 = ENGINE       // messages, addresses and picked paths
 const ADAPTERS_LOCK: u64 = ENGINE + 8 // Windows sets up one network device at a time
 const VPN_JOB: u64 = ENGINE + 0x10
+const CLEANING: u64 = ENGINE + 0x18 // adapters that a crash left behind are being removed
 /// For each VPN: its number on the canvas, its state, and what its thread was given.
 const SESSIONS: u64 = ENGINE + 0x1000
 const SESSION_SIZE: u64 = 0x1000
@@ -78,6 +80,7 @@ const S_ADDRESS: u64 = 32
 const S_LOG: u64 = 40
 const S_CONFIG: u64 = 48
 const S_CONFIG_LEN: u64 = 56
+const S_SWAP: u64 = 64 // it was told to stop only to go on with the profile that is in S_CONFIG now
 const S_PROBLEM: u64 = 0x100 // the last one that OpenVPN has printed
 const S_MESSAGE: u64 = 0x300
 const S_PATH: u64 = 0x600
@@ -181,7 +184,9 @@ struct Vpn {
     cred: str = ""
     cred_used: bool = false
     was_on: bool = false
-    /// Why it ended.
+    /// The server gave this PC an address that another VPN has already.
+    taken: bool = false
+    /// Why it ended, or never began.
     problem: str = ""
 }
 
@@ -190,6 +195,7 @@ struct Vpn {
 fn Vpn.make_adapter(mut v: Vpn) -> bool needs { std.Unsafe, Api, Net, Run } {
     let tool = openvpn_tool("tapctl.exe")
     if tool.is_empty() { v.problem = "OpenVPN 2.7 is not installed. Get it from openvpn.net/community, then try again."; return false }
+    for _ in 0..150u64 { if r32(CLEANING) == 0 || stopping(v.slot, 100) { break } }
     v.adapter = "OpenXNode ${v.slot + 1}"
     // The tap-windows6 kind works with every profile; OpenVPN's faster kind refuses older ciphers.
     let args = "create --name \"${v.adapter}\" --hwid root\\tap0901"
@@ -337,6 +343,27 @@ pub fn session_log_main(slot: u64) -> u32 {
     0
 }
 
+/// How many other VPNs this one goes through.
+fn Vpn.around(v: Vpn) -> u32 needs { std.Unsafe } {
+    let n: u32 = 0
+    let at = way_out(v.slot)
+    while at >= 0 && at != NOWHERE && n < 16 { n += 1; at = way_out(at.to_u64()) }
+    n
+}
+/// Waits until the VPN that this one goes through is up. False if it can't be, or if there is no need any more.
+fn Vpn.wait_for_way_out(mut v: Vpn) -> bool needs { std.Unsafe, Api } {
+    loop {
+        if stopping(v.slot, 0) { return false }
+        let before = way_out(v.slot)
+        if before == NO_VPN { return true }
+        if before != NOWHERE { if r32(vpn(before) + V_ADDRESS) != 0 { return true } }
+        let state = if before == NOWHERE { ST_OFF } else { r32(session(before.to_u64()) + S_STATE) }
+        if state == ST_OFF || state == ST_ERROR { v.problem = "The VPN before this one didn't connect."; return false }
+        say(v.slot, ST_CONNECTING, "Waiting for the VPN before it")
+        let _ = stopping(v.slot, 200)
+    }
+}
+
 /// Starts OpenVPN. Gives its process, or 0, its number, and the thread that reads its log.
 fn Vpn.spawn_openvpn(mut v: Vpn, port: u16) -> (u64, u32, u64) needs { std.Unsafe, Api, Run } {
     let exe = openvpn_tool("openvpn.exe")
@@ -344,7 +371,10 @@ fn Vpn.spawn_openvpn(mut v: Vpn, port: u16) -> (u64, u32, u64) needs { std.Unsaf
     let slash = if v.dir.ends_with("\\") { "\\" } else { "" } // keeps "C:\" from escaping the quote
     // The profile comes in on stdin. Later options win over it: use this session's adapter, ignore the server's
     // routes and DNS, run no scripts, and add one low-priority route that only sockets on the VPN adapter will use.
-    let line = "\"$exe\" --cd \"${v.dir}$slash\" --config stdin --dev tun --dev-node \"${v.adapter}\" --disable-dco --ip-win32 netsh --route-nopull --pull-filter ignore redirect-gateway --pull-filter ignore block-outside-dns --pull-filter ignore ifconfig-ipv6 --pull-filter ignore route-ipv6 --route 0.0.0.0 0.0.0.0 vpn_gateway 9000 --script-security 1 --auth-retry none --verb 3 --management 127.0.0.1 $port --management-client --management-query-passwords"
+    // Every VPN that this one goes through adds to its packets, and they should still fit without being cut up.
+    let around = v.around()
+    let smaller = if around > 0 && !v.config.contains("mssfix") { " --mssfix ${1492 - around * 100} mtu" } else { "" }
+    let line = "\"$exe\" --cd \"${v.dir}$slash\" --config stdin --dev tun --dev-node \"${v.adapter}\" --disable-dco --ip-win32 netsh --route-nopull --pull-filter ignore redirect-gateway --pull-filter ignore block-outside-dns --pull-filter ignore ifconfig-ipv6 --pull-filter ignore route-ipv6 --route 0.0.0.0 0.0.0.0 vpn_gateway 9000 --script-security 1 --auth-retry none --verb 3 --management 127.0.0.1 $port --management-client --management-query-passwords$smaller"
     let inward = new_pipe(false)
     let out = new_pipe(true)
     let it: (u64, u32) = if inward.0 != 0 && out.0 != 0 { spawn(exe, line, inward.0, out.1) } else { (0, Api.get_last_error()) }
@@ -352,6 +382,7 @@ fn Vpn.spawn_openvpn(mut v: Vpn, port: u16) -> (u64, u32, u64) needs { std.Unsaf
     if out.1 != 0 { let _ = Api.close_handle(out.1) }
     let reader: u64 = 0
     if it.0 != 0 {
+        vpn_pid(v.slot, it.1) // before it learns where to connect to, so that its first packet goes the right way
         let s = session(v.slot)
         Api.lock(ENGINE_LOCK)
         put_text(s + S_PROBLEM, 399, "")
@@ -491,6 +522,8 @@ fn Vpn.connected(v: Vpn, address: u32) -> str needs { std.Unsafe, Api, Net } {
     ""
 }
 
+fn Vpn.has_whole(v: Vpn) -> bool needs { std.Unsafe } { whole_slot() == v.slot.to_i32() }
+
 /// One line from OpenVPN. Returns false when the session cannot go on.
 fn Vpn.on_line(mut v: Vpn, sock: u64, line: str) -> bool needs { std.Unsafe, Api, Net, Run, Log } {
     if line.starts_with("SUCCESS:") || line.starts_with("ERROR:") {
@@ -518,7 +551,8 @@ fn Vpn.on_line(mut v: Vpn, sock: u64, line: str) -> bool needs { std.Unsafe, Api
     let ip: str = if f.len() > 3 { f[3].clone() } else { "" }
     let address = parse_ip(ip)
     if address != 0 && (state == "ASSIGN_IP" || state == "CONNECTED") && address_taken(v.slot, address) {
-        v.problem = "This server gave the address $ip, which another line is using. Connect again to get a different one."
+        v.taken = true
+        v.problem = "This server keeps giving this PC the address $ip, which another of your VPNs already has. Choose another profile, or try again later."
         return false
     }
     if state == "CONNECTED" {
@@ -530,7 +564,7 @@ fn Vpn.on_line(mut v: Vpn, sock: u64, line: str) -> bool needs { std.Unsafe, Api
         say(v.slot, ST_ON, "VPN address $ip${if lookups_watched() { "" } else { ". Site lookups still use your normal connection" }}")
     } else if state == "RECONNECTING" || state == "EXITING" {
         route_set_vpn(v.slot, 0, 0)
-        if v.was_on && state == "RECONNECTING" { say(v.slot, ST_RECONNECTING, "Connection lost. Its apps are paused until it is back.") }
+        if v.was_on && state == "RECONNECTING" { say(v.slot, ST_RECONNECTING, "Connection lost. ${if v.has_whole() { "This PC's internet is" } else { "Its apps are" }} paused until it is back.") }
     } else if !v.was_on {
         let doing = match state { "WAIT" => "Waiting for the server", "AUTH" => "Signing in", "GET_CONFIG" => "Getting settings", "ASSIGN_IP" => "Setting up the adapter", "RESOLVE" => "Finding the server", "TCP_CONNECT" => "Reaching the server", _ => "" }
         if !doing.is_empty() { say(v.slot, ST_CONNECTING, doing) }
@@ -561,7 +595,6 @@ fn Vpn.run(mut v: Vpn) needs { std.Unsafe, Api, Net, Run, Log } {
     let port = std.u16.swap_bytes(r16(me + 2))
     let it = v.spawn_openvpn(port)
     if it.0 == 0 { return }
-    vpn_pid(v.slot, it.1)
 
     let sock = INVALID
     let end = Api.tick() + 20000
@@ -570,7 +603,7 @@ fn Vpn.run(mut v: Vpn) needs { std.Unsafe, Api, Net, Run, Log } {
         len = 16
         sock = Net.accept(door, me + 32, mut len)
         // Only this session's OpenVPN may control it.
-        if sock != INVALID && tcp_owner(2, std.u16.swap_bytes(r16(me + 34)), 0x0100007F, port) != it.1 { let _ = Net.close(sock); sock = INVALID }
+        if sock != INVALID && tcp_owner(2, 0x0100007F, std.u16.swap_bytes(r16(me + 34)), 0x0100007F, port) != it.1 { let _ = Net.close(sock); sock = INVALID }
     }
     if sock != INVALID {
         let chunk = alloc(2048)
@@ -592,7 +625,8 @@ fn Vpn.run(mut v: Vpn) needs { std.Unsafe, Api, Net, Run, Log } {
         free(chunk)
         route_set_vpn(v.slot, 0, 0)
         v.forget_queue()
-        v.tell(sock, "signal SIGTERM\n")
+        // Many profiles tell the server when they end. It would then give the same address to the next try.
+        if v.taken { let _ = Run.terminate(it.0, 1) } else { v.tell(sock, "signal SIGTERM\n") }
         v.forget_queue()
     }
     if Api.wait(it.0, 6000) == TIMED_OUT { let _ = Run.terminate(it.0, 1); let _ = Api.wait(it.0, 3000) }
@@ -609,42 +643,89 @@ fn Vpn.run(mut v: Vpn) needs { std.Unsafe, Api, Net, Run, Log } {
     if sock != INVALID { let _ = Net.close(sock) }
 }
 
+/// Takes the profile that `at_start` left for this VPN's thread.
+fn take_profile(slot: u64) -> Vpn needs { std.Unsafe, Api, Run } {
+    let s = session(slot)
+    Api.lock(ENGINE_LOCK)
+    if r32(s + S_SWAP) != 0 { w32(s + S_SWAP, 0); let _ = Run.reset_event(r64(s + S_STOP)) }
+    let path = get_text(s + S_PATH)
+    let config: Vec<u8> = []
+    if r64(s + S_CONFIG) != 0 { for i in 0..r64(s + S_CONFIG_LEN) { config.push(r8(r64(s + S_CONFIG) + i)) } }
+    drop_config(slot)
+    Api.unlock(ENGINE_LOCK)
+    let cut = path.rfind("\\") ?? 0
+    let v = Vpn {
+        slot
+        dir: if cut == 2 { path[0..3].clone() } else { path[0..cut].clone() } // keep the slash in "C:\"
+        name: path[cut + 1..].clone()
+        config: std.text.from_utf8_lossy(config.view_of())
+    }
+    config.truncate_zeroize(0)
+    v
+}
+/// It may hold keys. With ENGINE_LOCK held.
+fn drop_config(slot: u64) needs { std.Unsafe, Api } {
+    let s = session(slot)
+    if r64(s + S_CONFIG) == 0 { return }
+    let _ = Api.fill(r64(s + S_CONFIG), 0, r64(s + S_CONFIG_LEN))
+    free(r64(s + S_CONFIG))
+    w64(s + S_CONFIG, 0)
+}
+fn swapped(slot: u64) -> bool needs { std.Unsafe, Api } {
+    Api.lock(ENGINE_LOCK)
+    let yes = r32(session(slot) + S_SWAP) != 0
+    Api.unlock(ENGINE_LOCK)
+    yes
+}
+/// One try, until OpenVPN ends. `joined`: whether this VPN has its place at the traffic driver, which it keeps for the
+/// next try: its apps are blocked from here until the VPN is up.
+fn Vpn.attempt(mut v: Vpn, mut joined: bool) needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    if !joined {
+        v.problem = route_join(v.slot)
+        joined = v.problem.is_empty()
+        w32(G_SHUT, if joined { 0 } else { 1 })
+        guard_changed()
+        if !joined { return }
+        route_recheck()
+    }
+    say(v.slot, ST_CONNECTING, "Making an adapter")
+    if v.make_adapter() && v.wait_for_way_out() { v.run() }
+    v.drop_adapter()
+    Api.lock(ENGINE_LOCK)
+    w32(session(v.slot) + S_ADDRESS, 0)
+    Api.unlock(ENGINE_LOCK)
+}
+
 @c_fn("session_main")
 pub fn session_main(slot: u64) -> u32 {
     provide { std.Unsafe } { provide { Api, Net, Run, Log, Divert, Setup } {
-        let s = session(slot)
-        let path = get_text(s + S_PATH)
-        let config: Vec<u8> = []
-        for i in 0..r64(s + S_CONFIG_LEN) { config.push(r8(r64(s + S_CONFIG) + i)) }
-        let _ = Api.fill(r64(s + S_CONFIG), 0, r64(s + S_CONFIG_LEN)) // it may hold keys
-        free(r64(s + S_CONFIG))
-        w64(s + S_CONFIG, 0)
-        let cut = path.rfind("\\") ?? 0
-        let v = Vpn {
-            slot
-            dir: if cut == 2 { path[0..3].clone() } else { path[0..cut].clone() } // keep the slash in "C:\"
-            name: path[cut + 1..].clone()
-            config: std.text.from_utf8_lossy(config.view_of())
-        }
-        v.problem = route_join(slot)
-        if v.problem.is_empty() { // its apps are blocked from here until the VPN is up
-            say(slot, ST_CONNECTING, "Making an adapter")
-            if v.make_adapter() && !stopping(slot, 0) { v.run() }
-            Api.lock(ENGINE_LOCK)
-            w32(s + S_ADDRESS, 0)
-            Api.unlock(ENGINE_LOCK)
-            if v.was_on && !stopping(slot, 0) { // keep its apps blocked rather than letting them slip onto the normal connection
-                say(slot, ST_LOST, "${v.problem} Its apps stay blocked until you turn it off.")
+        let joined = false
+        let v = take_profile(slot)
+        let lost = false // it was connected once
+        let tries: u64 = 0
+        loop {
+            v.attempt(mut joined)
+            if v.was_on { lost = true; tries = 0 }
+            if v.taken && tries < 5 && !stopping(slot, 0) { // the server still has that address in use, so it gives another
+                tries += 1
+                v.taken = false
+                v.was_on = false
+                v.problem = ""
+                continue
+            }
+            std.text.zeroize(mut v.config)
+            if !stopping(slot, 0) && (lost || guard_on()) { // rather than letting its apps slip onto the normal connection
+                say(slot, if lost { ST_LOST } else { ST_BLOCKED }, "${v.problem} ${if v.has_whole() { "This PC stays offline until you turn the VPN off." } else { "Its apps stay offline until you turn it off." }}")
                 let _ = stopping(slot, INFINITE)
             }
-            vpn_apps(slot, "")
-            route_leave(slot)
-            v.drop_adapter()
+            if !swapped(slot) { break }
+            v = take_profile(slot)
+            lost = false
+            tries = 0
         }
         vpn_apps(slot, "")
+        if joined { route_leave(slot) }
         forget_table()
-        std.text.zeroize(mut v.config)
-        config.truncate_zeroize(0)
         if stopping(slot, 0) { say(slot, ST_OFF, "") } else { say(slot, ST_ERROR, v.problem) }
     } }
     0

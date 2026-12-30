@@ -1,0 +1,359 @@
+/// The kill switch. Apps stay offline when their VPN fails, and also when this program itself does.
+///
+/// packets.blood stops whatever must not get out, but only while this program runs. So Windows' own filter engine
+/// gets rules as well: one for each app, which blocks it, and above them one that lets everything through. That one
+/// belongs to this process, so Windows takes it away the moment the process is gone, however that happens. From then
+/// on the others count, until OpenXNode opens again or is removed, or Windows restarts.
+namespace openxnode.win
+
+pub shareable extern service Wall {
+    fn open(server: u64, sign_in: u32, who: u64, session: u64, mut engine: u64) -> u32 = "FwpmEngineOpen0"
+    fn close(engine: u64) -> u32 = "FwpmEngineClose0"
+    fn begin(engine: u64, flags: u32) -> u32 = "FwpmTransactionBegin0"
+    fn commit(engine: u64) -> u32 = "FwpmTransactionCommit0"
+    fn undo(engine: u64) -> u32 = "FwpmTransactionAbort0"
+    fn add_group(engine: u64, group: u64, security: u64) -> u32 = "FwpmSubLayerAdd0"
+    fn drop_group(engine: u64, key: Guid) -> u32 = "FwpmSubLayerDeleteByKey0"
+    fn add_rule(engine: u64, rule: u64, security: u64, number: u64) -> u32 = "FwpmFilterAdd0"
+    fn drop_rule(engine: u64, key: Guid) -> u32 = "FwpmFilterDeleteByKey0"
+    fn get_rule(engine: u64, key: Guid, mut rule: u64) -> u32 = "FwpmFilterGetByKey0"
+    fn app_id(@ptr path: [u16], mut id: u64) -> u32 = "FwpmGetAppIdFromFileName0"
+    fn free(mut at: u64) = "FwpmFreeMemory0"
+    @c_symbol("guard_main") fn guard_main() -> std.ffi.CFn<u64>
+    @c_symbol("guard_sign_out") fn sign_out() -> std.ffi.CFn<u64>
+}
+
+// Windows' names for the moments and the conditions of a rule: an app connects, over IPv4 or IPv6.
+const CONNECT_4: Guid = Guid { a: 0xC38D57D1, b: 0x05A7, c: 0x4C33, d: [0x90, 0x4F, 0x7F, 0xBC, 0xEE, 0xE6, 0x0E, 0x82] }
+const CONNECT_6: Guid = Guid { a: 0x4A72393B, b: 0x319F, c: 0x44BC, d: [0x84, 0xC3, 0xBA, 0x54, 0xDC, 0xB3, 0xB6, 0xB4] }
+const IF_APP: Guid = Guid { a: 0xD78E1E87, b: 0x8644, c: 0x4EA5, d: [0x94, 0x37, 0xD8, 0x09, 0xEC, 0xEF, 0xC9, 0x71] }
+const IF_ADDRESS: Guid = Guid { a: 0xB235AE9A, b: 0x1D64, c: 0x49B8, d: [0xA4, 0x4C, 0x5F, 0xF3, 0xD9, 0x09, 0x50, 0x45] }
+const IF_PORT: Guid = Guid { a: 0xC35A604D, b: 0xD22B, c: 0x4E1A, d: [0x91, 0xB4, 0x68, 0xF6, 0x74, 0xEE, 0x67, 0x4B] }
+const IF_PROTOCOL: Guid = Guid { a: 0x3971EF2B, b: 0x623E, c: 0x4F9A, d: [0x8C, 0xB1, 0x6E, 0x79, 0xB8, 0x06, 0xB9, 0xA7] }
+const IF_FLAGS: Guid = Guid { a: 0x632CE23B, b: 0x5167, c: 0x435C, d: [0x86, 0xD7, 0xE9, 0x03, 0x68, 0x4A, 0xA8, 0x0C] }
+
+/// Our group of rules, and the rules in it by their number. A later run finds them by these.
+const RULE_GROUP: Guid = Guid { a: 0x6B1F3D52, b: 0x0C7E, c: 0x4E0B, d: [0xA1, 0x55, 0x2F, 0x61, 0x90, 0xC4, 0x58, 0x4E] }
+fn rule_key(n: u32) -> Guid { Guid { a: 0x6B200000 + n, b: 0x0C7E, c: 0x4E0B, d: [0xA1, 0x55, 0x2F, 0x61, 0x90, 0xC4, 0x58, 0x4E] } }
+const MOST_RULES: u32 = 400
+
+// What is where in this file's part of the shared memory.
+const GUARD: u64 = MATCH + 0x8000
+const G_LOCK: u64 = GUARD
+const G_CHANGED: u64 = GUARD + 0x08 // the event that wakes the thread
+const G_STAYING: u64 = GUARD + 0x10 // the engine, for the rules that outlive this process
+const G_GATE: u64 = GUARD + 0x18    // and for the one that doesn't, which lets everything through
+const G_HAVE: u64 = GUARD + 0x20    // a mark of what the rules say now. 0: there are none
+const G_RULES: u64 = GUARD + 0x28
+const G_ON: u64 = GUARD + 0x2C
+const G_HOLD: u64 = GUARD + 0x30 // leave the rules as they are: a new version is about to take over
+const G_LEFT: u64 = GUARD + 0x34 // an earlier run left rules. 1: they still count. 2: they may go
+const G_SHUT: u64 = GUARD + 0x38 // the traffic driver couldn't start, so the rules have to do the blocking
+const G_PROBLEM: u64 = GUARD + 0x3C
+const G_NAME: u64 = GUARD + 0x40
+/// Programs that go with a chosen app: the VPN plus 1, and the address of the path.
+const HELPERS: u64 = GUARD + 0x100
+const MOST_HELPERS: u64 = 128
+
+pub fn guard_on() -> bool needs { std.Unsafe } { r32(G_ON) != 0 }
+/// Has the rules brought up to date, on a thread of their own: Windows takes a few milliseconds for them.
+fn guard_changed() needs { std.Unsafe, Api } { if r64(G_CHANGED) != 0 { let _ = Api.signal(r64(G_CHANGED)) } }
+
+// ---- what the rules have to say ----
+
+/// Remembers a program that goes with a chosen app but has another path. With MATCH_LOCK held.
+fn note_helper(slot: u64, path: u64) needs { std.Unsafe, Api } {
+    let set = SETS + slot * SET_SIZE
+    for i in 0..r64(set) { if Api.same_text(r64(set + 8 + i * 8), -1, path, -1, 1) == 2 { return } }
+    let place: u64 = 0
+    for i in 0..MOST_HELPERS {
+        let h = HELPERS + i * 16
+        if r64(h) == 0 { if place == 0 { place = h }; continue }
+        if r64(h) == slot + 1 && Api.same_text(r64(h + 8), -1, path, -1, 1) == 2 { return }
+    }
+    let n = (wide_len(path) + 1) * 2
+    let copy = if place != 0 { alloc(n) } else { 0 }
+    if copy == 0 { return }
+    let _ = Api.copy(copy, path, n)
+    w64(place + 8, copy)
+    w64(place, slot + 1)
+    guard_changed()
+}
+/// With MATCH_LOCK held.
+fn forget_helpers(slot: u64) needs { std.Unsafe, Api } {
+    for i in 0..MOST_HELPERS {
+        let h = HELPERS + i * 16
+        if r64(h) == slot + 1 { free(r64(h + 8)); w64(h, 0) }
+    }
+}
+/// A line for each rule: "*" for the whole PC, "+" with an app that is blocked, "-" with one that never is.
+fn wanted_rules() -> str needs { std.Unsafe, Api } {
+    let out: str = ""
+    Api.lock(MATCH_LOCK)
+    let whole = r32(WHOLE_ON) != 0
+    if whole { out.push("*\n") }
+    for s in 0..MAX_VPNS {
+        let set = SETS + s * SET_SIZE
+        for i in 0..r64(set) { out.push("+${text_at(r64(set + 8 + i * 8))}\n") }
+    }
+    for i in 0..MOST_HELPERS { let h = HELPERS + i * 16; if r64(h) != 0 { out.push("+${text_at(r64(h + 8))}\n") } }
+    let kept_out = SETS + OUT * SET_SIZE
+    if whole { for i in 0..r64(kept_out) { out.push("-${text_at(r64(kept_out + 8 + i * 8))}\n") } }
+    Api.unlock(MATCH_LOCK)
+    out
+}
+
+// ---- writing a rule down for Windows ----
+
+// A rule: 0 its key, 16 its name, 64 the moment, 80 the group, 96 the weight (kind, then value at 104), 112 how many
+// conditions, 120 where they are, 128 what to do. A condition: 0 what, 16 how to compare, 24 the kind of value, 32 it.
+const RULE_SIZE: u64 = 200
+const CONDITION: u64 = 40
+const A_BYTE: u32 = 1
+const A_SHORT: u32 = 2
+const A_NUMBER: u32 = 3
+const A_BLOB: u32 = 12
+const A_NET_4: u32 = 0x100
+const A_NET_6: u32 = 0x101
+
+fn put_guid(at: u64, g: Guid) needs { std.Unsafe } {
+    w32(at, g.a)
+    w16(at + 4, g.b)
+    w16(at + 6, g.c)
+    for i in 0..8u64 { w8(at + 8 + i, g.d[i]) }
+}
+/// Starts a rule at `m`, which has 1 KB. Of two that fit, the one with the higher weight counts; 15 is the most.
+fn new_rule(m: u64, v6: bool, weight: u64, allow: bool) needs { std.Unsafe, Api } {
+    let _ = Api.fill(m, 0, 1024)
+    w64(m + 16, G_NAME)
+    put_guid(m + 64, if v6 { CONNECT_6 } else { CONNECT_4 })
+    put_guid(m + 80, RULE_GROUP)
+    w32(m + 96, A_BYTE)
+    w64(m + 104, weight)
+    w32(m + 128, if allow { 0x1002 } else { 0x1001 })
+}
+/// Conditions about the same thing mean "any of these"; about different things, "all of these".
+fn only_if(m: u64, what: Guid, how: u32, kind: u32, value: u64) needs { std.Unsafe } {
+    let n = r32(m + 112).to_u64()
+    let c = m + RULE_SIZE + n * CONDITION
+    put_guid(c, what)
+    w32(c + 16, how)
+    w32(c + 24, kind)
+    w64(c + 32, value)
+    w32(m + 112, n.to_u32() + 1)
+    w64(m + 120, m + RULE_SIZE)
+}
+/// This PC's own network: printers, the router, other PCs.
+fn if_near(m: u64, v6: bool) needs { std.Unsafe } {
+    let at = m + 640
+    if v6 {
+        for net in [(0xFE80u16, 10u8), (0xFF00, 8), (0xFC00, 7)] {
+            w8(at, (net.0 >> 8).to_u8())
+            w8(at + 1, (net.0 & 0xFF).to_u8())
+            w8(at + 16, net.1)
+            only_if(m, IF_ADDRESS, 0, A_NET_6, at)
+            at += 24
+        }
+        return
+    }
+    for net in [(0x0A000000u32, 0xFF000000u32), (0xAC100000, 0xFFF00000), (0xC0A80000, 0xFFFF0000), (0xA9FE0000, 0xFFFF0000), (0xE0000000, 0xF0000000), (0xFFFFFFFF, 0xFFFFFFFF)] {
+        w32(at, net.0)
+        w32(at + 4, net.1)
+        only_if(m, IF_ADDRESS, 0, A_NET_4, at)
+        at += 8
+    }
+}
+fn add_numbered(e: u64, m: u64, mut n: u32) -> u32 needs { std.Unsafe, Wall } {
+    if n >= MOST_RULES { return 0 }
+    put_guid(m, rule_key(n))
+    n += 1
+    Wall.add_rule(e, m, 0, 0)
+}
+/// Adds the rules that stay. Gives how many there are, and Windows' error or 0.
+fn add_rules(e: u64, lines: str) -> (u32, u32) needs { std.Unsafe, Api, Wall } {
+    let m = alloc(1024)
+    defer free(m)
+    let n: u32 = 0
+    let error: u32 = 0
+    let whole = lines.starts_with("*")
+    let some_out = lines.contains("\n-")
+    for v6 in [false, true] {
+        new_rule(m, v6, 10, true)
+        only_if(m, IF_FLAGS, 6, A_NUMBER, 1) // to this PC itself
+        error = error | add_numbered(e, m, mut n)
+        new_rule(m, v6, 10, true)
+        if_near(m, v6)
+        error = error | add_numbered(e, m, mut n)
+        if !whole { continue }
+        new_rule(m, v6, 10, true) // getting an address from the router
+        only_if(m, IF_PROTOCOL, 0, A_BYTE, 17)
+        only_if(m, IF_PORT, 0, A_SHORT, if v6 { 547 } else { 67 })
+        error = error | add_numbered(e, m, mut n)
+        if !some_out { // looking up sites is no use to anyone then, and the router would see the names
+            new_rule(m, v6, 12, false)
+            only_if(m, IF_PORT, 0, A_SHORT, 53)
+            error = error | add_numbered(e, m, mut n)
+        }
+        new_rule(m, v6, 5, false)
+        error = error | add_numbered(e, m, mut n)
+    }
+    for line in lines.split("\n") {
+        if line.len() < 2 || error != 0 { continue }
+        let never = line.starts_with("-")
+        let id: u64 = 0
+        if Wall.app_id(wide(line[1..].clone()), mut id) != 0 { continue } // the program isn't there any more
+        for v6 in [false, true] {
+            new_rule(m, v6, if never { 8 } else { 9 }, never)
+            only_if(m, IF_APP, 0, A_BLOB, id)
+            error = error | add_numbered(e, m, mut n)
+        }
+        Wall.free(mut id)
+    }
+    (n, error)
+}
+
+// ---- keeping the rules in step ----
+
+fn name_rules() needs { std.Unsafe } {
+    let name = "OpenXNode kill switch"
+    for i in 0..name.len() { w16(G_NAME + i * 2, name.byte(i).to_u16()) }
+}
+/// Opens the engine and makes our group, unless that is done. Gives Windows' error, or 0.
+fn open_wall() -> u32 needs { std.Unsafe, Api, Wall } {
+    if r64(G_STAYING) != 0 { return 0 }
+    name_rules()
+    let e: u64 = 0
+    let error = Wall.open(0, 10, 0, 0, mut e)
+    if error != 0 { return error }
+    let m = alloc(72)
+    put_guid(m, RULE_GROUP)
+    w64(m + 16, G_NAME)
+    w16(m + 64, 0xFFF0)
+    error = Wall.add_group(e, m, 0)
+    free(m)
+    if error != 0 && error != 0x80320009 { let _ = Wall.close(e); return error } // that one means it is there already
+    w64(G_STAYING, e)
+    0
+}
+/// Lets everything through for as long as this process lives.
+fn open_gate() -> u32 needs { std.Unsafe, Api, Wall } {
+    if r64(G_GATE) != 0 { return 0 }
+    let m = alloc(1024)
+    defer free(m)
+    w64(m + 16, G_NAME)
+    w32(m + 32, 1) // what is made with this goes away with it
+    let e: u64 = 0
+    let error = Wall.open(0, 10, 0, m, mut e)
+    if error != 0 { return error }
+    for v6 in [false, true] {
+        new_rule(m, v6, 15, true)
+        if error == 0 { error = Wall.add_rule(e, m, 0, 0) }
+    }
+    if error != 0 { let _ = Wall.close(e); return error }
+    w64(G_GATE, e)
+    0
+}
+fn close_gate() needs { std.Unsafe, Wall } {
+    if r64(G_GATE) != 0 { let _ = Wall.close(r64(G_GATE)); w64(G_GATE, 0) }
+}
+/// Swaps the rules for new ones, all at once. No lines: takes them away.
+fn swap_rules(lines: str) -> u32 needs { std.Unsafe, Api, Wall } {
+    let e = r64(G_STAYING)
+    let error = Wall.begin(e, 0)
+    if error != 0 { return error }
+    let old = if r32(G_LEFT) != 0 { MOST_RULES } else { r32(G_RULES) }
+    for i in 0..old { let _ = Wall.drop_rule(e, rule_key(i)) }
+    let new: (u32, u32) = if lines.is_empty() { (0, 0) } else { add_rules(e, lines) }
+    error = new.1
+    if error == 0 { error = Wall.commit(e) }
+    if error != 0 { let _ = Wall.undo(e); return error }
+    w32(G_RULES, new.0)
+    w32(G_LEFT, 0)
+    0
+}
+fn guard_update() needs { std.Unsafe, Api, Wall } {
+    Api.lock(G_LOCK)
+    defer Api.unlock(G_LOCK)
+    if r32(G_HOLD) != 0 || r32(G_LEFT) == 1 { return }
+    let lines: str = if guard_on() { wanted_rules() } else { "" }
+    if lines.is_empty() {
+        if r64(G_HAVE) != 0 || r32(G_LEFT) != 0 {
+            if open_wall() == 0 { let _ = swap_rules("") }
+            close_gate()
+            if r64(G_STAYING) != 0 {
+                let _ = Wall.drop_group(r64(G_STAYING), RULE_GROUP)
+                let _ = Wall.close(r64(G_STAYING))
+                w64(G_STAYING, 0)
+            }
+            w64(G_HAVE, 0)
+        }
+        w32(G_PROBLEM, 0)
+        return
+    }
+    let text = std.bytes.of_str(lines)
+    let mark = fingerprint(text.view_of())
+    let shut = r32(G_SHUT) != 0
+    let error = open_wall()
+    if error == 0 && !shut { error = open_gate() } // first, or the rules would block apps whose VPN is fine
+    if error == 0 && (mark != r64(G_HAVE) || r32(G_LEFT) != 0) {
+        error = swap_rules(lines)
+        if error == 0 { w64(G_HAVE, mark) }
+    }
+    if shut { close_gate() }
+    w32(G_PROBLEM, error)
+}
+@c_fn("guard_main")
+pub fn guard_main(unused: u64) -> u32 {
+    provide { std.Unsafe, Api, Wall } { while Api.wait(r64(G_CHANGED), INFINITE) == 0 { guard_update() } }
+    0
+}
+/// Windows calls this as the user signs out: whoever signs in next must not find their apps blocked.
+@c_fn("guard_sign_out")
+pub fn guard_sign_out() { provide { std.Unsafe, Api, Wall } { guard_forget() } }
+/// Takes all rules away, also those that an earlier run left.
+pub fn guard_forget() needs { std.Unsafe, Api, Wall } {
+    ready()
+    w32(G_ON, 0)
+    w32(G_HOLD, 0)
+    w32(G_LEFT, 2)
+    guard_update()
+}
+
+// ---- called by the app ----
+
+/// Switches the kill switch on or off, also while VPNs are on.
+@export("at_guard")
+pub fn at_guard(on: u32) {
+    provide { std.Unsafe, Api, Wall } {
+        ready()
+        w32(G_ON, on)
+        if r64(G_CHANGED) == 0 {
+            w64(G_CHANGED, Api.new_signal(0, 0, 0, 0))
+            let t = Api.create_thread(0, 0, Wall.guard_main().raw(), 0, 0, 0)
+            if t != 0 { let _ = Api.close_handle(t) }
+        }
+        guard_changed()
+    }
+}
+/// Whether an earlier run ended without taking its rules away, so that its apps are blocked. They stay that way until `at_release`.
+@export("at_leftover")
+pub fn at_leftover() -> u32 {
+    provide { std.Unsafe, Api, Wall } {
+        ready()
+        let e: u64 = 0
+        if Wall.open(0, 10, 0, 0, mut e) != 0 { return 0 }
+        let rule: u64 = 0
+        let there = Wall.get_rule(e, rule_key(0), mut rule) == 0
+        if there { Wall.free(mut rule); w32(G_LEFT, 1) }
+        let _ = Wall.close(e)
+        if there { 1 } else { 0 }
+    }
+}
+/// The VPNs of now take over from what an earlier run left.
+@export("at_release")
+pub fn at_release() {
+    provide { std.Unsafe, Api } {
+        ready()
+        if r32(G_LEFT) == 1 { w32(G_LEFT, 2); guard_changed() }
+    }
+}

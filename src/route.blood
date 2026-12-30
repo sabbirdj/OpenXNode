@@ -1,10 +1,20 @@
 /// Moves chosen apps' traffic through their VPN's adapter. Everything else passes through untouched.
 ///
 /// TCP: a chosen app's packets are turned around so that they arrive at a relay listening in this process. The
-///      relay connects to the real server from the VPN adapter and copies bytes both ways (relay.blood).
+///      relay connects to the real server from the VPN adapter and copies bytes both ways (relay.blood). To the
+///      relay, the app seems to have an address that leads nowhere, and not that of the server.
 /// UDP: each datagram is sent from a socket on the VPN adapter, and replies are handed back to the app.
 /// DNS: lookups made for a chosen app, by itself or by Windows, are answered through the VPN.
+/// Ping: goes from a socket on the VPN adapter too, when the whole PC is on a VPN.
 /// IPv6 is refused for chosen apps, so that they use IPv4 through the VPN instead of leaking.
+///
+/// Connections from before the VPN are ended, so that their apps make them again through it.
+///
+/// When the whole PC is on a VPN, every app without a VPN of its own counts as chosen for it. Whatever can't go
+/// through a VPN is stopped then. A VPN can also go through another one: its OpenVPN then counts as a chosen app.
+///
+/// Some programs, such as those for torrents, send from every adapter that they find, also a VPN's. That doesn't
+/// decide anything here: they go where their app belongs, like the rest. This program knows its own sockets by port.
 ///
 /// This file has what they share, and starts and stops the driver. packets.blood decides about each packet.
 namespace openxnode.win
@@ -52,6 +62,10 @@ const PACKET_THREAD: u64 = ROUTE + 0x68
 const RELAY_THREAD: u64 = ROUTE + 0x70
 const ASSOCS: u64 = ROUTE + 0x78
 const CONN_COUNT: u64 = ROUTE + 0x80
+/// When apps last moved to another VPN. What was found out about ports before that doesn't count any more.
+const RECHECKED: u64 = ROUTE + 0x88
+/// Goes up then, and every 10 seconds as well. What is in STAYS only counts in the same round.
+const ROUND: u64 = ROUTE + 0x90
 /// The addresses of the driver's functions.
 const DV_OPEN: u64 = ROUTE + 0x100
 const DV_RECV: u64 = ROUTE + 0x108
@@ -79,13 +93,19 @@ const V_BLOCKED: u64 = 48
 
 const LOCAL_CACHE: u64 = ROUTE + 0x2000 // 1024 of 16 bytes: address, whether it is near, when
 const FLOWS: u64 = ROUTE + 0x8000       // 4096 lists
-const PORT_USED: u64 = ROUTE + 0x10000  // a byte for each port: a quick "no flow here" for everyone else's packets
 const CONNS: u64 = ROUTE + 0x20000      // 4096 connections of the relay
 const ADDRESSES: u64 = ROUTE + 0x28000  // 64 of the driver's, 80 bytes each
 const FDS: u64 = ROUTE + 0x30000        // what the relay waits for: 12290 of 16 bytes
 const WHO: u64 = ROUTE + 0x70000        // and whose each of them is
 const REPLY: u64 = ROUTE + 0xB0000      // one packet
-const UDP_KNOWN: u64 = ROUTE + 0x100000 // 16 bytes for each port: when, and which VPN
+const UDP_KNOWN: u64 = ROUTE + 0x100000 // 65536 of 16 bytes: when it was found out, which VPN, and the app's address
+
+// These have a place for every port, 8 bytes each. The address that its packets leave from is in the lower half, because
+// programs can have the same port at different addresses.
+const OWN_TCP: u64 = PORTS          // this program's own sockets on the VPNs' adapters. With OVER, it is closed again
+const OWN_UDP: u64 = PORTS + 0x80000
+const STAYS: u64 = PORTS + 0x100000 // connections that go on as they are, and in which round that was found out
+const OVER: u64 = 0x100000000
 
 fn vpn(slot: i32) -> u64 { VPNS + slot.to_u64() * 64 }
 
@@ -131,11 +151,17 @@ pub fn route_set_vpn(slot: u64, address: u32, index: u32) needs { std.Unsafe, Ap
     let _ = add32(v + V_EPOCH, 1)
     let _ = add32(CHANGES, 1)
     let _ = Api.fill(LOCAL_CACHE, 0, 0x4000)
+    if address != 0 && whole_starts(slot) { forget_askers() }
+    if address != 0 && whole_slot() == slot.to_i32() { route_recheck() } // what was let out to find the server ends here
     wake()
+}
+fn forget_ports() needs { std.Unsafe, Api } {
+    w64(RECHECKED, Api.tick())
+    let _ = add32(ROUND, 1)
 }
 /// Apps changed: drops connections that are now on the wrong VPN.
 pub fn route_recheck() needs { std.Unsafe, Api, Net } {
-    let _ = Api.fill(UDP_KNOWN, 0, 0x100000)
+    forget_ports()
     w32(MOVED, 1)
     let _ = add32(CHANGES, 1)
     wake()
@@ -196,12 +222,16 @@ fn driver_runs(stop: bool) -> bool needs { std.Unsafe, Api, Log, Setup } {
 
 /// Windows Firewall would block the turned-around packets, so this allows them in to this program's relay port
 /// while it runs. `on_tcp4` drops anything that really comes from the network.
+///
+/// If a program listens without such a rule, Windows asks the user about it, and adds rules that block the program until
+/// they agree. So the rule has to be there first. Taking it away takes away any that such a question left, too: they
+/// would count more than ours, and no connection could reach the relay.
 fn firewall(add: bool) needs { std.Unsafe, Api, Run } {
     let at = alloc(1024)
     let _ = Api.system_folder(at, 500)
     let netsh = "${text_at(at)}\\netsh.exe"
     free(at)
-    let what = if add { "add rule name=\"OpenXNode relay\" dir=in action=allow protocol=TCP localport=${r32(RELAY_PORT)} program=\"${my_path()}\"" } else { "delete rule name=\"OpenXNode relay\"" }
+    let what = if add { "add rule name=\"OpenXNode relay\" dir=in action=allow protocol=TCP localport=${r32(RELAY_PORT)} program=\"${my_path()}\"" } else { "delete rule name=all dir=in program=\"${my_path()}\"" }
     let _ = run_tool(netsh, "advfirewall firewall $what")
 }
 
@@ -212,6 +242,7 @@ fn keep_socket(at: u64, kind: i32, proto: i32) -> bool needs { std.Unsafe, Net }
 }
 fn no_waiting(s: u64) -> bool needs { Net } { let on: u32 = 1; Net.control(s, 0x8004667E, mut on) == 0 }
 
+/// The relay's door gets its port here, but isn't open yet.
 fn open_sockets() -> bool needs { std.Unsafe, Api, Net } {
     if !keep_socket(LISTENER, 1, 6) || !keep_socket(WAKE_RX, 2, 17) || !keep_socket(WAKE_TX, 2, 17) { return false }
     let door = r64(LISTENER) - 1
@@ -228,21 +259,22 @@ fn open_sockets() -> bool needs { std.Unsafe, Api, Net } {
     if Net.bind(rx, m, 16) != 0 || Net.name(rx, m, mut len) != 0 { return false }
     if Net.connect(tx, m, 16) != 0 || !no_waiting(rx) { return false }
     len = 16
-    if Net.bind(door, m + 16, 16) != 0 || Net.listen(door, 0x7FFFFFFF) != 0 || !no_waiting(door) { return false }
+    if Net.bind(door, m + 16, 16) != 0 || !no_waiting(door) { return false }
     if Net.name(door, m + 16, mut len) != 0 { return false }
     w32(RELAY_PORT, net16(m + 18).to_u32())
     true
 }
+fn open_door() -> bool needs { std.Unsafe, Net } { Net.listen(r64(LISTENER) - 1, 0x7FFFFFFF) == 0 }
 
 fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
     w64(DNS_TCP_UNTIL, 0)
-    let _ = Api.fill(UDP_KNOWN, 0, 0x100000)
+    forget_ports()
     if !load_divert() { return "WinDivert.dll is missing. Keep it in the same folder as this app." }
-    if !open_sockets() { stop_driver(); return "Could not open the local relay." }
-    firewall(false)
-    firewall(true)
+    let opened = open_sockets()
+    if opened { firewall(false); firewall(true) }
+    if !opened || !open_door() { stop_driver(); return "Could not open the local relay." }
     w32(DRIVER_WAS_RUNNING, if driver_runs(false) { 1 } else { 0 })
-    let filter = std.bytes.of_str("!loopback and ((outbound and (tcp or udp)) or (inbound and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
+    let filter = std.bytes.of_str("!loopback and (outbound or (inbound and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
     let h = Divert.open(r64(DV_OPEN), filter, 0, 0, 0)
     if h == INVALID {
         let e = Api.get_last_error()
@@ -257,6 +289,7 @@ fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup }
     let _ = Divert.param(r64(DV_PARAM), h, 0, 16384)
     let _ = Divert.param(r64(DV_PARAM), h, 2, 33554432)
     w32(ROUTE_RUNNING, 1)
+    guard_changed()
     w64(RELAY_THREAD, Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0))
     w64(PACKET_THREAD, Api.create_thread(0, 0, Setup.packet_main().raw(), 0, 0, 0))
     if r64(PACKET_THREAD) != 0 { let _ = Setup.priority(r64(PACKET_THREAD), 2) }

@@ -11,6 +11,7 @@ const RECONNECTING: u32 = 3
 const ERROR: u32 = 4
 const STOPPING: u32 = 5
 const LOST: u32 = 6
+const BLOCKED: u32 = 7
 
 const EV_CLOSE: i32 = 1
 const EV_SIZE: i32 = 2
@@ -21,12 +22,18 @@ const EV_WHEEL: i32 = 6
 const EV_TICK: i32 = 7
 const EV_EDITED: i32 = 8
 const EV_LEAVE: i32 = 9
-const EV_RIGHT: i32 = 10
 const EV_DOUBLE: i32 = 11
 const EV_KEY: i32 = 12
 const EV_ZOOM: i32 = 13
 const EV_TRAY: i32 = 14
 const EV_DROP: i32 = 15
+const EV_GRAB: i32 = 16 // the right button or the wheel's went down
+const EV_LET: i32 = 17  // and up
+
+// The keys that are down during an EV_DOWN, in its `w`.
+const WITH_CTRL: i32 = 1
+const WITH_SHIFT: i32 = 2
+const WITH_SPACE: i32 = 4
 
 // What an EV_TRAY asks for.
 const TRAY_OPEN: i32 = 1
@@ -47,9 +54,12 @@ pub struct Event { kind: i32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0
 
 extern service Engine {
     fn boot() -> u32 = "at_boot"
-    fn start(id: u64, config: [u8], path: [u8], apps: [u8]) -> i32 = "at_start"
+    fn start(id: u64, via: u64, config: [u8], path: [u8], apps: [u8]) -> i32 = "at_start"
     fn stop(id: u64) = "at_stop"
-    fn quit() = "at_quit"
+    fn quit(hold: u32) = "at_quit"
+    fn guard(on: u32) = "at_guard"
+    fn leftover() -> u32 = "at_leftover"
+    fn release() = "at_release"
     fn set_apps(id: u64, apps: [u8]) = "at_set_apps"
     fn state(id: u64) -> u32 = "at_state"
     fn message(id: u64, mut out: [u8]) -> u64 = "at_message"

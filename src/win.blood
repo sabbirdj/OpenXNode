@@ -23,6 +23,8 @@ pub shareable extern service Api {
     fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
     fn sleep(ms: u32) = "Sleep"
     fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn new_signal(security: u64, manual: i32, on: i32, name: u64) -> u64 = "CreateEventW"
+    fn signal(event: u64) -> i32 = "SetEvent"
     fn lock(l: u64) = "AcquireSRWLockExclusive"
     fn unlock(l: u64) = "ReleaseSRWLockExclusive"
     fn lock_shared(l: u64) = "AcquireSRWLockShared"
@@ -120,7 +122,7 @@ pub fn free(a: u64) needs { Api } { if a != 0 { let _ = Api.heap_free(Api.get_pr
 /// in one block of memory at a fixed address, far from where Windows puts anything itself. Each file has its own
 /// part of it. `ready` makes the block, zeroed, the first time.
 pub const SHARED: u64 = 0x3000_0000_0000
-const SHARED_SIZE: u64 = 0x400000
+const SHARED_SIZE: u64 = 0x580000
 pub const MATCH: u64 = SHARED
 pub const DNS: u64 = SHARED + 0x20000
 pub const UPDATE: u64 = SHARED + 0x70000
@@ -129,6 +131,7 @@ pub const ENGINE: u64 = SHARED + 0x80000
 pub const ROUTE: u64 = SHARED + 0x100000 // 2 MB: a place for every port
 pub const WINDOW: u64 = SHARED + 0x300000
 pub const TOOL: u64 = SHARED + 0x380000 // for xnode.exe and Setup
+pub const PORTS: u64 = SHARED + 0x400000 // 1.5 MB, of which Windows only fills in what is used
 
 pub fn ready() needs { Api } {
     // Making it a second time fails and changes nothing.

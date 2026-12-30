@@ -36,6 +36,11 @@ credui.dll
 dwmapi.dll
     DwmGetWindowAttribute DwmSetWindowAttribute
 
+fwpuclnt.dll
+    FwpmEngineClose0 FwpmEngineOpen0 FwpmFilterAdd0 FwpmFilterDeleteByKey0 FwpmFilterGetByKey0 FwpmFreeMemory0
+    FwpmGetAppIdFromFileName0 FwpmSubLayerAdd0 FwpmSubLayerDeleteByKey0 FwpmTransactionAbort0 FwpmTransactionBegin0
+    FwpmTransactionCommit0
+
 gdi32.dll
     BitBlt CreateBitmap CreateCompatibleBitmap CreateCompatibleDC CreateFontW CreatePatternBrush CreateRoundRectRgn
     CreateSolidBrush DeleteDC DeleteObject GetStockObject SelectClipRgn SelectObject SetBkColor SetBkMode

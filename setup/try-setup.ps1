@@ -36,8 +36,22 @@ Assert 'OpenVPN is installed' (Test-Path "$env:ProgramFiles\OpenVPN\bin\openvpn.
 Assert 'the adapter tool is installed' (Test-Path "$env:ProgramFiles\OpenVPN\bin\tapctl.exe")
 & "$PSScriptRoot\try-shortcut.ps1"
 Assert 'Setup runs again over itself' ((Invoke-Quiet "$dist\OpenXNode-Setup.exe" '/S') -eq 0)
+
+# OpenXNode is killed while it keeps a program offline. Windows goes on with that, until OpenXNode is removed.
+function Get-Rules { netsh wfp show filters verbose=on file="$env:TEMP\rules.xml" | Out-Null; ([regex]::Matches((Get-Content "$env:TEMP\rules.xml" -Raw), 'OpenXNode kill switch')).Count }
+$test = "$env:SystemDrive\xnode-test" # from try-shortcut.ps1
+Set-Content "$env:APPDATA\OpenXNode\settings.txt" 'graph=1', 'node=1 profile 0 0', "path=$test\fails.ovpn", 'node=2 apps 306 0', 'name=Tests', "app=$test\other.exe", 'node=3 connect 612 0', 'wire=1 2', 'wire=2 3'
+Set-Content "$env:APPDATA\OpenXNode\options.txt" 'update=0', 'resume=1', 'on=3'
+Start-Process "$app\OpenXNode.exe" --tray
+for ($i = 0; $i -lt 20 -and (Get-Rules) -eq 0; $i++) { Start-Sleep 1 }
+Stop-Process -Name OpenXNode -Force
+Start-Sleep 1
+$rules = Get-Rules
+Assert "the kill switch outlives OpenXNode ($rules rules)" ($rules -gt 0)
 Assert 'Uninstall removes it' ((Invoke-Quiet "$app\Uninstall.exe" '/S /forget') -eq 0)
 for ($i = 0; $i -lt 20 -and (Test-Path $app); $i++) { Start-Sleep 1 } # the uninstaller deletes itself last
+$rules = Get-Rules
+Assert "with the kill switch ($rules rules)" ($rules -eq 0)
 Assert 'xnode is off PATH, and the rest is as it was' ((Get-MachinePath).Split(';') -notcontains "$app\bin" -and (Get-OtherPath) -eq $path)
 Assert 'nothing is left behind' (-not (Test-Path $app) -and -not (Test-Path $menu) -and -not (Test-Path $key))
 "::notice title=Real install::Everything passed."

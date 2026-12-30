@@ -15,3 +15,9 @@ test "a missing or damaged file gives the usual choices" {
     }
     assert !read("tray=0\r\n").tray
 }
+
+test "the kill switch is on until someone turns it off" {
+    assert read("").guard && read("tray=0\n").guard
+    let o = Options { guard: false }
+    assert !read(write(o)).guard
+}

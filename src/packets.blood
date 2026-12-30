@@ -27,10 +27,11 @@ fn dns_server(slot: i32) -> u32 needs { std.Unsafe, Api } {
     if r32(v + V_DNS) != 0 && !quiet { r32(v + V_DNS) } else { 0x01010101 }
 }
 
-// ---- TCP flows: (server address, app port) -> where the app was really going ----
+// ---- TCP flows: (server's stand-in, app port) -> where the app was really going ----
 
 // Next (8); address, adapter, its part, generation, "connect here instead" for DNS or 0 (4 each); the app's port and
-// the port it wanted (2 each); accepted, VPN, whose it is (4 each); last seen, over since (8 each).
+// the port it wanted (2 each); accepted, VPN, whose it is, the app's own address (4 each); last seen, over since (8 each);
+// the stand-in for the address (4).
 const F_ADDRESS: u64 = 8
 const F_INDEX: u64 = 12
 const F_SUB: u64 = 16
@@ -41,30 +42,36 @@ const F_TO_PORT: u64 = 30
 const F_ACCEPTED: u64 = 32
 const F_SLOT: u64 = 36
 const F_PID: u64 = 40
+const F_FROM: u64 = 44
 const F_SEEN: u64 = 48
 const F_DEAD: u64 = 56
-const FLOW_SIZE: u64 = 64
+const F_STAND_IN: u64 = 64
+const FLOW_SIZE: u64 = 72
+
+/// The address by which the relay knows a server: one of the 254 in 192.0.2.0/24, which lead nowhere. If this program is
+/// gone all of a sudden, Windows still ends the relay's connections with the apps, and by then nobody turns those packets
+/// around any more. They must not get to the servers, past the VPN.
+fn stand_in(address: u32) -> u32 { 0x000200C0 | ((std.u32.wrapping_mul(address, 2654435761) >> 16) % 254 + 1) << 24 }
 
 fn flow_list(address: u32, port: u16) -> u64 { FLOWS + ((std.u32.wrapping_mul(address, 2654435761) >> 16 ^ port.to_u32()) & 4095).to_u64() * 8 }
-/// The flow, or 0. With FLOW_LOCK held.
+/// The flow, or 0. With FLOW_LOCK held. `address`: the stand-in.
 fn find_flow(address: u32, port: u16) -> u64 needs { std.Unsafe } {
     let f = r64(flow_list(address, port))
-    while f != 0 && (r32(f + F_ADDRESS) != address || r16(f + F_PORT) != port) { f = r64(f) }
+    while f != 0 && (r32(f + F_STAND_IN) != address || r16(f + F_PORT) != port) { f = r64(f) }
     f
 }
-/// Forgets flows that are over. `all`: every flow.
+/// Forgets flows that are over, and who has which port. `all`: every flow.
 fn sweep_flows(all: bool) needs { std.Unsafe, Api } {
     let now = Api.tick()
+    let _ = add32(ROUND, 1)
     Api.lock(FLOW_LOCK)
-    let _ = Api.fill(PORT_USED, 0, 65536)
     for i in 0..4096u64 {
         let link = FLOWS + i * 8
         while r64(link) != 0 {
             let f = r64(link)
             let over = r64(f + F_DEAD) != 0 && age(now, r64(f + F_DEAD)) > 30000
             let unused = r32(f + F_ACCEPTED) == 0 && age(now, r64(f + F_SEEN)) > 60000
-            if all || over || unused { w64(link, r64(f)); free(f) }
-            else { w8(PORT_USED + r16(f + F_PORT).to_u64(), 1); link = f }
+            if all || over || unused { w64(link, r64(f)); free(f) } else { link = f }
         }
     }
     Api.unlock(FLOW_LOCK)
@@ -72,7 +79,8 @@ fn sweep_flows(all: bool) needs { std.Unsafe, Api } {
 
 // ---- UDP: one VPN socket for each port of an app ----
 
-// Next, socket (8 each); the app's address, adapter, its part (4 each); the app's port (2); last seen (8); VPN, epoch.
+// Next, socket (8 each); the app's address, adapter, its part (4 each); the app's port and the socket's own (2 each);
+// last seen (8); VPN, epoch.
 // For DNS only: whether it is, IPv6, the server that was asked (4 each), the app's address and the one the lookup
 // was meant for, which the answer must appear to come from (16 each).
 const A_SOCKET: u64 = 8
@@ -80,12 +88,14 @@ const A_ADDRESS: u64 = 16
 const A_INDEX: u64 = 20
 const A_SUB: u64 = 24
 const A_PORT: u64 = 28
+const A_OWN: u64 = 30
 const A_SEEN: u64 = 32
 const A_SLOT: u64 = 40
 const A_EPOCH: u64 = 44
 const A_DNS: u64 = 48
 const A_V6: u64 = 52
 const A_SERVER: u64 = 56
+const A_PING: u64 = 60 // for ping only; it has no port
 const A_ME: u64 = 64
 const A_THEM: u64 = 80
 const ASSOC_SIZE: u64 = 96
@@ -102,19 +112,48 @@ fn bind_to_vpn(s: u64, slot: i32) -> bool needs { std.Unsafe, Api, Net } {
     w32(m + 4, address)
     Net.set_option(s, 0, 31, m + 16, 4) == 0 && Net.bind(s, m, 16) == 0
 }
+/// Notes the port of such a socket as this program's own, in OWN_TCP or OWN_UDP. That has to be before anything leaves
+/// from it: its packets would count as an app's, and go around in circles. Gives the port, or 0 if that went wrong.
+fn claim(s: u64, own: u64) -> u16 needs { std.Unsafe, Api, Net } {
+    let m = alloc(16)
+    let len: i32 = 16
+    let port: u16 = 0
+    if Net.name(s, m, mut len) == 0 {
+        port = net16(m + 2)
+        w64(own + port.to_u64() * 8, r32(m + 4).to_u64())
+    }
+    free(m)
+    port
+}
+/// Whether a packet is this program's own, on its way through a VPN. `u`: where its ports are.
+fn is_own(from: u32, proto: u8, u: u64) -> bool needs { std.Unsafe, Api } {
+    let at = (if proto == 6 { OWN_TCP } else { OWN_UDP }) + net16(u).to_u64() * 8
+    let own = r64(at)
+    if own == 0 || own & 0xFFFFFFFF != from.to_u64() { return false }
+    // Windows still sends the end of a connection after its socket is closed.
+    if own < OVER || r8(u + 13) & 0x02 == 0 { return true }
+    Api.lock(FLOW_LOCK) // someone else begins one there
+    if r64(at) == own { w64(at, 0) }
+    Api.unlock(FLOW_LOCK)
+    false
+}
 /// With ASSOC_LOCK held. 0: it couldn't be made.
-fn new_assoc(port: u16, slot: i32) -> u64 needs { std.Unsafe, Api, Net } {
-    let s = Net.socket(2, 2, 17)
+fn new_assoc(port: u16, slot: i32, ping: bool) -> u64 needs { std.Unsafe, Api, Net } {
+    let s = if ping { Net.socket(2, 3, 1) } else { Net.socket(2, 2, 17) }
     if s == INVALID { return 0 }
-    let a: u64 = if bind_to_vpn(s, slot) && no_waiting(s) { alloc(ASSOC_SIZE) } else { 0 }
+    let own: u16 = if !bind_to_vpn(s, slot) || !no_waiting(s) { 0 } else if ping { 1 } else { claim(s, OWN_UDP) } // a ping has no port
+    let a: u64 = if own != 0 { alloc(ASSOC_SIZE) } else { 0 }
     if a == 0 { let _ = Net.close(s); return 0 }
-    let off: u32 = 0 // an unreachable server must not end the socket
     let got: u32 = 0
-    w32(a, off)
+    w32(a, 1048576) // room for what comes in while the relay is busy: another VPN may go through here
+    let _ = Net.set_option(s, 0xFFFF, 0x1002, a, 4)
+    w32(a, 0) // an unreachable server must not end the socket
     let _ = Net.control2(s, 0x9800000C, a, 4, 0, 0, mut got, 0, 0)
     w64(a, r64(ASSOCS))
     w64(a + A_SOCKET, s)
     w16(a + A_PORT, port)
+    w16(a + A_OWN, own)
+    w32(a + A_PING, if ping { 1 } else { 0 })
     w32(a + A_SLOT, slot.to_u32())
     w32(a + A_EPOCH, r32(vpn(slot) + V_EPOCH))
     w64(ASSOCS, a)
@@ -124,13 +163,26 @@ fn new_assoc(port: u16, slot: i32) -> u64 needs { std.Unsafe, Api, Net } {
 
 // ---- near or far ----
 
-/// Addresses on this PC or its own network stay off the VPN: printers, the router, other PCs.
-fn is_local4(address: u32) -> bool needs { std.Unsafe, Api, Net } {
+/// Whether a packet leaves from a VPN's own address.
+fn from_vpn(address: u32) -> bool needs { std.Unsafe } {
+    for s in 0..MAX_VPNS { if address != 0 && r32(vpn(s.to_i32()) + V_ADDRESS) == address { return true } }
+    false
+}
+/// Whether a packet that leaves from this address is already where its app belongs: on the app's own VPN, or on none.
+/// An app that is kept out of the whole PC's VPN has no business on any other.
+fn is_right(slot: i32, from: u32) -> bool needs { std.Unsafe } {
+    if slot != NO_VPN { return from != 0 && r32(vpn(slot) + V_ADDRESS) == from }
+    whole_slot() == NO_VPN || !from_vpn(from)
+}
+
+/// Addresses on this PC or its own network stay off the VPN: printers, the router, other PCs. But what leaves from a VPN's
+/// address `from` doesn't go there, only into that VPN.
+fn is_local4(address: u32, from: u32) -> bool needs { std.Unsafe, Api, Net } {
     let h = std.u32.swap_bytes(address)
     if h >> 24 == 127 || h >> 24 == 0 || h >> 16 == 0xA9FE || h >> 28 >= 14 { return true }
     let c = LOCAL_CACHE + (std.u32.wrapping_mul(h, 2654435761) >> 22).to_u64() * 16
     let now = Api.tick()
-    if r32(c) == address && r64(c + 8) != 0 && age(now, r64(c + 8)) <= 30000 { return r32(c + 4) != 0 }
+    if r32(c) == address && r64(c + 8) != 0 && age(now, r64(c + 8)) <= 30000 { return r32(c + 4) != 0 && !from_vpn(from) }
     let _ = Api.fill(PACKET_ROOM, 0, 256)
     w16(PACKET_ROOM, 2)
     w32(PACKET_ROOM + 4, address)
@@ -142,7 +194,7 @@ fn is_local4(address: u32) -> bool needs { std.Unsafe, Api, Net } {
     w32(c + 4, if yes { 1 } else { 0 })
     w64(c + 8, now)
     w32(c, address)
-    yes
+    yes && !from_vpn(from)
 }
 fn is_local6(a: u64) -> bool needs { std.Unsafe } {
     let first = r8(a)
@@ -186,7 +238,7 @@ fn ip6_head(p: u64, len: u64, proto: u8, from: u64, to: u64) needs { std.Unsafe,
     let _ = Api.copy(p + 24, to, 16)
 }
 
-/// Tells the app at once that the connection failed, instead of leaving it to time out.
+/// Tells the app at once that the connection failed or is over, instead of leaving it to time out.
 fn refuse(ip: u64, t: u64, address: u64, v6: bool, slot: i32) needs { std.Unsafe, Api, Divert } {
     let head = if v6 { IP6 } else { IP4 }
     let out = alloc(head + TCP)
@@ -194,38 +246,64 @@ fn refuse(ip: u64, t: u64, address: u64, v6: bool, slot: i32) needs { std.Unsafe
     let o = out + head
     w16(o, r16(t + 2))
     w16(o + 2, r16(t))
+    if r8(t + 13) & 0x10 != 0 { w32(o + 4, r32(t + 8)) } // in the middle of a connection: the number that it waits for
     put_net32(o + 8, std.u32.wrapping_add(net32(t + 4), 1))
     w8(o + 12, 0x50)
     w8(o + 13, 0x14)
     deliver(out, (head + TCP).to_u32(), r32(address + 16), r32(address + 20), v6)
     free(out)
-    add64(vpn(slot) + V_BLOCKED, 1)
+    count_blocked(slot)
+}
+/// What is stopped from an app that has no VPN counts for the whole PC's.
+fn count_blocked(slot: i32) needs { std.Unsafe, Api } {
+    let it = if slot == NO_VPN { whole_slot() } else { slot }
+    if it != NO_VPN { add64(vpn(it) + V_BLOCKED, 1) }
 }
 
 // ---- whose packet ----
 
-fn owner_of_tcp(family: i32, port: u16, address: u32, to_port: u16) -> u32 needs { std.Unsafe, Api } {
+fn owner_of_tcp(family: i32, from: u32, port: u16, address: u32, to_port: u16) -> u32 needs { std.Unsafe, Api } {
     for i in 0..4u32 { // Windows may list the connection a moment after its first packet
-        let pid = tcp_owner(family, port, address, to_port)
+        let pid = tcp_owner(family, from, port, address, to_port)
         if pid != 0 { return pid }
         Api.sleep(if i == 0 { 0 } else { 1 })
     }
     0
 }
+/// The VPN for what a process sends to a port, or -1.
+///
+/// If Windows encrypts its lookups, nobody can tell who asked for them. So while the whole PC's VPN is down, Windows'
+/// DNS service may ask its server as OpenVPN itself would: directly, or through the VPN before it. Without that,
+/// OpenVPN could never find its own server.
+fn slot_for(pid: u32, to_port: u16) -> i32 needs { std.Unsafe, Api } {
+    let slot = vpn_of(pid)
+    if pid == 0 || pid != r32(SERVICE_PID) || (to_port != 443 && to_port != 853) { return slot }
+    for _ in 0..MAX_VPNS { if slot >= 0 && slot != NOWHERE { if r32(vpn(slot) + V_ADDRESS) == 0 { slot = way_out(slot.to_u64()) } } }
+    slot
+}
+/// Whether this is one of this program's own sockets on a VPN's adapter. They are known by their ports, so this should
+/// never be asked about one. If it is, its packets must not go around in circles.
+fn is_ours(pid: u32, from: u32) -> bool needs { std.Unsafe, Api } { pid == Api.my_pid() && from_vpn(from) }
 /// The VPN of a new connection's app or -1, and the app's process.
-fn tcp_slot(family: i32, port: u16, address: u32, to_port: u16) -> (i32, u32) needs { std.Unsafe, Api } {
-    let pid = owner_of_tcp(family, port, address, to_port)
-    if pid == 0 { return (NO_VPN, 0) }
+fn tcp_slot(family: i32, from: u32, port: u16, address: u32, to_port: u16) -> (i32, u32) needs { std.Unsafe, Api } {
+    let pid = owner_of_tcp(family, from, port, address, to_port)
+    if pid == 0 { return (whole_slot(), 0) }
+    if is_ours(pid, from) { return (NO_VPN, pid) }
     // Windows' own DNS service counts while it repeats a chosen app's lookup over TCP.
     if to_port == 53 && pid == r32(SERVICE_PID) && Api.tick() < r64(DNS_TCP_UNTIL) { return (r32(DNS_TCP_SLOT).to_i32(), pid) }
-    (vpn_of(pid), pid)
+    (slot_for(pid, to_port), pid)
 }
-fn udp_slot(family: i32, port: u16) -> i32 needs { std.Unsafe, Api } {
-    let k = UDP_KNOWN + port.to_u64() * 16
-    let now = Api.tick()
-    if r64(k) == 0 || age(now, r64(k)) > 2000 {
-        let pid = udp_owner(family, port)
-        if pid != 0 || r64(k) == 0 || age(now, r64(k)) > 10000 { w32(k + 8, (if pid != 0 { vpn_of(pid) } else { NO_VPN }).to_u32()) }
+/// Where it is noted who sends from a port at an address. Each port of the same address has a place of its own.
+fn udp_known(from: u32, port: u16) -> u64 { UDP_KNOWN + (std.u32.wrapping_mul(from, 2654435761) >> 16 ^ port.to_u32()).to_u64() * 16 }
+fn udp_slot(family: i32, from: u32, port: u16) -> i32 needs { std.Unsafe, Api } {
+    let k = udp_known(from, port)
+    let now = Api.tick() // from before the question: if apps move meanwhile, the answer is old
+    let known = r64(k) > r64(RECHECKED) && r32(k + 12) == from
+    if !known || age(now, r64(k)) > 2000 {
+        let pid = udp_owner(family, from, port)
+        if pid == 0 && whole_slot() != NO_VPN { return whole_slot() } // it sent and was gone
+        if pid != 0 || !known || age(now, r64(k)) > 10000 { w32(k + 8, (if pid == 0 || is_ours(pid, from) { NO_VPN } else { vpn_of(pid) }).to_u32()) }
+        w32(k + 12, from)
         w64(k, now)
     }
     r32(k + 8).to_i32()
@@ -233,18 +311,36 @@ fn udp_slot(family: i32, port: u16) -> i32 needs { std.Unsafe, Api } {
 
 // ---- TCP ----
 
-/// Makes a packet come back in on the adapter that it was leaving from.
-fn turn_around(ip: u64, address: u64, index: u32, sub: u32) needs { std.Unsafe } {
-    let from = r32(ip + 12)
-    w32(ip + 12, r32(ip + 16))
-    w32(ip + 16, from)
+/// Makes a packet come back in on the adapter that it was leaving from, as if `other` had sent it.
+fn turn_around(ip: u64, address: u64, index: u32, sub: u32, other: u32) needs { std.Unsafe } {
+    w32(ip + 16, r32(ip + 12))
+    w32(ip + 12, other)
     w32(address + 8, r32(address + 8) & 0xFFFDFFFF)
     w32(address + 16, index)
     w32(address + 20, sub)
 }
 
+/// A packet in the middle of a connection that isn't carried by the relay. For a chosen app that is one from before,
+/// or one that someone on the internet began. It ends here, so that the app makes a new one through its VPN.
+fn on_other_tcp(ip: u64, t: u64, address: u64, v6: bool) -> i32 needs { std.Unsafe, Api, Net, Divert } {
+    let port = net16(t)
+    let from: u32 = if v6 { 0 } else { r32(ip + 12) }
+    let stays = STAYS + port.to_u64() * 8
+    let mark = from.to_u64() | (r32(ROUND).to_u64() + 1) << 32 // from before the question, as for datagrams
+    if r64(stays) == mark { return PASS }
+    if if v6 { is_local6(ip + 24) } else { is_local4(r32(ip + 16), from) } { return PASS }
+    let family = if v6 { 23 } else { 2 }
+    let answers = r8(t + 13) & 0x12 == 0x12
+    let pid = if answers { tcp_listener(family, from, port) } else { tcp_owner(family, from, port, if v6 { 0 } else { r32(ip + 16) }, net16(t + 2)) }
+    let slot = slot_for(pid, net16(t + 2))
+    if is_right(slot, from) { w64(stays, mark); return PASS } // looked up again after a while
+    if pid != 0 && !answers && r8(t + 13) & 0x04 == 0 { refuse(ip, t, address, v6, slot) }
+    DROP
+}
+
 fn on_tcp4(ip: u64, t: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net, Divert } {
     if r32(address + 8) & OUTBOUND == 0 { return DROP } // someone on the network knocking on the relay's port
+    let from = r32(ip + 12)
     let from_port = net16(t)
     let to_port = net16(t + 2)
     let to = r32(ip + 16)
@@ -252,48 +348,51 @@ fn on_tcp4(ip: u64, t: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net, D
     if from_port == relay { // from the relay to the app
         Api.lock_shared(FLOW_LOCK)
         let f = find_flow(to, to_port)
-        if f != 0 { put_net16(t, r16(f + F_TO_PORT)); turn_around(ip, address, r32(f + F_INDEX), r32(f + F_SUB)) }
+        if f != 0 { put_net16(t, r16(f + F_TO_PORT)); turn_around(ip, address, r32(f + F_INDEX), r32(f + F_SUB), r32(f + F_ADDRESS)) }
         Api.unlock_shared(FLOW_LOCK)
         return if f != 0 { CHANGED } else { DROP }
     }
+    let known_as = stand_in(to)
     if r8(t + 13) & 0x12 != 0x02 { // not a new connection
-        if r8(PORT_USED + from_port.to_u64()) == 0 { return PASS }
         Api.lock_shared(FLOW_LOCK)
-        let f = find_flow(to, from_port)
-        let hit = f != 0 && r16(f + F_TO_PORT) == to_port
-        if hit { put_net16(t + 2, relay); w64(f + F_SEEN, Api.tick()); turn_around(ip, address, r32(f + F_INDEX), r32(f + F_SUB)) }
+        let f = find_flow(known_as, from_port)
+        let hit = f != 0 && r32(f + F_ADDRESS) == to && r16(f + F_TO_PORT) == to_port && r32(f + F_FROM) == from
+        if hit { put_net16(t + 2, relay); w64(f + F_SEEN, Api.tick()); turn_around(ip, address, r32(f + F_INDEX), r32(f + F_SUB), known_as) }
         Api.unlock_shared(FLOW_LOCK)
-        return if hit { CHANGED } else { PASS }
+        return if hit { CHANGED } else { on_other_tcp(ip, t, address, false) }
     }
-    let local = is_local4(to)
-    let who: (i32, u32) = if !local || (to_port == 53 && to & 0xFF != 127) { tcp_slot(2, from_port, to, to_port) } else { (NO_VPN, 0) }
+    let local = is_local4(to, from)
+    let who: (i32, u32) = if !local || (to_port == 53 && to & 0xFF != 127) { tcp_slot(2, from, from_port, to, to_port) } else { (NO_VPN, 0) }
     let slot = who.0
     let chosen = slot != NO_VPN
-    if chosen && r32(vpn(slot) + V_ADDRESS) == 0 { refuse(ip, t, address, false, slot); return DROP }
+    let stopped = if chosen { r32(vpn(slot) + V_ADDRESS) == 0 } else { !local && !is_right(slot, from) }
+    if stopped { refuse(ip, t, address, false, slot); return DROP }
     let result = PASS
     Api.lock(FLOW_LOCK)
-    let f = find_flow(to, from_port)
+    let f = find_flow(known_as, from_port)
+    let same = f != 0 && r32(f + F_ADDRESS) == to && r32(f + F_FROM) == from
     if chosen {
         let again = f != 0
         if !again {
             f = alloc(FLOW_SIZE)
             if f != 0 {
-                let list = flow_list(to, from_port)
-                w32(f + F_ADDRESS, to)
+                let list = flow_list(known_as, from_port)
+                w32(f + F_STAND_IN, known_as)
                 w16(f + F_PORT, from_port)
                 w64(f, r64(list))
                 w64(list, f)
-                w8(PORT_USED + from_port.to_u64(), 1)
                 add64(vpn(slot) + V_CONNS, 1)
             }
-        } else if r32(f + F_ACCEPTED) != 0 || r16(f + F_TO_PORT) != to_port || r32(f + F_SLOT).to_i32() != slot { // the port was used before
+        } else if !same || r32(f + F_ACCEPTED) != 0 || r16(f + F_TO_PORT) != to_port || r32(f + F_SLOT).to_i32() != slot { // the port was used before
             w32(f + F_GEN, r32(f + F_GEN) + 1)
             w32(f + F_ACCEPTED, 0)
             w64(f + F_DEAD, 0)
             add64(vpn(slot) + V_CONNS, 1)
         }
         if f != 0 {
+            w32(f + F_ADDRESS, to)
             w16(f + F_TO_PORT, to_port)
+            w32(f + F_FROM, from)
             w32(f + F_INDEX, r32(address + 16))
             w32(f + F_SUB, r32(address + 20))
             w64(f + F_SEEN, Api.tick())
@@ -301,10 +400,10 @@ fn on_tcp4(ip: u64, t: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net, D
             w32(f + F_PID, who.1)
             w32(f + F_VIA, if local { dns_server(slot) } else { 0 })
             put_net16(t + 2, relay)
-            turn_around(ip, address, r32(f + F_INDEX), r32(f + F_SUB))
+            turn_around(ip, address, r32(f + F_INDEX), r32(f + F_SUB), known_as)
             result = CHANGED
         } else { result = DROP }
-    } else if f != 0 { // the port now belongs to another app
+    } else if same { // the port now belongs to another app
         w16(f + F_TO_PORT, 0)
         w32(f + F_GEN, r32(f + F_GEN) + 1)
         w32(f + F_ACCEPTED, 0)
@@ -335,7 +434,7 @@ fn dns_forward(p: u64, len: u64, address: u64, slot: i32) needs { std.Unsafe, Ap
         a = r64(a)
     }
     if a == 0 {
-        a = new_assoc(port, slot)
+        a = new_assoc(port, slot, false)
         if a != 0 {
             made = true
             w32(a + A_DNS, 1)
@@ -375,7 +474,7 @@ fn lookup_decided(packet: u64, len: u32, address: u64, slot: i32) needs { std.Un
 fn on_dns(p: u64, len: u64, head: u64, local: bool, address: u64) -> i32 needs { std.Unsafe, Api, Net, Log } {
     let u = p + head
     let v6 = r8(p) >> 4 == 6
-    let pid = udp_owner(if v6 { 23 } else { 2 }, net16(u))
+    let pid = if v6 { udp_owner(23, 0, net16(u)) } else { udp_owner(2, r32(p + 12), net16(u)) }
     let name = PACKET_ROOM + 0x200
     if !read_name(u + UDP, len - head - UDP, name) { return -1 }
     // The service repeats some lookups and may close the socket before the repeat gets here (pid 0).
@@ -394,22 +493,25 @@ fn on_dns(p: u64, len: u64, head: u64, local: bool, address: u64) -> i32 needs {
 // ---- UDP ----
 
 fn on_udp4(ip: u64, u: u64, room: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net } {
+    let from = r32(ip + 12)
     let port = net16(u)
-    let slot = if is_local4(r32(ip + 16)) { NO_VPN } else { udp_slot(2, port) }
-    if slot == NO_VPN { return PASS }
-    let v = vpn(slot)
+    if is_local4(r32(ip + 16), from) { return PASS }
+    let slot = udp_slot(2, from, port)
     let len = net16(u + 4).to_u64()
+    if is_right(slot, from) { if slot != NO_VPN { add64(vpn(slot) + V_BYTES, len) }; return PASS }
+    if slot == NO_VPN { count_blocked(slot); return DROP }
+    let v = vpn(slot)
     if r32(v + V_ADDRESS) == 0 || len < UDP || len > room { add64(v + V_BLOCKED, 1); return DROP }
     let made = false
     Api.lock(ASSOC_LOCK)
     let a = r64(ASSOCS)
     while a != 0 {
-        if r32(a + A_DNS) == 0 && r32(a + A_SLOT).to_i32() == slot && r16(a + A_PORT) == port && r32(a + A_ADDRESS) == r32(ip + 12) { break }
+        if r32(a + A_DNS) == 0 && r32(a + A_PING) == 0 && r32(a + A_SLOT).to_i32() == slot && r16(a + A_PORT) == port && r32(a + A_ADDRESS) == from { break }
         a = r64(a)
     }
     if a == 0 {
-        a = new_assoc(port, slot)
-        if a != 0 { w32(a + A_ADDRESS, r32(ip + 12)); made = true }
+        a = new_assoc(port, slot, false)
+        if a != 0 { w32(a + A_ADDRESS, from); made = true }
     }
     if a != 0 {
         w32(a + A_INDEX, r32(address + 16))
@@ -423,23 +525,76 @@ fn on_udp4(ip: u64, u: u64, room: u64, address: u64) -> i32 needs { std.Unsafe, 
     DROP
 }
 
+// ---- ping ----
+
+/// The checksum of a ping, the way packets have it.
+fn ping_sum(p: u64, len: u64) -> u16 needs { std.Unsafe } {
+    let sum: u32 = 0
+    for i in 0..len / 2 { sum += r16(p + i * 2).to_u32() }
+    if len % 2 != 0 { sum += r8(p + len - 1).to_u32() }
+    while sum > 0xFFFF { sum = (sum & 0xFFFF) + (sum >> 16) }
+    (sum ^ 0xFFFF).to_u16()
+}
+/// A control message, which has no port and so belongs to no app. When the whole PC is on a VPN, pings go through it
+/// and the rest is stopped. This program's own already leave from that VPN's address, so they never get here.
+fn on_control(ip: u64, head: u64, len: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net } {
+    let slot = whole_slot()
+    if slot == NO_VPN { return PASS }
+    let v = vpn(slot)
+    let p = ip + head
+    if r32(v + V_ADDRESS) == 0 || len < head + 8 || r8(p) != 8 { add64(v + V_BLOCKED, 1); return DROP }
+    let made = false
+    Api.lock(ASSOC_LOCK)
+    let a = r64(ASSOCS)
+    while a != 0 {
+        if r32(a + A_PING) != 0 && r32(a + A_SLOT).to_i32() == slot && r32(a + A_ADDRESS) == r32(ip + 12) { break }
+        a = r64(a)
+    }
+    if a == 0 {
+        a = new_assoc(0, slot, true)
+        if a != 0 { w32(a + A_ADDRESS, r32(ip + 12)); made = true }
+    }
+    if a != 0 {
+        w32(a + A_INDEX, r32(address + 16))
+        w32(a + A_SUB, r32(address + 20))
+        w64(a + A_SEEN, Api.tick())
+        let hops = alloc(4)
+        w32(hops, r8(ip + 8).to_u32())
+        let _ = Net.set_option(r64(a + A_SOCKET), 0, 4, hops, 4)
+        free(hops)
+        w16(p + 2, 0)
+        w16(p + 2, ping_sum(p, len - head))
+        let _ = send_from(r64(a + A_SOCKET), p, len - head, r32(ip + 16), 0)
+    } else { add64(v + V_BLOCKED, 1) }
+    Api.unlock(ASSOC_LOCK)
+    if made { wake() }
+    DROP
+}
+
 // ---- every packet ----
 
 fn on_packet(p: u64, len: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net, Divert, Log } {
     let outbound = r32(address + 8) & OUTBOUND != 0
     if len >= IP4 && r8(p) >> 4 == 4 {
         let head = (r8(p) & 15).to_u64() * 4
-        if head < IP4 || net16(p + 6) & 0x1FFF != 0 { return PASS }
         let proto = r8(p + 9)
-        if proto == 6 && len >= head + TCP { return on_tcp4(p, p + head, address) }
-        if proto == 17 && len >= head + UDP && outbound {
-            if net16(p + head + 2) == 53 {
-                let what = on_dns(p, len, head, is_local4(r32(p + 16)), address)
+        let from = r32(p + 12)
+        let whole_packet = head >= IP4 && net16(p + 6) & 0x1FFF == 0
+        let tcp = whole_packet && proto == 6 && len >= head + TCP
+        let udp = whole_packet && proto == 17 && len >= head + UDP && outbound
+        if udp || (tcp && outbound) { if is_own(from, proto, p + head) { return PASS } }
+        if tcp { return on_tcp4(p, p + head, address) }
+        if udp {
+            if net16(p + head + 2) == 53 && !from_vpn(from) { // a lookup from a VPN's address is traffic like any other
+                let what = on_dns(p, len, head, is_local4(r32(p + 16), from), address)
                 if what >= 0 { return what }
             }
             return on_udp4(p, p + head, len - head, address)
         }
-        return PASS
+        let slot = if outbound { whole_slot() } else { NO_VPN }
+        if slot == NO_VPN || is_right(slot, from) || is_local4(r32(p + 16), from) { return PASS }
+        // Only part of a packet, or a kind that can't go through a VPN.
+        return if whole_packet && proto == 1 { on_control(p, head, len, address) } else { DROP }
     }
     if len < IP6 || r8(p) >> 4 != 6 { return PASS }
     let proto = r8(p + 6)
@@ -453,18 +608,21 @@ fn on_packet(p: u64, len: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net
     if is_local6(p + 24) && !(has_tcp && net16(p + IP6 + 2) == 53) { return PASS }
     if has_tcp {
         let t = p + IP6
-        let slot = if r8(t + 13) & 0x12 == 0x02 { tcp_slot(23, net16(t), 0, net16(t + 2)).0 } else { NO_VPN }
+        if r8(t + 13) & 0x12 != 0x02 { return on_other_tcp(p, t, address, true) }
+        let slot = tcp_slot(23, 0, net16(t), 0, net16(t + 2)).0
         if slot == NO_VPN { return PASS }
         refuse(p, t, address, true, slot)
         return DROP
     }
     if has_udp {
-        let slot = udp_slot(23, net16(p + IP6))
+        let slot = udp_slot(23, 0, net16(p + IP6))
         if slot == NO_VPN { return PASS }
         add64(vpn(slot) + V_BLOCKED, 1)
         return DROP
     }
-    PASS
+    // Finding neighbours on this network is all that IPv6 still does when the whole PC is on a VPN.
+    let finding = proto == 58 && len > IP6 && r8(p + IP6) >= 133 && r8(p + IP6) <= 137
+    if whole_slot() == NO_VPN || finding { PASS } else { DROP }
 }
 
 /// The length of the packet at `p`, of which `left` bytes are there.

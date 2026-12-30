@@ -438,7 +438,7 @@ fn remove_app_links() needs { std.Unsafe, Api, Com, Installer } {
         if std.text.lower(link_target("$at\\$name").0) == ours { let _ = delete("$at\\$name") }
     }
 }
-fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk } {
+fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk, Wall } {
     if !close_app() { return give_up("OpenXNode is still closing. Wait a moment, then try again.") }
     step("Removing files", 800)
     if !is_test() { stop_our_driver() }
@@ -451,7 +451,9 @@ fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk } {
     if !is_test() {
         let _ = run_hidden("schtasks.exe", "/Delete /F /TN OpenXNode", 10000) // "Start with Windows"
         let _ = run_hidden("schtasks.exe", "/Delete /F /TN \"OpenXNode shortcuts\"", 10000)
-        let _ = run_hidden("netsh.exe", "advfirewall firewall delete rule name=\"OpenXNode relay\"", 10000) // only there after a crash
+        // Our firewall rule and what the kill switch leaves are only there after a crash. Others are from when Windows asked.
+        let _ = run_hidden("netsh.exe", "advfirewall firewall delete rule name=all dir=in program=\"${in_dir("OpenXNode.exe")}\"", 10000)
+        guard_forget()
     }
     if is_on(FORGET) { forget_settings() }
     let _ = Installer.delete_key(root_key(), wide(UNINSTALL_KEY))
@@ -459,7 +461,7 @@ fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk } {
     true
 }
 /// Installs or removes, on the thread that calls it.
-pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk } {
+pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk, Wall } {
     let _ = Api.com_start(0, 2)
     let ok = if is_on(REMOVING) { uninstall() } else { install() }
     Api.com_end()
@@ -467,7 +469,7 @@ pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, D
 }
 @c_fn("install_main")
 pub fn install_main(unused: u64) -> u32 {
-    provide { std.Unsafe } { provide { Api, Com, Installer, Http, Run, Desk } {
+    provide { std.Unsafe } { provide { Api, Com, Installer, Http, Run, Desk, Wall } {
         let began = Api.tick()
         let ok = setup_now()
         w32(I_PROGRESS, 1000)

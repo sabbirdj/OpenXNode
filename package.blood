@@ -1,4 +1,4 @@
-/// OpenXNode: sends only the apps you choose through an OpenVPN connection. Windows only.
+/// OpenXNode: sends the apps you choose, or the whole PC, through OpenVPN connections. Windows only.
 Package {
     name: "openxnode"
     version: "0.2.2"
@@ -6,7 +6,7 @@ Package {
     ffi: Ffi {
         symbols: ["*", "@indirect"]
         windows: Link {
-            libs: ["libvcruntime", "ws2_32", "iphlpapi", "advapi32", "shell32", "comdlg32", "credui", "dwmapi", "ole32", "user32", "gdi32", "gdiplus", "msimg32", "winhttp", "bcrypt", "version", "taskschd", "oleaut32", "uuid", "shlwapi", "urlmon"]
+            libs: ["libvcruntime", "ws2_32", "iphlpapi", "advapi32", "shell32", "comdlg32", "credui", "dwmapi", "ole32", "user32", "gdi32", "gdiplus", "msimg32", "winhttp", "bcrypt", "version", "taskschd", "oleaut32", "uuid", "shlwapi", "urlmon", "fwpuclnt"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

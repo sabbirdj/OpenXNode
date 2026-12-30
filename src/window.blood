@@ -75,6 +75,8 @@ pub shareable extern service Ui {
     @c_symbol("window_edit_proc") fn edit_proc() -> std.ffi.CFn<u64>
     @c_symbol("window_main") fn window_main() -> std.ffi.CFn<u64>
 }
+/// Something of the app's that this file calls by its address, so that the other programs with a window need not have it.
+shareable extern service Hook { @indirect fn run_at(fp: u64) }
 pub shareable extern service Gdi {
     fn font(h: i32, w: i32, slant: i32, turn: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr name: [u16]) -> u64 = "CreateFontW"
     fn solid(color: u32) -> u64 = "CreateSolidBrush"
@@ -133,12 +135,13 @@ const H_WHEEL: i32 = 6
 const H_TICK: i32 = 7
 const H_EDITED: i32 = 8
 const H_LEAVE: i32 = 9
-const H_RIGHT: i32 = 10
 const H_DOUBLE: i32 = 11
 const H_KEY: i32 = 12
 const H_ZOOM: i32 = 13
 const H_TRAY: i32 = 14
 const H_DROP: i32 = 15
+const H_GRAB: i32 = 16
+const H_LET: i32 = 17
 
 const ASK_EDIT: u32 = 0x8002
 const FROM_TRAY: u32 = 0x8003
@@ -173,6 +176,7 @@ const W_ASKED_QUIT: u64 = WINDOW + 0x138
 const W_ASKED_SHOW: u64 = WINDOW + 0x13C
 const W_NEW_TASKBAR: u64 = WINDOW + 0x140
 const W_DROP: u64 = WINDOW + 0x148 // files that were dropped and not asked for yet
+const W_SIGN_OUT: u64 = WINDOW + 0x150 // what to call as the user signs out of Windows
 const W_EDITED: u64 = WINDOW + 0x200
 const W_TRAY: u64 = WINDOW + 0x800  // Windows' own description of the icon
 const QUEUE: u64 = WINDOW + 0x1000  // 256 of 24 bytes
@@ -197,6 +201,9 @@ fn low(l: i64) -> i32 { (l & 0xFFFF).to_u16().to_i16().to_i32() }
 fn high(l: i64) -> i32 { (l >> 16 & 0xFFFF).to_u16().to_i16().to_i32() }
 /// Four numbers for Windows: left, top, right, bottom.
 fn rect(at: u64, l: i32, t: i32, r: i32, b: i32) needs { std.Unsafe } { w32(at, l.to_u32()); w32(at + 4, t.to_u32()); w32(at + 8, r.to_u32()); w32(at + 12, b.to_u32()) }
+
+/// The keys that are down during a click: 1 Ctrl, 2 Shift, 4 the space bar.
+fn keys_down() -> i32 needs { Ui } { (if Ui.key_state(17) < 0 { 1 } else { 0 }) | (if Ui.key_state(16) < 0 { 2 } else { 0 }) | (if Ui.key_state(32) < 0 { 4 } else { 0 }) }
 
 fn push_event(e: Happened) needs { std.Unsafe, Api, Run } {
     Api.lock(W_LOCK)
@@ -324,6 +331,7 @@ pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
                 return 0
             }
             0x10 => { push_event(Happened { kind: H_CLOSE }); return 0 }
+            0x16 => { if a != 0 && r64(W_SIGN_OUT) != 0 { provide { Hook } { Hook.run_at(r64(W_SIGN_OUT)) } }; return 0 }
             0x14 => return 1
             0x05 => { if a != 1 { push_event(Happened { kind: H_SIZE, w: unit((b & 0xFFFF).to_i32()), h: unit((b >> 16 & 0xFFFF).to_i32()) }) }; return 0 }
             0x24 => {
@@ -341,10 +349,15 @@ pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
                 push_event(Happened { kind: H_MOVE, x: unit(low(b)), y: unit(high(b)) })
                 return 0
             }
-            0x201 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOWN, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            0x201 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOWN, x: unit(low(b)), y: unit(high(b)), w: keys_down() }); return 0 }
             0x203 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOUBLE, x: unit(low(b)), y: unit(high(b)) }); return 0 }
             0x202 => { let _ = Ui.release_capture(); push_event(Happened { kind: H_UP, x: unit(low(b)), y: unit(high(b)) }); return 0 }
-            0x204 => { let _ = Ui.focus(w); push_event(Happened { kind: H_RIGHT, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            // The right button and the wheel's: 2 and 1.
+            0x204 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_GRAB, x: unit(low(b)), y: unit(high(b)), amount: 2 }); return 0 }
+            0x207 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_GRAB, x: unit(low(b)), y: unit(high(b)), amount: 1 }); return 0 }
+            0x205 => { push_event(Happened { kind: H_LET, x: unit(low(b)), y: unit(high(b)), amount: 2 }); let _ = Ui.release_capture(); return 0 }
+            0x208 => { push_event(Happened { kind: H_LET, x: unit(low(b)), y: unit(high(b)), amount: 1 }); let _ = Ui.release_capture(); return 0 }
+            0x20E => { push_event(Happened { kind: H_WHEEL, w: 1, amount: -high(a.to_i64()) }); return 0 } // two fingers sideways
             0x215 => { if b.to_u64() != w { push_event(Happened { kind: H_UP, amount: 1 }) }; return 0 }
             0x2A3 => { push_event(Happened { kind: H_LEAVE }); return 0 }
             0x20A => {

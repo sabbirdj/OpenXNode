@@ -3,12 +3,12 @@ namespace openxnode
 
 /// Everything that can be pointed at.
 @derive(Eq, Copy)
-enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), AddApp(u64), RemoveApp(u64, u64), Go(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update }
+enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), AddApp(u64), RemoveApp(u64, u64), HopUp(u64, u64), Unhop(u64, u64), Go(u64), Again(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update }
 @derive(Copy) struct Hit { x: f32, y: f32, w: f32, h: f32, act: Act }
 
 /// What a menu item does.
 @derive(Eq)
-enum Pick { NewNode(graph.Kind), NewRow, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, App(str), Shortcut(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
+enum Pick { NewNode(graph.Kind), NewRow, NewWhole, Whole, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, CopyAll, UnplugAll, DeleteAll, App(str), Shortcut(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
 struct Item { label: str, icon: str = "", hint: str = "", pick: Pick }
 struct Menu {
     x: f32
@@ -29,7 +29,7 @@ const MENU_ROWS: f32 = 10.0
 
 /// The Settings panel, while it is on screen.
 @derive(Copy) struct Panel { shown: f32 = 0.0, scroll: f32 = 0.0, closing: bool = false }
-const ROWS: u64 = 6
+const ROWS: u64 = 7
 const ROW_H: f32 = 52.0
 const PANEL_HEAD: f32 = 52.0
 const PANEL_FOOT: f32 = 62.0
@@ -59,11 +59,17 @@ struct Held {
     rope: rope.Rope
     dragged: f32 = 0.0
 }
-enum Drag { None, Pan, Node(u64), Wire }
+/// `Box`: a rectangle that selects what it touches.
+enum Drag { None, Pan, Node(u64), Wire, Box }
 
 /// What the engine last said about a VPN.
-struct Live { id: u64, engine: u32 = 0, message: str = "", conns: u64 = 0, bytes: u64 = 0, speed: f32 = 0.0 }
+/// `since`: when it connected.
+struct Live { id: u64, engine: u32 = 0, message: str = "", conns: u64 = 0, bytes: u64 = 0, speed: f32 = 0.0, since: f64 = 0.0 }
 fn is_active(engine: u32) -> bool { engine != OFF && engine != ERROR }
+/// Whether the VPN has given up, and only blocks its apps until the user decides.
+fn has_failed(engine: u32) -> bool { engine == LOST || engine == BLOCKED }
+/// How much there is to say about a state. Of several VPNs, the one with the most counts.
+fn rank(engine: u32) -> u64 { match engine { LOST => 7, BLOCKED => 6, RECONNECTING => 5, CONNECTING => 4, STOPPING => 3, ON => 2, ERROR => 1, _ => 0 } }
 
 struct State {
     g: graph.Graph
@@ -81,9 +87,16 @@ struct State {
     down_x: f32 = 0.0
     down_y: f32 = 0.0
     moved: bool = false
+    /// The button that moves the canvas: 0 none, 1 the wheel's, 2 the right one, 3 the left one with the space bar.
+    panning: i32 = 0
     hover: Option<Act> = .None
-    /// The node drawn on top.
+    /// The selected nodes, and the one of them that is drawn on top.
+    chosen: Vec<u64> = []
     selected: u64 = 0
+    /// Where a selecting rectangle began on the canvas, and what was selected before.
+    box_x: f32 = 0.0
+    box_y: f32 = 0.0
+    box_kept: Vec<u64> = []
     renaming: u64 = 0
     picking: u64 = 0
     note: str = ""
@@ -106,7 +119,7 @@ struct State {
     opts: options.Options = options.Options {}
     panel: Option<Panel> = .None
     /// How far each switch in the panel has slid.
-    knobs: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    knobs: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// "Start with Windows": 0 off, 1 on, 2 not possible for this copy.
     startup: u32 = 2
     version: str = ""
@@ -123,6 +136,10 @@ struct State {
     asked: f64 = 0.0
     checked: f64 = 0.0
     tip: str = ""
+    /// The second that the timers show.
+    clock: u64 = 0
+    /// The last run ended without switching its VPNs off, and its apps are blocked until this one takes over.
+    left: bool = false
 }
 const BAR_H: f32 = 42.0
 
@@ -135,7 +152,7 @@ fn toward(a: Rgb, b: Rgb, t: f32) -> Rgb { Rgb { r: a.r + (b.r - a.r) * t, g: a.
 fn Rgb.far(a: Rgb, b: Rgb) -> bool { std.f32.abs(a.r - b.r) + std.f32.abs(a.g - b.g) + std.f32.abs(a.b - b.b) > 1.5 }
 
 fn state_color(engine: u32) -> u32 {
-    match engine { ON => GREEN, CONNECTING => AMBER, STOPPING => AMBER, RECONNECTING => RED, ERROR => RED, LOST => RED, _ => FAINT }
+    match engine { ON => GREEN, CONNECTING => AMBER, STOPPING => AMBER, RECONNECTING => RED, ERROR => RED, LOST => RED, BLOCKED => RED, _ => FAINT }
 }
 
 // ---- finding ----
@@ -152,25 +169,57 @@ fn State.live_of(s: State, id: u64) -> Option<u64> {
     for i in 0..s.live.len() { if s.live[i].id == id { return .Some(i) } }
     .None
 }
-/// The state of the VPN a group of apps is wired for.
+fn State.engine_of(s: State, id: u64) -> u32 { if s.live_of(id) is .Some(i) { s.live[i].engine } else { OFF } }
+/// The most telling state among the VPNs that a group of apps goes through.
 fn State.apps_state(s: State, apps: u64) -> u32 {
-    if s.live_of(graph.session_of(s.g, apps)) is .Some(i) { s.live[i].engine } else { OFF }
+    let best: u32 = OFF
+    for id in graph.sessions_of(s.g, apps) { let e = s.engine_of(id); if rank(e) > rank(best) { best = e } }
+    best
 }
-fn State.wire_live(s: State, w: graph.Wire) -> Option<u64> {
-    let apps = if graph.kind_of(s.g, w.to) == .Some(.Apps) { w.to } else { w.from }
-    s.live_of(graph.session_of(s.g, apps))
+/// The state of a wire, and how much goes through it. One into a Hop node has the state of its own VPN.
+fn State.wire_state(s: State, w: graph.Wire) -> (u32, f32) {
+    let best: u32 = OFF
+    let speed: f32 = 0.0
+    let to_hop = graph.kind_of(s.g, w.to) == .Some(.Hop)
+    for n in s.g.nodes {
+        if n.kind != .Apps { continue }
+        if to_hop {
+            if graph.before(s.g, n.id) != w.to { continue }
+            for id in graph.sessions_of(s.g, n.id) {
+                if graph.profile_of(id) != w.from { continue }
+                if s.live_of(id) is .Some(i) { if rank(s.live[i].engine) > rank(best) { best = s.live[i].engine }; speed += s.live[i].speed }
+            }
+        } else if n.id == w.to || n.id == w.from {
+            best = s.apps_state(n.id)
+            if s.live_of(graph.session_of(s.g, n.id)) is .Some(i) { speed = s.live[i].speed }
+        }
+    }
+    (best, speed)
 }
 /// The most telling state among a Connect node's VPNs.
 fn State.connect_state(s: State, id: u64) -> u32 {
     let best: u32 = OFF
-    let rank: u64 = 0
-    for l in s.live {
-        if l.id / 1_000_000 != id { continue }
-        let r: u64 = match l.engine { LOST => 6, RECONNECTING => 5, CONNECTING => 4, STOPPING => 3, ON => 2, ERROR => 1, _ => 0 }
-        if r > rank { rank = r; best = l.engine }
-    }
+    for l in s.live { if graph.connect_of(l.id) == id && rank(l.engine) > rank(best) { best = l.engine } }
     best
 }
+fn State.hop_state(s: State, id: u64) -> u32 {
+    let best: u32 = OFF
+    for n in s.g.nodes { if n.kind == .Apps && graph.before(s.g, n.id) == id { let e = s.apps_state(n.id); if rank(e) > rank(best) { best = e } } }
+    best
+}
+/// How long a Connect node's VPN has been on, such as "4:09" or "1:04:09". With several, the first one. Nothing: none is.
+fn State.on_time(s: State, id: u64, now: f64) -> str {
+    let first = now
+    let any = false
+    for l in s.live { if graph.connect_of(l.id) == id && l.engine == ON { any = true; first = std.f64.min(first, l.since) } }
+    if any { clock_text((now - first).to_u64()) } else { "" }
+}
+fn clock_text(seconds: u64) -> str {
+    let h = seconds / 3600
+    let m = seconds / 60 % 60
+    if h > 0 { "$h:${two_digits(m)}:${two_digits(seconds % 60)}" } else { "$m:${two_digits(seconds % 60)}" }
+}
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 fn State.glow(s: State, act: Act) -> f32 {
     for g in s.glows { if g.act == act { return g.v } }
     0.0
@@ -178,8 +227,54 @@ fn State.glow(s: State, act: Act) -> f32 {
 /// Screen to canvas.
 fn State.world(s: State, x: f32, y: f32) -> (f32, f32) { ((x - s.x) / s.z, (y - s.y) / s.z) }
 
+// ---- selecting ----
+
+/// Selects one node, or none with 0.
+fn State.pick(mut s: State, id: u64) {
+    s.selected = id
+    s.chosen = if id == 0 { [] } else { [id] }
+}
+/// Adds a node to the selection, or takes it out.
+fn State.also(mut s: State, id: u64) {
+    if s.chosen.contains(id) {
+        s.chosen.retain { c => c != id }
+        s.selected = if s.chosen.is_empty() { 0 } else { s.chosen[s.chosen.len() - 1] }
+    } else { s.chosen.push(id); s.selected = id }
+}
+fn State.pick_all(mut s: State) {
+    s.chosen = []
+    for n in s.g.nodes { s.chosen.push(n.id) }
+    s.selected = if s.chosen.is_empty() { 0 } else { s.chosen[s.chosen.len() - 1] }
+}
+/// The selecting rectangle on the canvas: left, top, right and bottom.
+fn State.box_at(s: State) -> (f32, f32, f32, f32) {
+    let p = s.world(s.last_x, s.last_y)
+    (std.f32.min(p.0, s.box_x), std.f32.min(p.1, s.box_y), std.f32.max(p.0, s.box_x), std.f32.max(p.1, s.box_y))
+}
+/// Begins a rectangle at a place on the canvas. `adding`: what is selected stays so.
+fn State.start_box(mut s: State, x: f32, y: f32, adding: bool) {
+    if !adding { s.pick(0) }
+    s.box_kept = s.chosen.clone()
+    s.box_x = x
+    s.box_y = y
+    s.moved = false
+    s.drag = .Box
+}
+/// Selects what the rectangle touches, besides what was kept from before.
+fn State.box_select(mut s: State) {
+    let b = s.box_at()
+    let all = s.box_kept.clone()
+    for n in s.g.nodes {
+        if n.x < b.2 && n.x + graph.W > b.0 && n.y < b.3 && n.y + graph.height(s.g, n) > b.1 && !all.contains(n.id) { all.push(n.id) }
+    }
+    s.selected = if all.is_empty() { 0 } else { all[all.len() - 1] }
+    s.chosen = move all
+}
+
 // ---- the Settings panel ----
 
+/// Whether a setting can be changed. Starting with Windows and updating need the copy that Setup installed.
+fn State.can_set(s: State, i: u64) -> bool { s.startup != 2 || (i != 1 && i != 6) }
 /// Its place on the screen: x, y, width and height.
 fn State.panel_at(s: State) -> (f32, f32, f32, f32) {
     let w = std.f32.min(460.0, s.w - 24.0)
@@ -188,7 +283,7 @@ fn State.panel_at(s: State) -> (f32, f32, f32, f32) {
 }
 fn State.panel_open(s: State) -> bool { if s.panel is .Some(p) { !p.closing } else { false } }
 fn State.switched(s: State, i: u64) -> bool {
-    match i { 0 => s.startup == 1, 1 => s.opts.tray, 2 => s.opts.reconnect, 3 => s.opts.notify, 4 => s.opts.motion, _ => s.opts.update }
+    match i { 0 => s.opts.guard, 1 => s.startup == 1, 2 => s.opts.tray, 3 => s.opts.reconnect, 4 => s.opts.notify, 5 => s.opts.motion, _ => s.opts.update }
 }
 fn State.panel_step(mut s: State, quick: f32, dt: f32) -> bool {
     let .Some(p) = s.panel else { return false }
@@ -216,7 +311,7 @@ fn State.bounds(s: State) -> (f32, f32, f32, f32) {
         l = std.f32.min(l, n.x)
         t = std.f32.min(t, n.y)
         r = std.f32.max(r, n.x + graph.W)
-        b = std.f32.max(b, n.y + graph.height(n))
+        b = std.f32.max(b, n.y + graph.height(s.g, n))
     }
     (l, t, r, b)
 }
@@ -258,6 +353,10 @@ fn State.sync(mut s: State) {
         if graph.index_of(s.g, l.id) is .Some(_) { looks.push(l.clone()) } else { s.ghosts.push(Ghost { id: l.id, x: l.x, y: l.y, alpha: l.alpha }) }
     }
     s.looks = move looks
+    let chosen: Vec<u64> = []
+    for id in s.chosen { if graph.index_of(s.g, id) is .Some(_) { chosen.push(id) } }
+    s.chosen = move chosen
+    if !s.chosen.contains(s.selected) { s.selected = 0 }
     let cables: Vec<Cable> = []
     for c in s.cables {
         if s.g.wires.contains(c.wire) { cables.push(c.clone()) } else { s.falling.push(Falling { rope: c.rope.clone(), color: c.color }) }
@@ -285,6 +384,7 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
         s.x += (s.to_x - s.x) * quick
         s.y += (s.to_y - s.y) * quick
         s.z += (s.to_z - s.z) * quick
+        if s.drag is .Box { s.box_select() } // the canvas moves under the mouse
         busy = 2
     } else { s.x = s.to_x; s.y = s.to_y; s.z = s.to_z }
 
@@ -300,9 +400,10 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
             busy = 2
         } else { s.looks[i].x = nx; s.looks[i].y = ny }
         if s.looks[i].alpha < 1.0 { s.looks[i].alpha = std.f32.min(s.looks[i].alpha + (if s.motion { dt * 6.0 } else { 1.0 }), 1.0); busy = 2 }
-        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id) }
+        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id), .Hop => s.hop_state(id) }
         if engine == ERROR && s.g.nodes[k].kind != .Connect { engine = OFF } // only the Connect node shows a failed try
-        let want = if engine == OFF { rgb(if s.selected == id { FAINT } else { EDGE }) } else { rgb(mix(EDGE, state_color(engine), 0.55)) }
+        let plain = if engine == OFF { EDGE } else { mix(EDGE, state_color(engine), 0.55) }
+        let want = rgb(if s.chosen.contains(id) { mix(plain, 0xFFFFFF, 0.5) } else { plain })
         if s.looks[i].edge.far(want) { s.looks[i].edge = toward(s.looks[i].edge, want, calm); busy = 2 } else { s.looks[i].edge = want }
     }
 
@@ -324,12 +425,12 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
         let w = s.cables[i].wire
         let a = s.plug(w.from, true)
         let b = s.plug(w.to, false)
-        let engine: u32 = OFF
-        let speed: f32 = 0.0
-        if s.wire_live(w) is .Some(k) { engine = s.live[k].engine; speed = s.live[k].speed }
+        let now = s.wire_state(w)
+        let engine = now.0
+        let speed = now.1
         let want = rgb(if engine == OFF || engine == ERROR { WIRE } else { state_color(engine) })
         if s.cables[i].color.far(want) { s.cables[i].color = toward(s.cables[i].color, want, calm); busy = 2 } else { s.cables[i].color = want }
-        let broken = engine == RECONNECTING || engine == LOST
+        let broken = engine == RECONNECTING || has_failed(engine)
         if broken != s.cables[i].rope.broken { s.cables[i].rope.broken = broken; rope.pluck(mut s.cables[i].rope, 3.0) }
         if s.motion {
             if !rope.resting(s.cables[i].rope) || s.end_moved(i, a, b) {
@@ -371,7 +472,7 @@ fn State.end_moved(s: State, i: u64, a: (f32, f32), b: (f32, f32)) -> bool {
 }
 fn State.profile_state(s: State, id: u64) -> u32 {
     let best: u32 = OFF
-    for l in s.live { if l.id % 1_000_000 == id && (is_active(l.engine) || best == OFF) { best = l.engine } }
+    for l in s.live { if graph.profile_of(l.id) == id && rank(l.engine) > rank(best) { best = l.engine } }
     best
 }
 fn State.menu_step(mut s: State, quick: f32, dt: f32) -> bool {

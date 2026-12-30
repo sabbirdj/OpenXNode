@@ -148,6 +148,13 @@ fn who_asked(name: u64) -> i32 needs { std.Unsafe, Api } {
     found
 }
 
+/// Forgets who asked for what, because the whole PC is moving to a VPN or back.
+fn forget_askers() needs { std.Unsafe, Api } {
+    Api.lock(DNS_LOCK)
+    let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
+    Api.unlock(DNS_LOCK)
+}
+
 fn is_guid(at: u64, g: Guid) -> bool needs { std.Unsafe } {
     if r32(at) != g.a || r16(at + 4) != g.b || r16(at + 6) != g.c { return false }
     for i in 0..8u64 { if r8(at + 8 + i) != g.d[i] { return false } }
@@ -226,7 +233,7 @@ pub fn dns_decide_main(unused: u64) -> u32 {
                 w64(HELD_COUNT, left)
                 let _ = Api.copy(HELD + i * HELD_SIZE, HELD + (i + 1) * HELD_SIZE, (left - i) * HELD_SIZE) // keeps their order
                 Api.unlock(DNS_LOCK)
-                lookup_decided(r64(h), r32(h + 8), h + 16, if who >= 0 { who } else { NO_VPN })
+                lookup_decided(r64(h), r32(h + 8), h + 16, if who == NOBODY { whole_slot() } else { who })
                 free(r64(h))
                 Api.lock(DNS_LOCK)
             }

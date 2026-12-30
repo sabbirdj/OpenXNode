@@ -2,10 +2,14 @@
 ///
 ///     Profile --> Apps --> Connect
 ///
+/// Several profiles can go into a Hop node first: a VPN through a VPN.
+///
+///     Profile, Profile --> Hop --> Apps --> Connect
+///
 /// This file has the rules, the saved format and the sizes, with nothing that needs a window.
 namespace openxnode.graph
 
-@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect }
+@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect, Hop }
 
 pub struct Node {
     id: u64
@@ -16,6 +20,8 @@ pub struct Node {
     name: str = ""
     /// Apps only.
     apps: Vec<str> = []
+    /// Apps only: it stands for the whole PC, and `apps` are the ones that stay off the VPN.
+    all: bool = false
     /// Profile only: the .ovpn file.
     path: str = ""
     /// Connect only: switched on. Never saved, so nothing connects by itself.
@@ -50,23 +56,24 @@ pub fn before(g: Graph, id: u64) -> u64 {
 
 // ---- wiring ----
 
-/// The kind a node's right side plugs into, and the kind its left side takes.
-pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
-pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Profile => .None, .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
+/// The kind of node that a wire grows when it is dropped in the open: from a node's right side, and from its left.
+pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Hop => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
+pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Profile => .None, .Hop => .Some(.Profile), .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
 
 pub fn can_join(g: Graph, from: u64, to: u64) -> bool {
     let .Some(a) = kind_of(g, from) else { return false }
     let .Some(b) = kind_of(g, to) else { return false }
-    kind_after(a) == .Some(b)
+    (a == .Profile && b == .Hop) || kind_after(a) == .Some(b)
 }
 
-/// Plugs `from` into `to`. A group of apps has one profile and one Connect, so an older wire makes way.
+/// Plugs `from` into `to`. A group of apps has one way in and one Connect, so an older wire makes way. A Hop node
+/// takes any number of profiles, and the last one that came is the last on the way.
 pub fn join(mut g: Graph, from: u64, to: u64) -> bool {
     if !can_join(g, from, to) { return false }
-    let into_apps = kind_of(g, to) == .Some(.Apps)
+    let into = kind_of(g, to) ?? .Connect
     let kept: Vec<Wire> = []
     for w in g.wires {
-        let old = if into_apps { w.to == to } else { w.from == from }
+        let old = match into { .Apps => w.to == to, .Hop => w.from == from && w.to == to, _ => w.from == from }
         if !old { kept.push(w) }
     }
     kept.push(Wire { from, to })
@@ -75,16 +82,59 @@ pub fn join(mut g: Graph, from: u64, to: u64) -> bool {
 }
 pub fn cut(mut g: Graph, wire: Wire) { g.wires.retain { w => w != wire } }
 
+/// The profiles that go into a Hop node, in the order that the traffic takes.
+pub fn hops(g: Graph, hop: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in g.wires { if w.to == hop { out.push(w.from) } }
+    out
+}
+/// Moves a profile one place forward on the way through a Hop node.
+pub fn move_up(mut g: Graph, hop: u64, place: u64) {
+    let last = g.wires.len()
+    let seen: u64 = 0
+    for i in 0..g.wires.len() {
+        if g.wires[i].to != hop { continue }
+        if seen == place && last < i {
+            let w = g.wires[i]
+            g.wires[i] = g.wires[last]
+            g.wires[last] = w
+            return
+        }
+        last = i
+        seen += 1
+    }
+}
+/// The profiles that a group of apps goes through, from the first to the last. Usually there is one.
+pub fn way(g: Graph, apps: u64) -> Vec<u64> {
+    let from = before(g, apps)
+    if kind_of(g, from) == .Some(.Hop) { hops(g, from) } else if from != 0 { [from] } else { [] }
+}
+/// Whether every profile on that way has a file.
+pub fn way_is_ready(g: Graph, apps: u64) -> bool {
+    let all = way(g, apps)
+    for p in all { if index_of(g, p) is .Some(i) { if g.nodes[i].path.is_empty() { return false } } else { return false } }
+    !all.is_empty()
+}
+
 pub fn add(mut g: Graph, kind: Kind, x: f32, y: f32) -> u64 {
     let id = next_id(g)
-    let groups: u64 = 1
-    for n in g.nodes { if n.kind == .Apps { groups += 1 } }
-    g.nodes.push(Node { id, kind, x, y, name: if kind == .Apps { "Apps $groups" } else { "" } })
+    let same: u64 = 1
+    for n in g.nodes { if n.kind == kind { same += 1 } }
+    let name = match kind { .Apps => "Apps $same", .Hop => if same > 1 { "Multi-hop $same" } else { "Multi-hop" }, _ => "" }
+    g.nodes.push(Node { id, kind, x, y, name })
     id
 }
 pub fn remove(mut g: Graph, id: u64) {
     g.wires.retain { w => w.from != id && w.to != id }
     g.nodes.retain { n => n.id != id }
+}
+/// Makes a group stand for the whole PC, or for no apps yet. Its apps would mean the opposite, so they go.
+pub fn set_all(mut g: Graph, id: u64, all: bool) {
+    let .Some(i) = index_of(g, id) else { return }
+    if g.nodes[i].kind != .Apps || g.nodes[i].all == all { return }
+    g.nodes[i].all = all
+    g.nodes[i].apps = []
+    if all { g.nodes[i].name = "Whole PC" } else if g.nodes[i].name == "Whole PC" { g.nodes[i].name = "Apps" }
 }
 /// The row that a node is in: its groups of apps, and what only they are wired to. A profile or Connect node that
 /// another row uses as well is not part of it.
@@ -92,16 +142,45 @@ pub fn row_of(g: Graph, id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     if index_of(g, id) is .None { return out }
     out.push(id)
-    for n in g.nodes { if n.kind == .Apps && n.id != id && (before(g, n.id) == id || after(g, n.id) == id) { out.push(n.id) } }
-    for n in g.nodes {
-        if n.kind == .Apps || n.id == id { continue }
-        let ours = false
-        let others = false
-        for w in g.wires {
-            if w.from != n.id && w.to != n.id { continue }
-            if out.contains(if w.from == n.id { w.to } else { w.from }) { ours = true } else { others = true }
+    for n in g.nodes { if n.kind == .Hop && n.id != id && hops(g, n.id).contains(id) { out.push(n.id) } }
+    for n in g.nodes { if n.kind == .Apps && n.id != id && (out.contains(before(g, n.id)) || after(g, n.id) == id) { out.push(n.id) } }
+    let grew = true
+    while grew { // a Hop node first, and then the profiles that only it uses
+        grew = false
+        for n in g.nodes {
+            if n.kind == .Apps || out.contains(n.id) { continue }
+            let ours = false
+            let others = false
+            for w in g.wires {
+                if w.from != n.id && w.to != n.id { continue }
+                let other = if w.from == n.id { w.to } else { w.from }
+                // What comes into a Hop node says nothing about whose it is.
+                if out.contains(other) { ours = true } else if n.kind != .Hop || w.from == n.id { others = true }
+            }
+            if ours && !others { out.push(n.id); grew = true }
         }
-        if ours && !others { out.push(n.id) }
+    }
+    out
+}
+/// Copies nodes, with the wires between them, a little to the side. Gives the new ones.
+pub fn copy_nodes(mut g: Graph, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let old: Vec<u64> = []
+    for id in ids {
+        let .Some(i) = index_of(g, id) else { continue }
+        let copy = Node { id: next_id(g), on: false, ..g.nodes[i].clone() }
+        copy.x += 30.0
+        copy.y += 30.0
+        if !copy.name.is_empty() { copy.name.push(" copy") }
+        old.push(id)
+        out.push(copy.id)
+        g.nodes.push(move copy)
+    }
+    for w in g.wires.clone() {
+        let from: u64 = 0
+        let to: u64 = 0
+        for k in 0..old.len() { if old[k] == w.from { from = out[k] }; if old[k] == w.to { to = out[k] } }
+        if from != 0 && to != 0 { let _ = join(mut g, from, to) }
     }
     out
 }
@@ -133,7 +212,7 @@ pub fn drop_files(mut g: Graph, files: Vec<str>, x: f32, y: f32) -> Dropped {
     let out = Dropped {}
     let empty: u64 = 0
     for n in g.nodes {
-        if n.kind == .Profile && n.path.is_empty() && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(n) { empty = n.id }
+        if n.kind == .Profile && n.path.is_empty() && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(g, n) { empty = n.id }
     }
     for file in files {
         let there: u64 = 0
@@ -144,7 +223,7 @@ pub fn drop_files(mut g: Graph, files: Vec<str>, x: f32, y: f32) -> Dropped {
         empty = 0
         if id == 0 {
             let left = std.f32.round((x - W / 2.0) / 12.0) * 12.0
-            id = add(mut g, .Profile, left, free_below(g, left, y - 20.0, height(Node { id: 0, kind: .Profile })))
+            id = add(mut g, .Profile, left, free_below(g, left, y - 20.0, height(g, Node { id: 0, kind: .Profile })))
         }
         if index_of(g, id) is .Some(i) { g.nodes[i].path = file.clone(); g.nodes[i].name = "" }
         out.added.push(id)
@@ -158,7 +237,7 @@ pub struct DroppedApps { group: u64 = 0, added: Vec<str> = [], is_new: bool = fa
 pub fn drop_apps(mut g: Graph, apps: Vec<str>, x: f32, y: f32) -> DroppedApps {
     let out = DroppedApps {}
     if apps.is_empty() { return out }
-    for n in g.nodes { if n.kind == .Apps && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(n) { out.group = n.id } } // later ones are in front
+    for n in g.nodes { if n.kind == .Apps && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(g, n) { out.group = n.id } } // later ones are in front
     if out.group == 0 {
         let left = std.f32.round((x - W / 2.0) / 12.0) * 12.0
         let rows = std.num.min(apps.len(), MOST_DROPPED)
@@ -167,7 +246,7 @@ pub fn drop_apps(mut g: Graph, apps: Vec<str>, x: f32, y: f32) -> DroppedApps {
     }
     let .Some(i) = index_of(g, out.group) else { return out }
     for exe in apps {
-        if has(g.nodes[i], exe) { continue }
+        if holds(g.nodes[i].apps, exe) { continue }
         if out.added.len() >= MOST_DROPPED { out.too_many = true; break }
         g.nodes[i].apps.push(exe.clone())
         out.added.push(exe.clone())
@@ -182,8 +261,8 @@ priv fn free_below(g: Graph, x: f32, y: f32, tall: f32) -> f32 {
     while moved {
         moved = false
         for n in g.nodes {
-            if x >= n.x + W || n.x >= x + W || at >= n.y + height(n) || n.y >= at + tall { continue }
-            at = std.f32.ceil((n.y + height(n) + 20.0) / 12.0) * 12.0
+            if x >= n.x + W || n.x >= x + W || at >= n.y + height(g, n) || n.y >= at + tall { continue }
+            at = std.f32.ceil((n.y + height(g, n) + 20.0) / 12.0) * 12.0
             moved = true
         }
     }
@@ -193,31 +272,43 @@ priv fn free_below(g: Graph, x: f32, y: f32, tall: f32) -> f32 {
 // ---- which VPNs to run ----
 
 /// One VPN: everything that reaches a Connect node from one profile.
-pub struct Session { id: u64, connect: u64, profile: u64, name: str, path: str, apps: Vec<str> }
+/// `whole`: it also has every app that no other VPN has, except those in `out`.
+/// `via`: the VPN that it goes through, or 0. One that others go through may have no apps of its own.
+pub struct Session { id: u64, connect: u64, profile: u64, name: str, path: str, apps: Vec<str>, whole: bool = false, out: Vec<str> = [], via: u64 = 0 }
 pub struct Clash { app: str, used_by: str }
 
-pub fn session_id(connect: u64, profile: u64) -> u64 { connect * 1_000_000 + profile }
-/// The VPN a group of apps belongs to, whether or not it is running. 0: not fully wired.
-pub fn session_of(g: Graph, apps: u64) -> u64 {
-    let p = before(g, apps)
+pub fn session_id(connect: u64, profile: u64) -> u64 { hop_id(connect, 0, profile) }
+/// A VPN that goes through the ones before it in a Hop node. The first one there is an ordinary VPN.
+pub fn hop_id(connect: u64, hop: u64, profile: u64) -> u64 { (connect * 1_000_000 + hop) * 1_000_000 + profile }
+pub fn connect_of(id: u64) -> u64 { id / 1_000_000_000_000 }
+pub fn profile_of(id: u64) -> u64 { id % 1_000_000 }
+/// The VPNs a group of apps goes through, from the first to the last, whether or not they are running. None: it isn't fully wired.
+pub fn sessions_of(g: Graph, apps: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
     let c = after(g, apps)
-    if p == 0 || c == 0 { 0 } else { session_id(c, p) }
+    if c == 0 { return out }
+    for p in way(g, apps) { out.push(hop_id(c, if out.is_empty() { 0 } else { before(g, apps) }, p)) }
+    out
+}
+/// The VPN a group of apps belongs to: the last of those. 0: not fully wired.
+pub fn session_of(g: Graph, apps: u64) -> u64 {
+    let all = sessions_of(g, apps)
+    if all.is_empty() { 0 } else { all[all.len() - 1] }
 }
 
 // ---- opening one app through its VPN ----
 
-priv fn has(n: Node, exe: str) -> bool {
-    for a in n.apps { if std.text.eq_ignore_ascii_case(a, exe) { return true } }
+priv fn has(n: Node, exe: str) -> bool { !n.all && holds(n.apps, exe) }
+pub fn holds(apps: Vec<str>, exe: str) -> bool {
+    for a in apps { if std.text.eq_ignore_ascii_case(a, exe) { return true } }
     false
 }
 /// The group that an app is opened with: one that is switched on, or else the first that is ready. 0: none is.
 pub fn group_for(g: Graph, exe: str) -> u64 {
     let found: u64 = 0
     for n in g.nodes {
-        if n.kind != .Apps || !has(n, exe) { continue }
-        let .Some(p) = index_of(g, before(g, n.id)) else { continue }
+        if n.kind != .Apps || !has(n, exe) || !way_is_ready(g, n.id) { continue }
         let .Some(c) = index_of(g, after(g, n.id)) else { continue }
-        if g.nodes[p].path.is_empty() { continue }
         if g.nodes[c].on { return n.id }
         if found == 0 { found = n.id }
     }
@@ -232,10 +323,16 @@ pub fn set_up(mut g: Graph, exe: str, file: str) {
     let x = g.nodes[a].x
     let y = g.nodes[a].y
     let profile = before(g, apps)
+    let into = apps
+    if kind_of(g, profile) == .Some(.Hop) { // the first profile there that still needs a file, or a new one
+        into = profile
+        profile = 0
+        for p in hops(g, into) { if index_of(g, p) is .Some(i) { if profile == 0 && g.nodes[i].path.is_empty() { profile = p } } }
+    }
     if profile == 0 {
         for n in g.nodes { if n.kind == .Profile && std.text.eq_ignore_ascii_case(n.path, file) { profile = n.id } }
         if profile == 0 { profile = add(mut g, .Profile, x - STEP_X, y) }
-        let _ = join(mut g, profile, apps)
+        let _ = join(mut g, profile, into)
     }
     if index_of(g, profile) is .Some(p) {
         if !std.text.eq_ignore_ascii_case(g.nodes[p].path, file) { g.nodes[p].name = "" }
@@ -258,9 +355,9 @@ priv fn room_for(mut g: Graph, exe: str) -> u64 {
     let end: f32 = 0.0
     for n in g.nodes {
         if n.x < left { left = n.x }
-        if n.y + height(n) + 40.0 > end { end = n.y + height(n) + 40.0 }
-        if id != 0 || n.kind != .Apps || !n.apps.is_empty() { continue }
-        if index_of(g, before(g, n.id)) is .Some(p) { if g.nodes[p].path.is_empty() { id = n.id } }
+        if n.y + height(g, n) + 40.0 > end { end = n.y + height(g, n) + 40.0 }
+        if id != 0 || n.kind != .Apps || n.all || !n.apps.is_empty() { continue }
+        if index_of(g, before(g, n.id)) is .Some(p) { if g.nodes[p].kind == .Profile && g.nodes[p].path.is_empty() { id = n.id } }
     }
     if id == 0 { id = add(mut g, .Apps, left + STEP_X, std.f32.ceil(end / 12.0) * 12.0) }
     if index_of(g, id) is .Some(i) {
@@ -270,21 +367,42 @@ priv fn room_for(mut g: Graph, exe: str) -> u64 {
     id
 }
 
+/// Every VPN on the way of each group whose Connect node is on, those that others go through included.
 priv fn collect(g: Graph) -> Vec<Session> {
     let out: Vec<Session> = []
     for n in g.nodes {
-        if n.kind != .Apps || n.apps.is_empty() { continue }
+        if n.kind != .Apps || rows(n) == 0 || !way_is_ready(g, n.id) { continue }
         let .Some(c) = index_of(g, after(g, n.id)) else { continue }
-        let .Some(p) = index_of(g, before(g, n.id)) else { continue }
-        if !g.nodes[c].on || g.nodes[p].path.is_empty() { continue }
-        let id = session_id(g.nodes[c].id, g.nodes[p].id)
+        if !g.nodes[c].on { continue }
         let at: Option<u64> = .None
-        for i in 0..out.len() { if out[i].id == id { at = .Some(i) } }
-        if at is .Some(i) { for a in n.apps { out[i].apps.push(a.clone()) } }
-        else { out.push(Session { id, connect: g.nodes[c].id, profile: g.nodes[p].id, name: n.name.clone(), path: g.nodes[p].path.clone(), apps: n.apps.clone() }) }
+        let via: u64 = 0
+        for id in sessions_of(g, n.id) {
+            at = .None
+            for i in 0..out.len() { if out[i].id == id { at = .Some(i) } }
+            if at is .None {
+                let .Some(p) = index_of(g, profile_of(id)) else { continue }
+                at = .Some(out.len())
+                out.push(Session { id, connect: g.nodes[c].id, profile: g.nodes[p].id, name: n.name.clone(), path: g.nodes[p].path.clone(), apps: [], via })
+            }
+            via = id
+        }
+        let .Some(i) = at else { continue }
+        if n.all && out[i].whole { continue }
+        for a in n.apps { if n.all { out[i].out.push(a.clone()) } else { out[i].apps.push(a.clone()) } }
+        if n.all { out[i].whole = true }
     }
     out
 }
+
+/// A VPN's apps the way the engine takes them: one on each line, then "*" if it has the whole PC, and the apps that
+/// stay off it.
+pub fn lines(v: Session) -> str {
+    let all = v.apps.clone()
+    if v.whole { all.push("*"); for a in v.out { all.push(a.clone()) } }
+    std.text.join(all, "\n")
+}
+/// Whether those lines have the whole PC.
+pub fn has_whole(lines: str) -> bool { "\n$lines\n".contains("\n*\n") }
 
 /// The VPNs that should be running. An app can only be on one, and the one already running keeps it.
 pub fn sessions(g: Graph, running: Vec<u64>) -> (Vec<Session>, Option<Clash>) {
@@ -305,22 +423,43 @@ pub fn sessions(g: Graph, running: Vec<u64>) -> (Vec<Session>, Option<Clash>) {
                 for b in mine { if std.text.eq_ignore_ascii_case(a, b) { taken = true } }
                 if !taken { mine.push(a.clone()) }
             }
-            if !mine.is_empty() { out.push(Session { id: s.id, connect: s.connect, profile: s.profile, name: s.name.clone(), path: s.path.clone(), apps: move mine }) }
+            let whole = s.whole
+            if whole { for o in out { if o.whole { whole = false; clash = .Some(Clash { app: "The whole PC", used_by: o.name.clone() }) } } }
+            if !mine.is_empty() || whole { out.push(Session { apps: move mine, whole, ..s.clone() }) }
         }
     }
-    (move out, move clash)
+    // The VPNs that these go through are needed as well, and come first.
+    let ordered: Vec<Session> = []
+    for s in out {
+        let chain: Vec<Session> = [s.clone()] // from the last to the first
+        while chain[chain.len() - 1].via != 0 && chain.len() < 100 {
+            let id = chain[chain.len() - 1].via
+            let next: Option<Session> = .None
+            for o in all { if o.id == id { next = .Some(Session { apps: [], whole: false, ..o.clone() }) } }
+            for o in out { if o.id == id { next = .Some(o.clone()) } }
+            if next is .Some(o) { chain.push(o.clone()) } else { break }
+        }
+        for k in 0..chain.len() {
+            let c = chain[chain.len() - 1 - k]
+            let there = false
+            for o in ordered { if o.id == c.id { there = true } }
+            if !there { ordered.push(c.clone()) }
+        }
+    }
+    (move ordered, move clash)
 }
 
 /// What the engine was last told about a VPN.
-pub struct Run { id: u64, path: str, apps: str }
+pub struct Run { id: u64, path: str, apps: str, via: u64 = 0 }
 @derive(Eq, Copy, Show) pub enum Step { Start(u64), Stop(u64), Apps(u64) }
 
-/// How to get from what is running to what should be. `busy` are VPNs the engine still has open.
+/// How to get from what is running to what should be. `busy` are VPNs the engine still has open. One that has another
+/// file now, or another way out, is started over a running one: that never lets its apps out in between.
 pub fn steps(runs: Vec<Run>, want: Vec<Session>, busy: Vec<u64>) -> Vec<Step> {
     let out: Vec<Step> = []
     for r in runs {
         let keep = false
-        for w in want { if w.id == r.id && w.path == r.path { keep = true } }
+        for w in want { if w.id == r.id { keep = true } }
         if !keep { out.push(.Stop(r.id)) }
     }
     for w in want {
@@ -328,7 +467,7 @@ pub fn steps(runs: Vec<Run>, want: Vec<Session>, busy: Vec<u64>) -> Vec<Step> {
         for r in runs {
             if r.id != w.id { continue }
             known = true
-            if r.path == w.path && r.apps != std.text.join(w.apps, "\n") { out.push(.Apps(w.id)) }
+            if r.path != w.path || r.via != w.via { out.push(.Start(w.id)) } else if r.apps != lines(w) { out.push(.Apps(w.id)) }
         }
         if !known && !busy.contains(w.id) { out.push(.Start(w.id)) }
     }
@@ -344,52 +483,61 @@ pub const ROW: f32 = 32.0
 /// How far down a node its plugs are.
 pub const PLUG_Y: f32 = 58.0
 
-pub fn height(n: Node) -> f32 {
+/// How many rows a group shows: one for the whole PC, then one for each app.
+pub fn rows(n: Node) -> u64 { n.apps.len() + (if n.all { 1 } else { 0 }) }
+pub fn height(g: Graph, n: Node) -> f32 {
     match n.kind {
         .Profile => 122.0
-        .Apps => HEAD + n.apps.len().to_f32() * ROW + 46.0
+        .Apps => HEAD + rows(n).to_f32() * ROW + 46.0
         .Connect => 146.0
+        .Hop => { let k = hops(g, n.id).len(); HEAD + k.to_f32() * ROW + (if k < 2 { 48.0 } else { 30.0 }) }
     }
 }
 
-/// Lines everything up in rows, one per Connect node.
+/// Lines everything up in rows, one per Connect node. Hop nodes get a column of their own.
 pub fn tidy(mut g: Graph) {
     let placed: Vec<u64> = []
     let y: f32 = 0.0
     let order: Vec<u64> = []
-    for n in g.nodes { if n.kind == .Connect { order.push(n.id) } }
+    let apps_x = STEP_X
+    for n in g.nodes { if n.kind == .Connect { order.push(n.id) }; if n.kind == .Hop { apps_x = STEP_X * 2.0 } }
     order.push(0) // then the groups with no Connect
     for c in order {
         let top = y
         for i in 0..g.nodes.len() {
             if g.nodes[i].kind != .Apps || after(g, g.nodes[i].id) != c { continue }
             let id = g.nodes[i].id
-            g.nodes[i].x = STEP_X
+            g.nodes[i].x = apps_x
             g.nodes[i].y = y
-            let tall = height(g.nodes[i])
-            let p = before(g, id)
-            if !placed.contains(p) {
-                if index_of(g, p) is .Some(k) {
-                    g.nodes[k].x = 0.0
-                    g.nodes[k].y = y
-                    placed.push(p)
-                    if height(g.nodes[k]) > tall { tall = height(g.nodes[k]) }
-                }
-            }
+            let tall = std.f32.max(height(g, g.nodes[i]), place_before(mut g, mut placed, before(g, id), y))
             y += tall + 48.0
         }
         if index_of(g, c) is .Some(k) {
-            g.nodes[k].x = STEP_X * 2.0
+            g.nodes[k].x = apps_x + STEP_X
             g.nodes[k].y = top
-            if y < top + height(g.nodes[k]) + 48.0 { y = top + height(g.nodes[k]) + 48.0 }
+            if y < top + height(g, g.nodes[k]) + 48.0 { y = top + height(g, g.nodes[k]) + 48.0 }
         }
     }
-    for i in 0..g.nodes.len() {
-        if g.nodes[i].kind != .Profile || placed.contains(g.nodes[i].id) { continue }
-        g.nodes[i].x = 0.0
-        g.nodes[i].y = y
-        y += height(g.nodes[i]) + 48.0
+    for kind in [Kind.Hop, .Profile] { // those that no group uses
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].kind != kind || placed.contains(g.nodes[i].id) { continue }
+            y += place_before(mut g, mut placed, g.nodes[i].id, y) + 48.0
+        }
     }
+}
+/// Puts a profile, or a Hop node with its profiles, at its place from `y` down. Gives how much room they take: nothing if they have a place already.
+priv fn place_before(mut g: Graph, mut placed: Vec<u64>, id: u64, y: f32) -> f32 {
+    let .Some(k) = index_of(g, id) else { return 0.0 }
+    if placed.contains(id) { return 0.0 }
+    placed.push(id)
+    let hop = g.nodes[k].kind == .Hop
+    g.nodes[k].x = if hop { STEP_X } else { 0.0 }
+    g.nodes[k].y = y
+    let tall = height(g, g.nodes[k])
+    if !hop { return tall }
+    let end = y
+    for p in hops(g, id) { let h = place_before(mut g, mut placed, p, end); if h > 0.0 { end += h + 20.0 } }
+    std.f32.max(tall, end - y - 20.0)
 }
 
 // ---- names ----
@@ -422,9 +570,10 @@ pub fn rename(mut g: Graph, id: u64, name: str) {
 pub fn write(g: Graph) -> str {
     let out: str = "graph=1\n"
     for n in g.nodes {
-        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect" }
+        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect", .Hop => "hop" }
         out.push("node=${n.id} $kind ${n.x.to_i64()} ${n.y.to_i64()}\n")
-        if n.kind == .Apps { out.push("name=${n.name}\n") }
+        if n.kind == .Apps || n.kind == .Hop { out.push("name=${n.name}\n") }
+        if n.all { out.push("all=1\n") }
         if n.kind == .Profile {
             if !n.name.is_empty() { out.push("name=${n.name}\n") }
             out.push("path=${n.path}\n")
@@ -445,7 +594,7 @@ pub fn read(text: str) -> Graph {
         let value = raw[at + 1..].clone()
         let part = value.split(" ")
         if key == "node" && part.len() == 4 {
-            let kind: Kind = if part[1] == "profile" { .Profile } else if part[1] == "apps" { .Apps } else { .Connect }
+            let kind: Kind = if part[1] == "profile" { .Profile } else if part[1] == "apps" { .Apps } else if part[1] == "hop" { .Hop } else { .Connect }
             let id = std.num.parse_u64(part[0]) ?? 0
             if id == 0 || id >= 1_000_000 || index_of(g, id) is .Some(_) { continue }
             g.nodes.push(Node { id, kind, x: (std.num.parse_i64(part[2]) ?? 0).to_f32(), y: (std.num.parse_i64(part[3]) ?? 0).to_f32() })
@@ -454,6 +603,7 @@ pub fn read(text: str) -> Graph {
         if g.nodes.is_empty() { continue }
         let last = g.nodes.len() - 1
         if key == "name" { g.nodes[last].name = value.clone() }
+        if key == "all" && g.nodes[last].kind == .Apps { g.nodes[last].all = true }
         if key == "path" { g.nodes[last].path = value.clone() }
         if key == "app" && !value.is_empty() { g.nodes[last].apps.push(value.clone()) }
     }

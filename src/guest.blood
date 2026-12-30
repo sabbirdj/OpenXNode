@@ -1,5 +1,6 @@
 /// For the real VPN test (setup/try-shortcut.ps1): stands in for a program that people open through a VPN. It
-/// notes how much it may do, sends 400 KB, and stays open until it is told to close.
+/// notes how much it may do, sends 400 KB, and stays open until it is told to close. If its first argument is an
+/// address of this PC, it sends from there, as programs do that pick a network adapter themselves.
 namespace openxnode.guest
 
 pub shareable extern service Rights {
@@ -31,7 +32,12 @@ pub fn main() -> u8 {
         let _ = openxnode.win.Net.startup(0x0202, m)
         let _ = openxnode.win.Api.fill(m, 0, 2048)
         stage("network")
+        let args = openxnode.win.arguments()
+        let first = if args.is_empty() { "" } else { args[0].clone() }
         let s = openxnode.win.Net.socket(2, 2, 0)
+        openxnode.win.w16(m, 2)
+        openxnode.win.w32(m + 4, openxnode.win.parse_ip(first)) // 0 is any of them
+        if openxnode.win.Net.bind(s, m, 16) != 0 { return 81 }
         openxnode.win.w16(m, 2)
         openxnode.win.put_net16(m + 2, 9999)
         openxnode.win.w32(m + 4, 0x057100CB) // 203.0.113.5, which nobody has
@@ -42,8 +48,6 @@ pub fn main() -> u8 {
         stage("sent")
         let me = openxnode.win.my_path()
         let name = me[openxnode.win.parent(me).len() + 1..].clone()
-        let args = openxnode.win.arguments()
-        let first = if args.is_empty() { "" } else { args[0].clone() }
         let t = "${openxnode.win.Api.tick()}"
         let zeros = "00000000000000000000"
         // A new file each time: one from an earlier run may belong to an administrator.

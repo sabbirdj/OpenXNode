@@ -326,7 +326,7 @@ fn ask() -> u8 needs { std.Unsafe, openxnode.Window, openxnode.win.Api, openxnod
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Installer, openxnode.win.Http, openxnode.win.Run, openxnode.win.Desk } {
+        provide { openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Installer, openxnode.win.Http, openxnode.win.Run, openxnode.win.Desk, openxnode.win.Wall } {
             let _ = openxnode.win.Api.safe_dlls(0x800) // never load a DLL that sits beside a downloaded Setup
             openxnode.win.ready()
             openxnode.win.turn(openxnode.win.DESKTOP_LINK, true)

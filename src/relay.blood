@@ -15,8 +15,9 @@ const WOULD_BLOCK: i32 = 10035
 
 // A connection has two sides: 0 is the app, 1 the server. Its two sockets (8 each); whether the server's side is
 // still connecting (4); for each side, whether it has finished and whether the other was told (4 each); broken;
-// the flow it belongs to: address, generation (4 each), port (2); VPN, epoch, whose it is (4 each). Then for each
-// side where its waiting bytes begin and how many there are (8 each), and then room for them.
+// the flow it belongs to: address, generation (4 each), port (2); the port of the socket to the server (2); VPN, epoch,
+// whose it is (4 each). Then for each side where its waiting bytes begin and how many there are (8 each), and then room
+// for them.
 const C_CONNECTING: u64 = 16
 const C_EOF: u64 = 20
 const C_TOLD: u64 = 28
@@ -24,6 +25,7 @@ const C_DEAD: u64 = 36
 const C_ADDRESS: u64 = 40
 const C_GEN: u64 = 44
 const C_PORT: u64 = 48
+const C_OWN: u64 = 50
 const C_SLOT: u64 = 52
 const C_EPOCH: u64 = 56
 const C_PID: u64 = 60
@@ -44,12 +46,14 @@ fn hang_up(s: u64, rude: bool) needs { std.Unsafe, Api, Net } {
     let _ = Net.close(s)
 }
 fn drop_conn(c: u64, rude: bool) needs { std.Unsafe, Api, Net } {
-    hang_up(conn_socket(c, 0), rude)
-    hang_up(conn_socket(c, 1), rude)
+    let own = OWN_TCP + r16(c + C_OWN).to_u64() * 8
     Api.lock(FLOW_LOCK)
+    if r16(c + C_OWN) != 0 { w64(own, r64(own) | OVER) } // before it closes, because anyone can have the port after that
     let f = find_flow(r32(c + C_ADDRESS), r16(c + C_PORT))
     if f != 0 { if r32(f + F_GEN) == r32(c + C_GEN) { w64(f + F_DEAD, Api.tick()) } }
     Api.unlock(FLOW_LOCK)
+    hang_up(conn_socket(c, 0), rude)
+    hang_up(conn_socket(c, 1), rude)
     free(c)
 }
 
@@ -60,7 +64,8 @@ fn accept_one() needs { std.Unsafe, Api, Net } {
     let len: i32 = 16
     let a = Net.accept(r64(LISTENER) - 1, m, mut len)
     if a == INVALID { return }
-    let from = r32(m + 4)
+    let from = r32(m + 4) // the stand-in
+    let server: u32 = 0
     let to_port: u16 = 0
     let via: u32 = 0
     let c = if r64(CONN_COUNT) < MOST_CONNS { alloc(C_DATA + 2 * BUF) } else { 0 }
@@ -69,10 +74,11 @@ fn accept_one() needs { std.Unsafe, Api, Net } {
         let f = find_flow(from, net16(m + 2))
         if f != 0 && r32(f + F_ACCEPTED) == 0 && r64(f + F_DEAD) == 0 {
             w32(f + F_ACCEPTED, 1)
+            server = r32(f + F_ADDRESS)
             to_port = r16(f + F_TO_PORT)
             via = r32(f + F_VIA)
             w32(c + C_GEN, r32(f + F_GEN))
-            w32(c + C_ADDRESS, r32(f + F_ADDRESS))
+            w32(c + C_ADDRESS, from)
             w16(c + C_PORT, r16(f + F_PORT))
             w32(c + C_SLOT, r32(f + F_SLOT))
             w32(c + C_PID, r32(f + F_PID))
@@ -87,12 +93,16 @@ fn accept_one() needs { std.Unsafe, Api, Net } {
     w32(c + C_CONNECTING, 1)
     w16(m + 16, 2)
     put_net16(m + 18, to_port)
-    w32(m + 20, if via != 0 { via } else { from })
+    w32(m + 20, if via != 0 { via } else { server })
     w32(m + 40, 1)
     let _ = no_waiting(a)
     let _ = Net.set_option(a, 6, 1, m + 40, 4)
     if b == INVALID { drop_conn(c, true); return }
     if !bind_to_vpn(b, r32(c + C_SLOT).to_i32()) || !no_waiting(b) { drop_conn(c, true); return }
+    Api.lock(FLOW_LOCK)
+    w16(c + C_OWN, claim(b, OWN_TCP))
+    Api.unlock(FLOW_LOCK)
+    if r16(c + C_OWN) == 0 { drop_conn(c, true); return }
     let _ = Net.set_option(b, 6, 1, m + 40, 4)
     if Net.connect(b, m + 16, 16) != 0 { if Net.error() != WOULD_BLOCK { drop_conn(c, true); return } }
     w64(CONNS + r64(CONN_COUNT) * 8, c)
@@ -147,8 +157,23 @@ fn conn_event(c: u64, side: u64, what: u32) needs { std.Unsafe, Api, Net } {
     }
 }
 
+/// Hands answers to pings back to whoever asked. Windows gives them whole, from their first byte.
+fn ping_reply(a: u64) needs { std.Unsafe, Api, Net, Divert } {
+    for _ in 0..64u64 {
+        let len: i32 = 16
+        let got = Net.recv_from(r64(a + A_SOCKET), REPLY, 65535, 0, REPLY + 0x10100, mut len)
+        if got < 0 { return }
+        let n = got.to_u64()
+        let head = (r8(REPLY) & 15).to_u64() * 4
+        if n < head + 8 || head < IP4 || r8(REPLY + head) != 0 { continue }
+        put_net16(REPLY + 2, n.to_u16())
+        w32(REPLY + 16, r32(a + A_ADDRESS))
+        deliver(REPLY, got.to_u32(), r32(a + A_INDEX), r32(a + A_SUB), false)
+    }
+}
 /// Hands answers that came in on a VPN socket back to its app.
 fn udp_reply(a: u64) needs { std.Unsafe, Api, Net, Divert } {
+    if r32(a + A_PING) != 0 { ping_reply(a); return }
     let v6 = r32(a + A_V6) != 0
     let v = vpn(r32(a + A_SLOT).to_i32())
     let head = (if v6 { IP6 } else { IP4 }) + UDP
@@ -196,6 +221,7 @@ fn sweep_assocs(all: bool) needs { std.Unsafe, Api, Net } {
         let most: u64 = if r32(a + A_DNS) != 0 { 15000 } else { 120000 }
         if all || r32(a + A_EPOCH) != r32(vpn(r32(a + A_SLOT).to_i32()) + V_EPOCH) || age(now, r64(a + A_SEEN)) > most {
             w64(link, r64(a))
+            if r32(a + A_PING) == 0 { w64(OWN_UDP + r16(a + A_OWN).to_u64() * 8, 0) }
             let _ = Net.close(r64(a + A_SOCKET))
             free(a)
         } else { link = a }
