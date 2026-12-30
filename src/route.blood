@@ -16,6 +16,9 @@
 /// Some programs, such as those for torrents, send from every adapter that they find, also a VPN's. That doesn't
 /// decide anything here: they go where their app belongs, like the rest. This program knows its own sockets by port.
 ///
+/// A place in the lists of VPNs can also stand for networks of this PC, such as Ethernet and Wi-Fi (networks.blood).
+/// Then each connection gets one of its lines. What leaves on the right one already passes untouched.
+///
 /// This file has what they share, and starts and stops the driver. packets.blood decides about each packet.
 namespace openxnode.win
 
@@ -90,6 +93,29 @@ const V_DNS_SINCE: u64 = 24
 const V_CONNS: u64 = 32
 const V_BYTES: u64 = 40
 const V_BLOCKED: u64 = 48
+/// 0: a VPN. Anything else: these are networks of this PC, such as Ethernet and Wi-Fi, and this is how they are used.
+const V_KIND: u64 = 56
+const ONE: u32 = 1    // a single one
+const SPEED: u32 = 2  // each connection takes the one with the most room
+const STEADY: u32 = 3 // and so does each server, which then stays there
+const BACKUP: u32 = 4 // the first that works, and nothing else
+
+/// The lines of a place that stands for networks, the most preferred first: 8 of 64 bytes for each. Address (0: it can't be
+/// used now), adapter, epoch, DNS server, connections of the relay, others, the most KB a second (4 each), and when
+/// something last came in (8). `V_ADDRESS`, `V_INDEX` and `V_DNS` are those of the first that works.
+const NET_LINES: u64 = ROUTE + 0x10000
+const MOST_LINES: u64 = 8
+const L_ADDRESS: u64 = 0
+const L_INDEX: u64 = 4
+const L_EPOCH: u64 = 8
+const L_DNS: u64 = 12
+const L_OPEN: u64 = 16
+const L_DIRECT: u64 = 20
+const L_RATE: u64 = 24
+const L_HEARD: u64 = 32
+const L_ASKED_FROM: u64 = 40 // its address, also while it can't be used
+/// Which line a server or a program's port was given: 2048 of 16 bytes. What it is about, and the line with a count.
+const GIVEN: u64 = ROUTE + 0x12000
 
 const LOCAL_CACHE: u64 = ROUTE + 0x2000 // 1024 of 16 bytes: address, whether it is near, when
 const FLOWS: u64 = ROUTE + 0x8000       // 4096 lists
@@ -108,6 +134,14 @@ const STAYS: u64 = PORTS + 0x100000 // connections that go on as they are, and i
 const OVER: u64 = 0x100000000
 
 fn vpn(slot: i32) -> u64 { VPNS + slot.to_u64() * 64 }
+fn line_at(slot: i32, i: i32) -> u64 { NET_LINES + slot.to_u64() * 512 + i.to_u64() * 64 }
+/// Whether a place stands for networks of this PC instead of a VPN.
+fn is_net(slot: i32) -> bool needs { std.Unsafe } { slot >= 0 && slot < NOWHERE && r32(vpn(slot) + V_KIND) != 0 }
+/// Goes up when connections from before must end, for a place and one of its lines.
+fn epoch_of(slot: i32, line: i32) -> u32 needs { std.Unsafe } {
+    let own: u32 = if slot < NOWHERE { r32(line_at(slot, line) + L_EPOCH) } else { 0 }
+    std.u32.wrapping_add(r32(vpn(slot) + V_EPOCH), own)
+}
 
 // ---- small things ----
 
@@ -155,6 +189,35 @@ pub fn route_set_vpn(slot: u64, address: u32, index: u32) needs { std.Unsafe, Ap
     if address != 0 && whole_slot() == slot.to_i32() { route_recheck() } // what was let out to find the server ends here
     wake()
 }
+/// One line of a place that stands for networks. Address 0: it can't be used. True if that is new.
+fn route_set_line(slot: u64, i: u64, address: u32, index: u32, dns: u32) -> bool needs { std.Unsafe, Api } {
+    let l = line_at(slot.to_i32(), i.to_i32())
+    if r32(l + L_ADDRESS) == address && (address == 0 || (r32(l + L_INDEX) == index && r32(l + L_DNS) == dns)) { return false }
+    let same = r32(l + L_ADDRESS) == address && r32(l + L_INDEX) == index
+    if !same { w32(l + L_ADDRESS, 0) }
+    w32(l + L_INDEX, index)
+    w32(l + L_DNS, dns)
+    if !same { let _ = add32(l + L_EPOCH, 1); w32(l + L_DIRECT, 0) }
+    w32(l + L_ADDRESS, address)
+    true
+}
+/// After a change to the lines: what counts for the whole place, and an end to what went over a line that is gone.
+fn route_lines_set(slot: u64) needs { std.Unsafe, Api, Net } {
+    let s = slot.to_i32()
+    let v = vpn(s)
+    let first = home_line(s)
+    let address: u32 = if first >= 0 { r32(line_at(s, first) + L_ADDRESS) } else { 0 }
+    if first >= 0 {
+        w32(v + V_INDEX, r32(line_at(s, first) + L_INDEX))
+        if r32(v + V_DNS) != r32(line_at(s, first) + L_DNS) { route_set_dns(slot, r32(line_at(s, first) + L_DNS)) }
+    }
+    w32(v + V_ADDRESS, address)
+    let _ = Api.fill(LOCAL_CACHE, 0, 0x4000)
+    if address != 0 && whole_starts(slot) { forget_askers() }
+    forget_ports()
+    let _ = add32(CHANGES, 1)
+    wake()
+}
 fn forget_ports() needs { std.Unsafe, Api } {
     w64(RECHECKED, Api.tick())
     let _ = add32(ROUND, 1)
@@ -171,8 +234,10 @@ pub fn route_join(slot: u64) -> str needs { std.Unsafe, Api, Net, Run, Log, Dive
     Api.lock(USERS_LOCK)
     let v = vpn(slot.to_i32())
     let epoch = r32(v + V_EPOCH)
+    let kind = r32(v + V_KIND)
     let _ = Api.fill(v, 0, 64)
     w32(v + V_EPOCH, epoch)
+    w32(v + V_KIND, kind)
     let problem: str = if r64(USERS) == 0 { start_driver() } else { "" }
     if problem.is_empty() { w64(USERS, r64(USERS) + 1) }
     Api.unlock(USERS_LOCK)
@@ -274,7 +339,9 @@ fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup }
     if opened { firewall(false); firewall(true) }
     if !opened || !open_door() { stop_driver(); return "Could not open the local relay." }
     w32(DRIVER_WAS_RUNNING, if driver_runs(false) { 1 } else { 0 })
-    let filter = std.bytes.of_str("!loopback and (outbound or (inbound and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
+    // What goes to everybody (224.0.0.0 and up) stays out of it. It is always let through, and the driver would hand it
+    // back on the main network, so that Wi-Fi couldn't get an address while a cable is plugged in.
+    let filter = std.bytes.of_str("!loopback and ((outbound and (ip.DstAddr < 224.0.0.0 or ipv6.DstAddr < ff00::)) or (inbound and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
     let h = Divert.open(r64(DV_OPEN), filter, 0, 0, 0)
     if h == INVALID {
         let e = Api.get_last_error()

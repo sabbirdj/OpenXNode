@@ -1,0 +1,348 @@
+/// The profile library: where profiles come from, and what is there. Only the thinking; shelf.blood shows it.
+///
+/// A link can lead to a folder on GitHub, to one .ovpn file on the web, or to a folder on this PC. GitHub's own page
+/// for a folder also comes as JSON, without an account and without the tight limit of its API, which is only asked if
+/// the page doesn't help.
+namespace openxnode.library
+
+@derive(Eq, Copy) pub enum Kind { GitHub, File, Here }
+/// `text`: the link, as it is saved. `rest`: for GitHub, the branch and the folder in it, or nothing.
+@derive(Eq) pub struct Link { kind: Kind, text: str, owner: str = "", repo: str = "", rest: str = "" }
+
+/// Something in a folder. `url`: where to get the file, or for a folder its page. `file`: what it is called here.
+@derive(Eq) pub struct Entry { name: str, folder: bool = false, url: str = "", api: str = "", file: str = "" }
+/// `total`: how many things GitHub says are in there. It lists 1000 at most.
+pub struct Listing { entries: Vec<Entry> = [], total: u64 = 0 }
+
+// ---- links ----
+
+/// Makes sense of what the user pasted, or gives nothing.
+pub fn read_link(pasted: str) -> Option<Link> {
+    let text = pasted.trim().clone()
+    if text.len() > 1 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len() - 1].clone() }
+    if text.len() > 3 && text.byte(1) == ':' && text.byte(2) == '\\' { // C:\folder
+        while text.len() > 3 && text.ends_with("\\") { text = text[0..text.len() - 1].clone() }
+        return .Some(Link { kind: .Here, text })
+    }
+    for start in ["https://", "http://"] { if std.text.lower(text).starts_with(start) { text = text[start.len()..].clone() } }
+    for stop in ["#", "?"] { let end = text.find(stop) ?? text.len(); text = text[0..end].clone() }
+    while text.ends_with("/") { text = text[0..text.len() - 1].clone() }
+    for i in 0..text.len() { if text.byte(i) <= ' ' { return .None } }
+    let part = text.split("/")
+    let host = std.text.lower(part[0])
+    if host == "github.com" || host == "www.github.com" {
+        if part.len() < 3 { return .None }
+        let owner = part[1].clone()
+        let repo = if part[2].ends_with(".git") { part[2][0..part[2].len() - 4].clone() } else { part[2].clone() }
+        if !is_plain(owner) || !is_plain(repo) { return .None }
+        let rest = after(part, 4)
+        if part.len() > 4 && (part[3] == "blob" || part[3] == "raw") { return if is_profile(rest) { .Some(Link { kind: .File, text: "raw.githubusercontent.com/$owner/$repo/$rest" }) } else { .None } }
+        if part.len() > 3 && part[3] != "tree" { return .None }
+        return .Some(Link { kind: .GitHub, text: "github.com/$owner/$repo${if rest.is_empty() { "" } else { "/tree/$rest" }}", owner, repo, rest })
+    }
+    if part.len() > 1 && host.contains(".") && is_profile(text) { return .Some(Link { kind: .File, text }) }
+    .None
+}
+priv fn after(part: Vec<str>, from: u64) -> str {
+    let out: str = ""
+    for i in from..std.num.max(part.len(), from) { if i > from { out.push("/") }; out.push(part[i]) }
+    out
+}
+/// A name of a user or repository on GitHub.
+priv fn is_plain(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 || s == "." || s == ".." { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false } }
+    true
+}
+pub fn is_profile(name: str) -> bool { std.text.lower(name).ends_with(".ovpn") }
+
+/// What a link is called: the folder it leads to, and below that where it is.
+pub fn title(l: Link) -> str {
+    match l.kind {
+        .GitHub => { let part = l.rest.split("/"); if part.len() > 1 { decoded(part[part.len() - 1]) } else { l.repo.clone() } }
+        .File => { let part = l.text.split("/"); decoded(part[part.len() - 1]) }
+        .Here => { let part = l.text.split("\\"); part[part.len() - 1].clone() }
+    }
+}
+pub fn place(l: Link) -> str {
+    match l.kind {
+        .GitHub => "GitHub, ${l.owner}/${l.repo}"
+        .File => l.text.split("/")[0].clone()
+        .Here => "On this PC"
+    }
+}
+/// The pages to ask for a folder on GitHub: its own, and the API's.
+pub fn page(l: Link) -> str { "https://github.com/${l.owner}/${l.repo}${if l.rest.is_empty() { "" } else { "/tree/${l.rest}" }}" }
+pub fn api(l: Link) -> str {
+    let slash = l.rest.find("/") ?? l.rest.len()
+    let dir = if slash < l.rest.len() { "/${l.rest[slash + 1..]}" } else { "" }
+    "https://api.github.com/repos/${l.owner}/${l.repo}/contents$dir${if l.rest.is_empty() { "" } else { "?ref=${l.rest[0..slash]}" }}"
+}
+/// A name with %20 and the like, the way people read it.
+pub fn decoded(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() { if hex(s.byte(i + 1)) is .Some(a) { if hex(s.byte(i + 2)) is .Some(b) { out.push((a * 16 + b).to_u8()); i += 3; continue } } }
+        out.push(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// And the other way round, for a path.
+pub fn encoded(s: str) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/' { out.push(c) }
+        else { out.push('%'); out.push(digits.byte((c >> 4).to_u64())); out.push(digits.byte((c & 15).to_u64())) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn hex(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) } else { .None }
+}
+
+// ---- names on this PC ----
+
+/// A name that Windows takes, and that means nothing special to it.
+pub fn safe_name(name: str, most: u64) -> str {
+    let out: Vec<u8> = []
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let bad = c < 32 || c == 127 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
+        out.push(if bad { '_' } else { c })
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    if s.len() > most { let end = most; while end > 0 && s.byte(end) >= 128 && s.byte(end) < 192 { end -= 1 }; s = s[0..end].clone() } // not through a letter
+    while s.ends_with(".") || s.ends_with(" ") { s = s[0..s.len() - 1].clone() }
+    while s.starts_with(".") || s.starts_with(" ") { s = s[1..].clone() }
+    let first = std.text.upper(s[0..(s.find(".") ?? s.len())].trim())
+    let device = first == "CON" || first == "PRN" || first == "AUX" || first == "NUL" || ((first.starts_with("COM") || first.starts_with("LPT")) && first.len() <= 5)
+    if s.is_empty() || device { "_$s" } else { s }
+}
+/// What a profile is called here.
+pub fn safe_file(name: str) -> str { "${safe_name(name[0..name.len() - (if is_profile(name) { 5 } else { 0 })].clone(), 90)}.ovpn" }
+/// The folder in the library for what a link leads to, and for the folders that were opened from there.
+pub fn shelf_of(l: Link, trail: Vec<str>) -> str {
+    let inner: str = if l.kind == .GitHub { decoded(l.rest) } else { "" }
+    for t in trail { inner.push(if inner.is_empty() { t } else { "/$t" }) }
+    let top = if l.kind == .GitHub { "${l.owner}.${l.repo}" } else { l.text.split("/")[0].clone() }
+    let sub = if inner.is_empty() { "" } else { "\\${short(inner.replace("/", " - "))}" }
+    "${short(top)}$sub"
+}
+/// At most 40 letters. A longer one keeps its end, which tells more, and gets a number that stands for all of it.
+priv fn short(s: str) -> str {
+    if s.len() <= 40 { return safe_name(s, 40) }
+    let sum: u32 = 2166136261
+    for i in 0..s.len() { sum = std.u32.wrapping_mul(sum ^ s.byte(i).to_u32(), 16777619) }
+    let from = s.len() - 28
+    while s.byte(from) >= 128 && s.byte(from) < 192 { from += 1 }
+    safe_name("$sum ${s[from..]}", 40)
+}
+/// Gives each profile its name here. Windows doesn't tell "a" from "A", so a second one gets a number.
+pub fn name_files(mut l: Listing) {
+    let taken: Vec<str> = []
+    for i in 0..l.entries.len() {
+        if l.entries[i].folder { continue }
+        let file = safe_file(l.entries[i].name)
+        let base = file[0..file.len() - 5].clone()
+        let n: u64 = 2
+        while taken.contains(std.text.lower(file)) { file = "$base ($n).ovpn"; n += 1 }
+        taken.push(std.text.lower(file))
+        l.entries[i].file = file
+    }
+}
+
+// ---- JSON ----
+
+priv fn space(t: str, from: u64) -> u64 { let i = from; while i < t.len() && t.byte(i) <= ' ' { i += 1 }; i }
+/// From a quote to behind the one that ends the text.
+priv fn past_text(t: str, from: u64) -> u64 {
+    let i = from + 1
+    while i < t.len() && t.byte(i) != '"' { i += if t.byte(i) == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, t.len())
+}
+/// Behind the value that starts at `from`.
+priv fn past_value(t: str, from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '"' { i = past_text(t, i); if depth == 0 { return i }; continue }
+        if c == '{' || c == '[' { depth += 1 }
+        else if c == '}' || c == ']' { if depth == 0 { return i }; depth -= 1; if depth == 0 { return i + 1 } }
+        else if c == ',' && depth == 0 { return i }
+        i += 1
+    }
+    i
+}
+/// The members of an object: their names, and where their values start.
+priv fn members(t: str, at: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if at >= t.len() || t.byte(at) != '{' { return out }
+    let i = space(t, at + 1)
+    while i < t.len() && t.byte(i) == '"' {
+        let end = past_text(t, i)
+        let name = text_value(t, i)
+        i = space(t, end)
+        if i >= t.len() || t.byte(i) != ':' { return out }
+        i = space(t, i + 1)
+        out.push((name, i))
+        i = space(t, past_value(t, i))
+        if i < t.len() && t.byte(i) == ',' { i = space(t, i + 1) } else { return out }
+    }
+    out
+}
+priv fn member(t: str, at: u64, name: str) -> Option<u64> {
+    for m in members(t, at) { if m.0 == name { return .Some(m.1) } }
+    .None
+}
+priv fn elements(t: str, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at >= t.len() || t.byte(at) != '[' { return out }
+    let i = space(t, at + 1)
+    while i < t.len() && t.byte(i) != ']' {
+        out.push(i)
+        let end = space(t, past_value(t, i))
+        if end >= t.len() || t.byte(end) != ',' { return out }
+        i = space(t, end + 1)
+    }
+    out
+}
+priv fn text_value(t: str, at: u64) -> str {
+    let out: Vec<u8> = []
+    if at >= t.len() || t.byte(at) != '"' { return "" }
+    let i = at + 1
+    while i < t.len() && t.byte(i) != '"' {
+        let c = t.byte(i)
+        if c != '\\' || i + 1 >= t.len() { out.push(c); i += 1; continue }
+        let e = t.byte(i + 1)
+        i += 2
+        if e == 'u' {
+            let code = four(t, i)
+            i += 4
+            if code >= 0xD800 && code < 0xDC00 && i + 6 <= t.len() && t.byte(i) == '\\' && t.byte(i + 1) == 'u' { // two halves of one letter
+                code = 0x10000 + ((code & 0x3FF) << 10) + (four(t, i + 2) & 0x3FF)
+                i += 6
+            }
+            letter(mut out, code)
+        } else { out.push(match e { 'n' => 10, 't' => 9, 'r' => 13, 'b' => 8, 'f' => 12, _ => e }) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn four(t: str, at: u64) -> u32 {
+    let v: u32 = 0
+    for i in at..at + 4 { v = v * 16 + (if i < t.len() { hex(t.byte(i)) ?? 0 } else { 0 }) }
+    v
+}
+priv fn letter(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) }
+    else if c < 0x800 { out.push((0xC0 | c >> 6).to_u8()); out.push((0x80 | c & 63).to_u8()) }
+    else if c < 0x10000 { out.push((0xE0 | c >> 12).to_u8()); out.push((0x80 | c >> 6 & 63).to_u8()); out.push((0x80 | c & 63).to_u8()) }
+    else { out.push((0xF0 | c >> 18).to_u8()); out.push((0x80 | c >> 12 & 63).to_u8()); out.push((0x80 | c >> 6 & 63).to_u8()); out.push((0x80 | c & 63).to_u8()) }
+}
+priv fn number(t: str, at: u64) -> u64 { std.num.parse_u64(t[at..past_value(t, at)].trim()) ?? 0 }
+
+// ---- what GitHub sends ----
+
+/// The folder that a page of GitHub shows, or nothing if this isn't one.
+pub fn read_page(t: str, l: Link) -> Option<Listing> {
+    let .Some(payload) = member(t, space(t, 0), "payload") else { return .None }
+    let views: Vec<u64> = [payload]
+    for m in members(t, payload) { if t.byte(m.1) == '{' { views.push(m.1) } }
+    for v in views {
+        let .Some(tree) = member(t, v, "tree") else { continue }
+        let .Some(items) = member(t, tree, "items") else { continue }
+        let version: str = "HEAD" // or better the very version that was shown
+        if member(t, v, "refInfo") is .Some(r) { if member(t, r, "currentOid") is .Some(o) { let id = text_value(t, o); if is_plain(id) { version = id } } }
+        let out = Listing { total: if member(t, tree, "totalCount") is .Some(n) { number(t, n) } else { 0 } }
+        for i in elements(t, items) {
+            let name: str = ""
+            let path: str = ""
+            let what: str = ""
+            for m in members(t, i) { if m.0 == "name" { name = text_value(t, m.1) } else if m.0 == "path" { path = text_value(t, m.1) } else if m.0 == "contentType" { what = text_value(t, m.1) } }
+            add(mut out, l, version, name, path, what == "directory")
+        }
+        return .Some(move out)
+    }
+    .None
+}
+/// The same from GitHub's API.
+pub fn read_api(t: str, l: Link) -> Option<Listing> {
+    let start = space(t, 0)
+    if start >= t.len() || t.byte(start) != '[' { return .None }
+    let version = if l.rest.is_empty() { "HEAD" } else { l.rest.split("/")[0].clone() }
+    let out = Listing {}
+    for i in elements(t, start) {
+        let name: str = ""
+        let path: str = ""
+        let what: str = ""
+        for m in members(t, i) { if m.0 == "name" { name = text_value(t, m.1) } else if m.0 == "path" { path = text_value(t, m.1) } else if m.0 == "type" { what = text_value(t, m.1) } }
+        add(mut out, l, version, name, path, what == "dir")
+    }
+    out.total = out.entries.len()
+    .Some(move out)
+}
+/// Folders come first, and files only if they are profiles.
+priv fn add(mut out: Listing, l: Link, version: str, name: str, path: str, folder: bool) {
+    if name.is_empty() || path.is_empty() || (!folder && !is_profile(name)) || (folder && name.starts_with(".")) { return }
+    let at = encoded(path)
+    let url = if folder { "https://github.com/${l.owner}/${l.repo}/tree/$version/$at" } else { "https://raw.githubusercontent.com/${l.owner}/${l.repo}/$version/$at" }
+    let other = if folder { "https://api.github.com/repos/${l.owner}/${l.repo}/contents/$at?ref=$version" } else { "" }
+    out.entries.push(Entry { name: name.clone(), folder, url, api: other })
+}
+/// What went wrong, by the number of a web server's answer.
+pub fn trouble(code: u32) -> str {
+    match code {
+        404 => "Nothing is there. The link may be wrong, or the folder private."
+        403 => "GitHub wants a break. Try again in a few minutes."
+        429 => "GitHub wants a break. Try again in a few minutes."
+        0 => "Can't reach it. Check your internet connection."
+        _ => "The server didn't give it (answer $code)."
+    }
+}
+
+// ---- lists that are kept ----
+
+/// A list for when there is no internet: "d" or "f", then the name, the address and the API's.
+pub fn write_list(l: Listing) -> str {
+    let out: str = "total=${l.total}\n"
+    for e in l.entries { out.push("${if e.folder { "d" } else { "f" }}\t${e.name.replace("\t", " ").replace("\n", " ")}\t${e.url}\t${e.api}\n") }
+    out
+}
+pub fn read_list(text: str) -> Listing {
+    let out = Listing {}
+    for line in text.split("\n") {
+        if line.starts_with("total=") { out.total = std.num.parse_u64(line[6..]) ?? 0 }
+        let f = line.split("\t")
+        if f.len() == 4 && f[2].starts_with("https://") { out.entries.push(Entry { name: f[1].clone(), folder: f[0] == "d", url: f[2].clone(), api: f[3].clone() }) }
+    }
+    name_files(mut out)
+    out
+}
+/// What `Engine.files` gives.
+pub fn read_folder(text: str) -> Listing {
+    let out = Listing {}
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() != 2 { continue }
+        let part = f[1].split("\\")
+        out.entries.push(Entry { name: part[part.len() - 1].clone(), folder: f[0] == "d", file: f[1].clone() })
+    }
+    out.total = out.entries.len()
+    out
+}
+/// Folders before files, and otherwise as they came.
+pub fn sort(mut l: Listing) {
+    let out: Vec<Entry> = []
+    for turn in 0..2u64 { for e in l.entries { if e.folder == (turn == 0) { out.push(e.clone()) } } }
+    l.entries = move out
+}
+/// Whether a name has every word that was typed, in any order.
+pub fn matches(name: str, find: str) -> bool {
+    let small = std.text.lower(name)
+    for word in std.text.lower(find).split(" ") { if !word.is_empty() && !small.contains(word) { return false } }
+    true
+}

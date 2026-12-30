@@ -700,7 +700,7 @@ test "this program knows its own sockets on the VPNs' adapters by their ports" {
         w32(a + 8, OUTBOUND)
 
         Api.lock(ASSOC_LOCK)
-        let one = new_assoc(40000, 1, false)
+        let one = new_assoc(40000, 1, 0, false)
         Api.unlock(ASSOC_LOCK)
         assert one != 0
         let port = r16(one + A_OWN)
@@ -712,7 +712,7 @@ test "this program knows its own sockets on the VPNs' adapters by their ports" {
         assert on_packet(p, make4(p, 17, HERE, port, FAR, 500, 0), a) == DROP
 
         let s = Net.socket(2, 1, 6)
-        assert bind_to_vpn(s, 1)
+        assert bind_to_vpn(s, 1, 0)
         let own = claim(s, OWN_TCP)
         assert own != 0
         let note = OWN_TCP + own.to_u64() * 8

@@ -82,6 +82,7 @@ pub fn at_start(id: u64, via: u64, config: [u8], path: [u8], apps: [u8]) -> i32 
         w64(s + S_CONFIG_LEN, config.len())
         w32(s + S_SWAP, if again { 1 } else { 0 })
         Api.unlock(ENGINE_LOCK)
+        w32(vpn(slot.to_i32()) + V_KIND, network_kind(std.text.from_utf8_lossy(config)))
         vpn_via(slot, via)
         vpn_apps(slot, std.text.from_utf8_lossy(apps))
         say(slot, ST_CONNECTING, "Starting")
@@ -151,7 +152,7 @@ pub fn at_message(id: u64, mut out: [u8]) -> u64 {
         let text = get_text(session(slot) + S_MESSAGE)
         let on = r32(session(slot) + S_STATE) == ST_ON
         Api.unlock_shared(ENGINE_LOCK)
-        if on && guard_on() && r32(G_PROBLEM) != 0 { text.push(". The kill switch only works while OpenXNode is open (error ${r32(G_PROBLEM)})") }
+        if on && guard_on() && r32(G_PROBLEM) != 0 && !is_net(slot.to_i32()) { text.push(". The kill switch only works while OpenXNode is open (error ${r32(G_PROBLEM)})") }
         hand_over(text, mut out)
     }
 }
@@ -162,6 +163,16 @@ pub fn at_count(id: u64, which: u32) -> u64 {
         ready()
         let slot = find_session(id)
         if slot == MAX_VPNS || which > 2 { 0 } else { route_count(slot, which) }
+    }
+}
+
+/// This PC's networks, one on each line: name, what it is, how well it works, and its speed in bits a second.
+@export("at_networks")
+pub fn at_networks(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Net } {
+        let all: str = ""
+        for n in list_networks() { all.push("${n.name}\t${n.what}\t${if n.address != 0 { 1u32 } else { 0 }}\t${n.speed}\n") }
+        hand_over(all, mut out)
     }
 }
 

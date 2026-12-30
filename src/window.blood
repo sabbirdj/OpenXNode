@@ -142,6 +142,7 @@ const H_TRAY: i32 = 14
 const H_DROP: i32 = 15
 const H_GRAB: i32 = 16
 const H_LET: i32 = 17
+const H_TYPED: i32 = 18
 
 const ASK_EDIT: u32 = 0x8002
 const FROM_TRAY: u32 = 0x8003
@@ -177,6 +178,8 @@ const W_ASKED_SHOW: u64 = WINDOW + 0x13C
 const W_NEW_TASKBAR: u64 = WINDOW + 0x140
 const W_DROP: u64 = WINDOW + 0x148 // files that were dropped and not asked for yet
 const W_SIGN_OUT: u64 = WINDOW + 0x150 // what to call as the user signs out of Windows
+const W_FIELD_BRUSH: u64 = WINDOW + 0x158 // behind the text of a field, which is darker than a node's name
+const W_IN_FIELD: u64 = WINDOW + 0x160
 const W_EDITED: u64 = WINDOW + 0x200
 const W_TRAY: u64 = WINDOW + 0x800  // Windows' own description of the icon
 const QUEUE: u64 = WINDOW + 0x1000  // 256 of 24 bytes
@@ -250,35 +253,40 @@ fn make_font(size: i32, weight: i32) -> u64 needs { std.Unsafe, Api, Gdi } {
     let half = weight == 600
     Gdi.font(-size, 0, 0, 0, if half { 400 } else { weight }, 0, 0, 0, 1, 0, 0, 5, 0, wide(if half { "Segoe UI Semibold" } else { "Segoe UI" }))
 }
-fn end_edit(keep_it: bool) needs { std.Unsafe, Api, Run, Ui } {
+fn note_text(e: u64) needs { std.Unsafe, Api, Ui } {
+    let m = alloc(2048)
+    let _ = Ui.window_text(e, m, 1000)
+    let text = text_at(m)
+    free(m)
+    Api.lock(W_LOCK)
+    put_text(W_EDITED, 1000, text)
+    Api.unlock(W_LOCK)
+}
+/// `entered`: with the Enter key, and not by a click elsewhere.
+fn end_edit(keep_it: bool, entered: bool) needs { std.Unsafe, Api, Run, Ui } {
     let e = r64(W_EDIT)
     if e == 0 { return }
     w64(W_EDIT, 0) // destroying it takes the focus away, which would come back here
-    if keep_it {
-        let m = alloc(1024)
-        let _ = Ui.window_text(e, m, 256)
-        let text = text_at(m)
-        free(m)
-        Api.lock(W_LOCK)
-        put_text(W_EDITED, 1000, text)
-        Api.unlock(W_LOCK)
-    }
+    if keep_it { note_text(e) }
     let _ = Ui.destroy(e)
-    push_event(Happened { kind: H_EDITED, amount: if keep_it { 1 } else { 0 } })
+    push_event(Happened { kind: H_EDITED, amount: if !keep_it { 0 } else if entered { 1 } else { 2 } })
 }
 @c_fn("window_edit_proc")
 pub fn window_edit_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
     provide { std.Unsafe, Api, Run, Ui } {
-        if m == 0x100 && (a == 13 || a == 27) { end_edit(a == 13); return 0 }
+        if m == 0x100 && (a == 13 || a == 27) { end_edit(a == 13, true); return 0 }
         if m == 0x102 && (a == 13 || a == 27) { return 0 } // no beep
         let r = Ui.call_proc(r64(W_EDIT_PROC), w, m, a, b)
-        if m == 8 { end_edit(true) }
+        if m == 8 { end_edit(true, false) }
+        else if m == 0x102 || (m == 0x100 && a == 46) || (m >= 0x300 && m <= 0x304) { note_text(w); push_event(Happened { kind: H_TYPED }) } // a letter, Del, or cut and paste
         r
     }
 }
-/// `at`: x, y, width, height and letter size (4 bytes each), then the address of the text at 24.
+/// `at`: x, y, width, height, letter size and the most letters (4 bytes each), then the address of the text at 24.
 fn start_edit(w: u64, at: u64) -> i64 needs { std.Unsafe, Api, Run, Ui, Gdi } {
-    end_edit(true)
+    end_edit(true, false)
+    let name = r32(at + 20) == 40 // of a node, and those are bold
+    w32(W_IN_FIELD, if name { 0 } else { 1 })
     let class = wide("EDIT")
     let e = Ui.create(0, addr_of16(class.view_of()), r64(at + 24), 0x50000080, r32(at).to_i32(), r32(at + 4).to_i32(), r32(at + 8).to_i32(), r32(at + 12).to_i32(), w, 0, 0, 0)
     keep(class)
@@ -286,9 +294,9 @@ fn start_edit(w: u64, at: u64) -> i64 needs { std.Unsafe, Api, Run, Ui, Gdi } {
     if e == 0 { return 0 }
     w64(W_EDIT_PROC, Ui.set_long(e, -4, Ui.edit_proc().raw()))
     if r64(W_EDIT_FONT) != 0 { let _ = Gdi.drop(r64(W_EDIT_FONT)) }
-    w64(W_EDIT_FONT, make_font(r32(at + 16).to_i32(), 600))
+    w64(W_EDIT_FONT, make_font(r32(at + 16).to_i32(), if name { 600 } else { 400 }))
     let _ = Ui.send(e, 0x30, r64(W_EDIT_FONT), 0)
-    let _ = Ui.send(e, 0xC5, 40, 0)
+    let _ = Ui.send(e, 0xC5, r32(at + 20).to_u64(), 0)
     let _ = Ui.send(e, 0xB1, 0, INVALID)
     let _ = Ui.focus(e)
     1
@@ -398,7 +406,7 @@ pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
                 let _ = Ui.move_to(w, 0, l, t, r32(r + 8).to_i32() - l, r32(r + 12).to_i32() - t, 0x14)
                 return 0
             }
-            0x133 => { let _ = Gdi.text_color(a, 0xF2F0F0); let _ = Gdi.back_color(a, 0x2C2727); return r64(W_EDIT_BRUSH).to_i64() }
+            0x133 => { let _ = Gdi.text_color(a, 0xF2F0F0); let field = r32(W_IN_FIELD) != 0; let _ = Gdi.back_color(a, if field { 0x161313 } else { 0x2C2727 }); return r64(if field { W_FIELD_BRUSH } else { W_EDIT_BRUSH }).to_i64() }
             0x8002 => return start_edit(w, b.to_u64())
             _ => {}
         }
@@ -472,6 +480,7 @@ pub fn wn_open(title: [u8], w: i32, h: i32) -> u32 {
         if r64(W_TIMER) == 0 { w64(W_TIMER, Ui.new_timer(0, 0, 0, 0x1F0003)) }
         w64(W_BACK_BRUSH, Gdi.solid(0x131111))
         w64(W_EDIT_BRUSH, Gdi.solid(0x2C2727))
+        w64(W_FIELD_BRUSH, Gdi.solid(0x161313))
         let m = alloc(64)
         w32(m, 1)
         let token: u64 = 0
@@ -898,12 +907,13 @@ pub fn wn_cursor(kind: u32) { provide { std.Unsafe } { w32(W_CURSOR, kind) } }
 
 /// Lets the user edit a text in place. An "edited" event follows; its amount is 0 if they pressed Esc.
 @export("wn_edit")
-pub fn wn_edit(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32) {
+pub fn wn_edit(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32, most: u32) {
     provide { std.Unsafe, Api, Ui } {
         let t = wide(std.text.from_utf8_lossy(text))
         let m = alloc(32)
         rect(m, px(sx(x.to_f64())), px(sy(y.to_f64())), px(ss(w.to_f64())), px(ss(h.to_f64())))
         w32(m + 16, px(ss(size.to_f64())).to_u32())
+        w32(m + 20, most)
         w64(m + 24, addr_of16(t.view_of()))
         let _ = Ui.send(r64(W_MAIN), ASK_EDIT, 0, m)
         free(m)

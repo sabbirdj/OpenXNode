@@ -1,0 +1,625 @@
+/// The profile library on the screen: a panel on the left, next to the canvas. library.blood does its thinking.
+namespace openxnode
+
+const SHELF_CARD: u64 = 9_000_003
+const SHELF_W: f32 = 320.0
+/// Where the list begins, how tall a row is, and what is left below the list.
+const SHELF_HEAD: f32 = 178.0
+const SHELF_ROW: f32 = 32.0
+const SHELF_FOOT: f32 = 50.0
+/// So many are downloaded at the same time, and none may be larger than this.
+const AT_ONCE: u64 = 6
+const MOST_PROFILE: u32 = 262144
+const NO_JOB: u32 = 99
+
+/// What can be clicked in the panel.
+@derive(Eq, Copy)
+enum Spot { Close, From, Link, AddLink, Find, Clear, All, Back, Row(u64), Get(u64) }
+/// How a profile in the list is doing.
+@derive(Eq, Copy, Show)
+enum Mark { New, Waits, Loads, Here, Bad }
+/// What happens once a profile has come.
+@derive(Eq, Copy)
+enum Then { Keep, Use, UseAt(f32, f32) }
+/// A profile on its way. `to`: its place in the library's folder.
+struct Wanted { name: str, url: str, to: str, then: Then = .Keep, job: u32 = 99 }
+
+struct Shelf {
+    open: bool = false
+    shown: f32 = 0.0
+    /// The library's folder. Empty until the panel is opened for the first time.
+    root: str = ""
+    links: Vec<library.Link> = []
+    /// What is shown: 0 is all that was saved, 1 the first link and so on, and then the folders opened in there.
+    at: u64 = 0
+    trail: Vec<library.Entry> = []
+    list: library.Listing = library.Listing {}
+    marks: Vec<Mark> = []
+    /// Those of the list that have what was typed in the search.
+    rows: Vec<u64> = []
+    find: str = ""
+    scroll: f32 = 0.0
+    scroll_to: f32 = 0.0
+    /// The text field in use: 0 none, 1 the search, 2 a new link.
+    typing: u32 = 0
+    adding: bool = false
+    draft: str = ""
+    /// A click ended the typing, and that is all it was for.
+    spent: bool = false
+    /// The job that gets the list, and whether it asks GitHub's API. The answers to `stale` ones aren't needed any more.
+    asking: u32 = 99
+    asks_api: bool = false
+    stale: Vec<u32> = []
+    queue: Vec<Wanted> = []
+    /// Of the downloads that began together: all, those saved, and those that were no profiles.
+    batch: u64 = 0
+    saved: u64 = 0
+    refused: u64 = 0
+    note: str = ""
+    bad: bool = false
+}
+
+// ---- where things are ----
+
+/// How much of the window's left side the panel takes from the canvas. In a narrow window it lies on top.
+fn State.left(s: State) -> f32 { if s.shelf.open && s.w > SHELF_W + 240.0 { SHELF_W } else { 0.0 } }
+fn State.over_shelf(s: State, x: f32, y: f32) -> bool { s.shelf.open && x < SHELF_W && y < s.h - BAR_H }
+fn State.link(s: State) -> Option<library.Link> { if s.shelf.at > 0 && s.shelf.at <= s.shelf.links.len() { .Some(s.shelf.links[s.shelf.at - 1].clone()) } else { .None } }
+/// Whether what is shown has to be downloaded before it can be used.
+fn State.from_web(s: State) -> bool { if s.link() is .Some(l) { l.kind != .Here } else { false } }
+fn State.trail_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.shelf.trail { out.push(e.name.clone()) }
+    out
+}
+/// The folder of the list on this PC.
+fn State.list_folder(s: State) -> str {
+    let .Some(l) = s.link() else { return s.shelf.root.clone() }
+    if l.kind != .Here { return "${s.shelf.root}\\${library.shelf_of(l, s.trail_names())}" }
+    let at = l.text.clone()
+    for t in s.shelf.trail { at.push("\\${t.name}") }
+    at
+}
+/// The place of a profile in the library's folder.
+fn State.place_of(s: State, i: u64) -> str {
+    let file = s.shelf.list.entries[i].file
+    if s.link() is .Some(l) { if l.kind != .Here { return "${library.shelf_of(l, s.trail_names())}\\$file" } }
+    file.clone()
+}
+fn State.back_row(s: State) -> f32 { if s.shelf.trail.is_empty() { 0.0 } else { SHELF_ROW } }
+fn State.list_room(s: State) -> f32 { s.h - BAR_H - SHELF_HEAD - SHELF_FOOT }
+fn State.most_scroll(s: State) -> f32 { std.f32.max(s.shelf.rows.len().to_f32() * SHELF_ROW + s.back_row() + 8.0 - s.list_room(), 0.0) }
+/// How many that the list shows aren't here yet, and how many didn't work.
+fn State.missing(s: State) -> (u64, u64) {
+    let new: u64 = 0
+    let bad: u64 = 0
+    if s.from_web() { for i in s.shelf.rows { if !s.shelf.list.entries[i].folder { if s.shelf.marks[i] == .New { new += 1 } else if s.shelf.marks[i] == .Bad { bad += 1 } } } }
+    (new, bad)
+}
+
+// ---- opening and showing ----
+
+fn State.toggle_shelf(mut s: State) needs { Engine, Window } {
+    if s.shelf.open { s.shelf.open = false; if s.fitting { s.fit() }; return }
+    s.shelf.open = true
+    s.note = ""
+    if s.fitting { s.fit() }
+    if s.shelf.root.is_empty() {
+        let buf = Vec.filled<u8>(65536, 0)
+        let n = Engine.shelf(mut buf)
+        s.shelf.root = text_of(buf, n)
+        n = Engine.read("${s.shelf.root}\\links.txt", mut buf)
+        for line in text_of(buf, n).split("\n") { if library.read_link(line) is .Some(l) { s.shelf.links.push(l) } }
+        s.shelf.at = if s.shelf.links.is_empty() { 0 } else { 1 }
+    }
+    s.load_list()
+    if s.shelf.links.is_empty() && s.shelf.list.entries.is_empty() { s.type_link() }
+}
+fn State.save_links(mut s: State) needs { Engine } {
+    let out: str = ""
+    for l in s.shelf.links { out.push("${l.text}\n") }
+    if Engine.shelf_save("links.txt", out) == 0 { s.say_shelf("Windows didn't let OpenXNode save this link.", true) }
+}
+fn State.say_shelf(mut s: State, text: str, bad: bool) { s.shelf.note = text.clone(); s.shelf.bad = bad }
+fn State.show_link(mut s: State, at: u64, trail: Vec<library.Entry>) needs { Engine } {
+    s.shelf.at = at
+    s.shelf.trail = trail.clone()
+    s.shelf.find = ""
+    s.shelf.scroll = 0.0
+    s.shelf.scroll_to = 0.0
+    s.shelf.adding = false
+    s.load_list()
+}
+/// Adds what the user pasted, or says why not.
+fn State.add_link(mut s: State, text: str) needs { Engine, Window } {
+    let .Some(l) = library.read_link(text) else {
+        s.say_shelf("That is no link to a GitHub folder or an .ovpn file, and no folder on this PC.", true)
+        return
+    }
+    let at: u64 = 0
+    for i in 0..s.shelf.links.len() { if s.shelf.links[i].text == l.text { at = i + 1 } }
+    s.shelf.draft = ""
+    if at == 0 { s.shelf.links.push(l); at = s.shelf.links.len(); s.show_link(at, []); s.save_links() } else { s.show_link(at, []) }
+}
+/// Lists what there is: at once what is known on this PC, and then what GitHub says.
+fn State.load_list(mut s: State) needs { Engine } {
+    if s.shelf.asking != NO_JOB { s.shelf.stale.push(s.shelf.asking); s.shelf.asking = NO_JOB }
+    s.say_shelf("", false)
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    let list = library.Listing {}
+    if s.link() is .Some(l) {
+        match l.kind {
+            .Here => { let n = Engine.files(s.list_folder(), 0, mut buf); list = library.read_folder(text_of(buf, n)); library.sort(mut list) }
+            .File => { list.entries.push(library.Entry { name: library.title(l), url: "https://${l.text}" }); library.name_files(mut list) }
+            .GitHub => { let n = Engine.read("${s.list_folder()}\\list.txt", mut buf); list = library.read_list(text_of(buf, n)); s.ask(false) }
+        }
+    } else { let n = Engine.files(s.shelf.root, 1, mut buf); list = library.read_folder(text_of(buf, n)) }
+    s.take_list(move list)
+}
+fn State.take_list(mut s: State, move list: library.Listing) needs { Engine } {
+    let have: Vec<str> = []
+    if s.from_web() {
+        let buf = Vec.filled<u8>(1_048_576, 0)
+        let n = Engine.files(s.list_folder(), 0, mut buf)
+        for e in library.read_folder(text_of(buf, n)).entries { have.push(std.text.lower(e.file)) }
+    }
+    s.shelf.list = move list
+    let marks: Vec<Mark> = []
+    for i in 0..s.shelf.list.entries.len() {
+        let mark = if s.from_web() && !s.shelf.list.entries[i].folder && !have.contains(std.text.lower(s.shelf.list.entries[i].file)) { Mark.New } else { Mark.Here }
+        marks.push(mark)
+    }
+    s.shelf.marks = move marks
+    for w in s.shelf.queue { s.set_mark(w.to, if w.job == NO_JOB { .Waits } else { .Loads }) }
+    s.filter()
+}
+fn State.set_mark(mut s: State, to: str, mark: Mark) {
+    if !s.from_web() { return }
+    for i in 0..s.shelf.list.entries.len() { if !s.shelf.list.entries[i].folder && to.ends_with(s.shelf.list.entries[i].file) && s.place_of(i) == to { s.shelf.marks[i] = mark; return } }
+}
+fn State.filter(mut s: State) {
+    let rows: Vec<u64> = []
+    for i in 0..s.shelf.list.entries.len() { if library.matches(s.shelf.list.entries[i].name, s.shelf.find) { rows.push(i) } }
+    s.shelf.rows = move rows
+    s.shelf.scroll_to = std.f32.clamp(s.shelf.scroll_to, 0.0, s.most_scroll())
+    s.shelf.scroll = std.f32.min(s.shelf.scroll, s.most_scroll())
+}
+
+// ---- getting things ----
+
+fn State.free_job(s: State) -> u32 needs { Engine } {
+    for j in 0..8u32 { if Engine.fetched(j) == 0 { return j } }
+    NO_JOB
+}
+/// Asks GitHub for the folder, or its API if the page was of no use.
+fn State.ask(mut s: State, api: bool) needs { Engine } {
+    let .Some(l) = s.link() else { return }
+    let n = s.shelf.trail.len()
+    let url = if n > 0 { if api { s.shelf.trail[n - 1].api.clone() } else { s.shelf.trail[n - 1].url.clone() } } else if api { library.api(l) } else { library.page(l) }
+    let job = s.free_job()
+    if job == NO_JOB || Engine.fetch(job, url, 1, 8_388_608) == 0 { s.say_shelf("Too much is going on. Try again in a moment.", true); return }
+    s.shelf.asking = job
+    s.shelf.asks_api = api
+}
+fn State.shelf_busy(s: State) -> bool { s.shelf.asking != NO_JOB || !s.shelf.queue.is_empty() || !s.shelf.stale.is_empty() }
+fn taken(job: u32) -> str needs { Engine } {
+    let buf = Vec.filled<u8>(std.num.max(Engine.fetched_size(job), 1), 0)
+    let n = Engine.take(job, mut buf)
+    text_of(buf, n)
+}
+/// Sees what has come. Returns true if the picture has to change.
+fn State.shelf_poll(mut s: State) -> bool needs { Engine } {
+    let news = false
+    for i in 0..s.shelf.stale.len() { if Engine.fetched(s.shelf.stale[i]) >= 2 { let _ = taken(s.shelf.stale[i]); s.shelf.stale[i] = NO_JOB } }
+    s.shelf.stale.retain { j => j != NO_JOB }
+    if s.shelf.asking != NO_JOB && Engine.fetched(s.shelf.asking) >= 2 { s.see_list(); news = true }
+    for i in 0..s.shelf.queue.len() {
+        let job = s.shelf.queue[i].job
+        if job == NO_JOB || Engine.fetched(job) < 2 { continue }
+        news = true
+        if !s.see_profile(i) { return true }
+        s.shelf.queue[i].url = "" // done
+    }
+    if news { s.shelf.queue.retain { w => !w.url.is_empty() }; s.sum_up() }
+    let running: u64 = 0
+    for w in s.shelf.queue { if w.job != NO_JOB { running += 1 } }
+    for i in 0..s.shelf.queue.len() {
+        if running >= AT_ONCE { break }
+        if s.shelf.queue[i].job != NO_JOB { continue }
+        let job = s.free_job()
+        if job == NO_JOB { break }
+        if Engine.fetch(job, s.shelf.queue[i].url, 0, MOST_PROFILE) == 0 { break }
+        s.shelf.queue[i].job = job
+        s.set_mark(s.shelf.queue[i].to.clone(), .Loads)
+        running += 1
+        news = true
+    }
+    news
+}
+fn State.see_list(mut s: State) needs { Engine } {
+    let job = s.shelf.asking
+    let api = s.shelf.asks_api
+    let code = Engine.fetched(job) - 2
+    let text = taken(job)
+    s.shelf.asking = NO_JOB
+    let .Some(l) = s.link() else { return }
+    let got: Option<library.Listing> = if code != 200 { .None } else if api { library.read_api(text, l) } else { library.read_page(text, l) }
+    if got is .Some(list) {
+        let list = library.Listing { entries: list.entries.clone(), total: list.total }
+        library.name_files(mut list)
+        library.sort(mut list)
+        let _ = Engine.shelf_save("${library.shelf_of(l, s.trail_names())}\\list.txt", library.write_list(list))
+        let total = list.total
+        s.take_list(move list)
+        s.say_shelf(if total > 1000 { "GitHub only lists the first 1000 of the $total things in here." } else { "" }, false)
+        return
+    }
+    if !api && code != 0 && code != 404 { s.ask(true); if s.shelf.asking != NO_JOB { return } }
+    let why = if code == 200 { "GitHub sent something that OpenXNode doesn't understand." } else { library.trouble(code) }
+    s.say_shelf(if s.shelf.list.entries.is_empty() { why } else { "$why This is the list from last time." }, true)
+}
+/// A profile has come, or not. Returns false if there is no point in going on with the others.
+fn State.see_profile(mut s: State, i: u64) -> bool needs { Engine } {
+    let job = s.shelf.queue[i].job
+    let code = Engine.fetched(job) - 2
+    let text = taken(job)
+    let to = s.shelf.queue[i].to.clone()
+    if code == 403 || code == 429 || code == 0 { // the same will happen to the rest
+        s.stop_getting()
+        s.say_shelf("${library.trouble(code)}${if s.shelf.saved > 0 { " ${s.shelf.saved} were saved." } else { "" }}", true)
+        return false
+    }
+    let problem = if code == 404 { "It isn't there any more." } else if code != 200 { library.trouble(code) } else { profile.clean(text).problem }
+    if problem.is_empty() && Engine.shelf_save(to, text) == 0 { problem = "Windows didn't let OpenXNode save it." }
+    if !problem.is_empty() {
+        s.shelf.refused += 1
+        s.set_mark(to, .Bad)
+        s.say_shelf("${s.shelf.queue[i].name}: $problem", true)
+        return true
+    }
+    s.shelf.saved += 1
+    s.set_mark(to, .Here)
+    if !(s.shelf.queue[i].then == .Keep) { s.put_profile("${s.shelf.root}\\$to", s.shelf.queue[i].then) }
+    true
+}
+/// After the last of several downloads.
+fn State.sum_up(mut s: State) {
+    if !s.shelf.queue.is_empty() { return }
+    if s.shelf.batch > 1 {
+        let bad = s.shelf.refused
+        s.say_shelf("Saved ${s.shelf.saved} profiles.${if bad == 1 { " One can't be used." } else if bad > 1 { " $bad can't be used." } else { "" }}", false)
+    }
+    s.shelf.batch = 0
+    s.shelf.saved = 0
+    s.shelf.refused = 0
+}
+/// Forgets the downloads that are waiting. Those that are running end by themselves.
+fn State.stop_getting(mut s: State) {
+    for i in 0..s.shelf.queue.len() {
+        s.set_mark(s.shelf.queue[i].to.clone(), .New)
+        if s.shelf.queue[i].job != NO_JOB { s.shelf.stale.push(s.shelf.queue[i].job) }
+    }
+    s.shelf.queue = []
+    s.shelf.batch = 0
+}
+fn State.get(mut s: State, i: u64, then: Then) {
+    if i >= s.shelf.list.entries.len() || s.shelf.list.entries[i].folder { return }
+    let to = s.place_of(i)
+    for k in 0..s.shelf.queue.len() { if s.shelf.queue[k].to == to { if !(then == .Keep) { s.shelf.queue[k].then = then }; return } }
+    if s.shelf.queue.is_empty() { s.shelf.batch = 0; s.shelf.saved = 0; s.shelf.refused = 0; s.say_shelf("", false) }
+    s.shelf.queue.push(Wanted { name: bare(s.shelf.list.entries[i].name), url: s.shelf.list.entries[i].url.clone(), to, then })
+    s.shelf.batch += 1
+    s.shelf.marks[i] = .Waits
+}
+/// All that the list shows and that aren't here yet, or else those that didn't work. `again`: those that are here, in
+/// case they have changed.
+fn State.get_all(mut s: State, again: bool) {
+    if !s.from_web() { return }
+    let want: Mark = if again { .Here } else if s.missing().0 > 0 { .New } else { .Bad }
+    for i in s.shelf.rows.clone() { if s.shelf.marks[i] == want { s.get(i, .Keep) } }
+}
+/// A name without the ".ovpn" that they all have.
+fn bare(name: str) -> str { if library.is_profile(name) { name[0..name.len() - 5].clone() } else { name.clone() } }
+
+// ---- using them ----
+
+/// Uses a profile of the list on the canvas, and gets it first if it isn't here.
+fn State.use_row(mut s: State, i: u64, then: Then) needs { Engine } {
+    if i >= s.shelf.marks.len() { return }
+    if s.shelf.marks[i] == .Here { s.put_profile("${s.shelf_file(i)}", then) } else { s.get(i, then) }
+}
+fn State.shelf_file(s: State, i: u64) -> str {
+    let folder = if s.link() is .Some(_) { s.list_folder() } else { s.shelf.root.clone() }
+    "$folder\\${s.shelf.list.entries[i].file}"
+}
+fn State.put_profile(mut s: State, path: str, then: Then) needs { Engine } {
+    let x = (s.left() + s.w) / 2.0
+    let spot = s.world(x, 60.0)
+    let below: f32 = -1_000_000.0
+    for n in s.g.nodes { if n.kind == .Profile && n.y > below { below = n.y; spot = (n.x + graph.W / 2.0, n.y + 20.0) } } // below the other profiles
+    if graph.index_of(s.g, s.selected) is .Some(k) { if s.g.nodes[k].kind == .Profile && s.g.nodes[k].path.is_empty() { spot = (s.g.nodes[k].x + graph.W / 2.0, s.g.nodes[k].y + 20.0) } }
+    if then is .UseAt(a, b) { spot = (a, b) }
+    s.mark()
+    let files: Vec<str> = [path.clone()]
+    let d = graph.drop_files(mut s.g, files, spot.0, spot.1)
+    if !d.added.is_empty() { s.pick(d.added[0]); s.changed() } else if d.known != 0 { s.pick(d.known) }
+    if s.fitting { s.fit() } else if graph.index_of(s.g, s.selected) is .Some(k) { // bring it into view
+        let end = s.to_y + (s.g.nodes[k].y + graph.height(s.g, s.g.nodes[k])) * s.to_z
+        if end > s.h - BAR_H - 16.0 { s.to_y -= end - (s.h - BAR_H - 16.0) }
+    }
+    s.note = s.drop_note(d, graph.DroppedApps {}, [])
+}
+/// Whether a node on the canvas uses this file.
+fn State.in_use(s: State, path: str) -> bool {
+    for n in s.g.nodes { if n.kind == .Profile && std.text.eq_ignore_ascii_case(n.path, path) { return true } }
+    false
+}
+fn State.remove_row(mut s: State, i: u64) needs { Engine } {
+    if i >= s.shelf.list.entries.len() { return }
+    let name = bare(s.shelf.list.entries[i].name)
+    if s.in_use(s.shelf_file(i)) { s.say_shelf("$name is on your canvas, so it stays.", true); return }
+    if Engine.shelf_remove(s.place_of(i)) == 0 { s.say_shelf("Windows didn't let OpenXNode remove $name.", true); return }
+    if s.from_web() { s.shelf.marks[i] = .New } else { s.load_list() }
+    s.say_shelf("Removed $name from this PC.", false)
+}
+
+// ---- typing and clicking ----
+
+fn State.type_link(mut s: State) needs { Window } {
+    s.shelf.adding = true
+    s.shelf.typing = 2
+    Window.view(0.0, 0.0, 1.0)
+    Window.edit(22.0, 58.0, SHELF_W - 106.0, 20.0, s.shelf.draft, 13.0, 900)
+}
+fn State.type_find(mut s: State) needs { Window } {
+    s.shelf.typing = 1
+    Window.view(0.0, 0.0, 1.0)
+    Window.edit(44.0, 105.0, SHELF_W - 92.0, 20.0, s.shelf.find, 13.0, 60)
+}
+/// The text field changed. `done`: 0 not finished, 1 Enter, 2 Esc, 3 a click elsewhere.
+fn State.typed(mut s: State, text: str, done: u32) needs { Engine, Window } {
+    let what = s.shelf.typing
+    if done != 0 { s.shelf.typing = 0 }
+    if what == 1 {
+        let find = if done == 2 { "" } else { text.trim().clone() }
+        if find != s.shelf.find { s.shelf.find = find; s.shelf.scroll_to = 0.0; s.filter() }
+    }
+    if what == 2 {
+        s.shelf.draft = if done == 2 { "" } else { text.trim().clone() }
+        s.shelf.spent = done == 3
+        if (done == 1 || done == 3) && !s.shelf.draft.is_empty() { let pasted = s.shelf.draft.clone(); s.add_link(pasted) }
+        else if done != 0 && !(s.shelf.links.is_empty() && s.shelf.list.entries.is_empty()) { s.shelf.adding = false }
+    }
+}
+fn State.shelf_act(mut s: State, what: Spot, sx: f32, sy: f32) needs { Engine, Window } {
+    match what {
+        .Close => s.toggle_shelf()
+        .From => s.from_menu()
+        .Link => s.type_link()
+        .AddLink => if s.shelf.draft.is_empty() { s.type_link() } else { let pasted = s.shelf.draft.clone(); s.add_link(pasted) }
+        .Find => s.type_find()
+        .Clear => { s.shelf.find = ""; s.filter() }
+        .All => if s.shelf.queue.is_empty() { s.get_all(false) } else { s.stop_getting(); s.say_shelf("Stopped.", false) }
+        .Back => { let up: Vec<library.Entry> = []; for k in 0..s.shelf.trail.len() - 1 { up.push(s.shelf.trail[k].clone()) }; s.show_link(s.shelf.at, up) }
+        .Row(i) => {
+            if i >= s.shelf.list.entries.len() { return }
+            if s.shelf.list.entries[i].folder { let down = s.shelf.trail.clone(); down.push(s.shelf.list.entries[i].clone()); s.show_link(s.shelf.at, down); return }
+            s.drag = .Take(i)
+            s.moved = false
+        }
+        .Get(i) => {
+            if i >= s.shelf.marks.len() { return }
+            if s.shelf.marks[i] != .Here { s.get(i, .Keep); return }
+            let items: Vec<Item> = [Item { label: "Remove from this PC", pick: .RemoveFile(i) }]
+            s.open_menu(sx, sy, 0, move items)
+        }
+    }
+}
+fn State.from_menu(mut s: State) {
+    let items: Vec<Item> = []
+    for i in 0..s.shelf.links.len() { items.push(Item { label: library.title(s.shelf.links[i]), hint: library.place(s.shelf.links[i]).replace("GitHub, ", ""), pick: .From(i + 1) }) }
+    items.push(Item { label: "All that I saved", pick: .From(0) })
+    items.push(Item { label: "Add a link", hint: "GitHub, folder", pick: .NewLink })
+    if s.shelf.at > 0 {
+        items.push(Item { label: "Look again", pick: .LookAgain })
+        if s.from_web() && s.shelf.marks.contains(.Here) { items.push(Item { label: "Update saved ones", pick: .GetAgain }) }
+        items.push(Item { label: "Remove this link", hint: if s.from_web() { "files stay" } else { "folder stays" }, pick: .ForgetLink })
+    }
+    s.open_menu(12.0, 94.0, 0, move items)
+}
+fn State.forget_link(mut s: State) needs { Engine } {
+    if s.shelf.at == 0 { return }
+    let gone = s.shelf.at - 1
+    let left: Vec<library.Link> = []
+    for i in 0..s.shelf.links.len() { if i != gone { left.push(s.shelf.links[i].clone()) } }
+    s.shelf.links = move left
+    s.save_links()
+    s.show_link(0, [])
+}
+fn State.shelf_hits(s: State) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let w = SHELF_W
+    out.push(Hit { x: w - 48.0, y: 8.0, w: 38.0, h: 34.0, act: .Shelf(.Close) })
+    if s.shelf.adding { out.push(Hit { x: 12.0, y: 48.0, w: w - 88.0, h: 40.0, act: .Shelf(.Link) }); out.push(Hit { x: w - 72.0, y: 48.0, w: 60.0, h: 40.0, act: .Shelf(.AddLink) }) }
+    else { out.push(Hit { x: 12.0, y: 48.0, w: w - 24.0, h: 44.0, act: .Shelf(.From) }) }
+    if !s.shelf.find.is_empty() { out.push(Hit { x: w - 44.0, y: 99.0, w: 32.0, h: 32.0, act: .Shelf(.Clear) }) }
+    out.push(Hit { x: 12.0, y: 99.0, w: w - 24.0, h: 32.0, act: .Shelf(.Find) })
+    if s.all_label() != "" { out.push(Hit { x: w - 124.0, y: 140.0, w: 112.0, h: 28.0, act: .Shelf(.All) }) }
+    let end = SHELF_HEAD + s.list_room()
+    let y = SHELF_HEAD - s.shelf.scroll
+    if !s.shelf.trail.is_empty() { if y > SHELF_HEAD - SHELF_ROW { let top = std.f32.max(y, SHELF_HEAD); out.push(Hit { x: 8.0, y: top, w: w - 16.0, h: y + SHELF_ROW - top, act: .Shelf(.Back) }) }; y += SHELF_ROW }
+    let first = std.f32.max((SHELF_HEAD - y) / SHELF_ROW, 0.0).to_u64()
+    for k in first..s.shelf.rows.len() {
+        let top = std.f32.max(y + k.to_f32() * SHELF_ROW, SHELF_HEAD)
+        let foot = std.f32.min(y + (k + 1).to_f32() * SHELF_ROW, end)
+        if top >= end { break }
+        if foot <= top { continue }
+        let i = s.shelf.rows[k]
+        if s.has_get(i) { out.push(Hit { x: w - 44.0, y: top, w: 36.0, h: foot - top, act: .Shelf(.Get(i)) }) }
+        out.push(Hit { x: 8.0, y: top, w: w - 16.0, h: foot - top, act: .Shelf(.Row(i)) })
+    }
+    out
+}
+/// Whether a row has something to click at its end: a profile of the user's own folders has nothing.
+fn State.has_get(s: State, i: u64) -> bool { !s.shelf.list.entries[i].folder && (s.shelf.at == 0 || s.from_web()) }
+fn State.all_label(s: State) -> str {
+    if !s.shelf.queue.is_empty() { return "Stop" }
+    let m = s.missing()
+    if m.0 > 1 { if s.shelf.find.is_empty() { "Download all" } else { "Download ${m.0}" } } else if m.0 == 1 { "Download" } else if m.1 > 0 { "Try again" } else { "" }
+}
+
+// ---- drawing ----
+
+fn State.shelf_status(s: State) -> (str, u32) {
+    let wait = s.shelf.queue.len()
+    if wait > 0 && s.shelf.batch > 0 { return ("Downloading, ${s.shelf.batch - std.num.min(wait, s.shelf.batch)} of ${s.shelf.batch}", MUTED) }
+    if !s.shelf.note.is_empty() { return (s.shelf.note.clone(), if s.shelf.bad { AMBER } else { MUTED }) }
+    if s.shelf.asking != NO_JOB { return ("Asking GitHub...", MUTED) }
+    let all: u64 = 0
+    let here: u64 = 0
+    if !s.shelf.find.is_empty() {
+        for i in s.shelf.rows { if !s.shelf.list.entries[i].folder { all += 1 } }
+        return ("$all found", MUTED)
+    }
+    for i in 0..s.shelf.marks.len() { if !s.shelf.list.entries[i].folder { all += 1; if s.shelf.marks[i] == .Here { here += 1 } } }
+    if all == 0 { return ("", MUTED) }
+    let what: str = if all == 1 { "profile" } else { "profiles" }
+    if !s.from_web() || here == all { return ("$all $what on this PC", MUTED) }
+    (if here == 0 { "$all $what" } else { "$here of $all on this PC" }, MUTED)
+}
+fn State.draw_shelf(s: State) needs { Window } {
+    if s.shelf.shown <= 0.0 { return }
+    let w = SHELF_W
+    let h = s.h - BAR_H
+    let status = s.shelf_status()
+    let label = s.all_label()
+    let look: str = "$h|${s.shelf.scroll}|${status.0}|${status.1}|$label|${s.shelf.at}|${s.shelf.links.len()}|${s.shelf.adding}|${s.shelf.typing}|${s.shelf.find}|${s.shelf.draft}|${s.shelf.trail.len()}|${s.shelf.batch}|${s.shelf.queue.len()}|${s.shelf.asking}"
+    for g in s.glows { if g.act is .Shelf(_) { look.push("|${steps_of(g.v)}") } }
+    let y = SHELF_HEAD - s.shelf.scroll + s.back_row()
+    let first = std.f32.max((SHELF_HEAD - y) / SHELF_ROW, 0.0).to_u64()
+    let rows = std.num.min(s.shelf.rows.len(), first + (s.list_room() / SHELF_ROW).to_u64() + 2)
+    for k in first..std.num.max(rows, first) { let i = s.shelf.rows[k]; look.push("|${s.shelf.list.entries[i].name}${s.shelf.marks[i]}${steps_of(s.glow(.Shelf(.Row(i))))}${steps_of(s.glow(.Shelf(.Get(i))))}") }
+    if Window.card(SHELF_CARD, look, w, h, NODE) != 0 {
+        if !s.shelf.trail.is_empty() {
+            let hot = s.glow(.Shelf(.Back))
+            let at = y - SHELF_ROW
+            if hot > 0.0 { Window.box(8.0, at, w - 16.0, SHELF_ROW, 7.0, mix(NODE, HOVER, hot), 0, 0.0) }
+            line(26.0, at + 11.5, 21.0, at + 16.0, MUTED)
+            line(21.0, at + 16.0, 26.0, at + 20.5, MUTED)
+            Window.text(42.0, at, w - 90.0, SHELF_ROW - 2.0, "Back from ${s.shelf.trail[s.shelf.trail.len() - 1].name}", 13.0, 400, MUTED, 0)
+        }
+        for k in first..std.num.max(rows, first) { s.draw_row(s.shelf.rows[k], y + k.to_f32() * SHELF_ROW) }
+        if s.shelf.rows.is_empty() {
+            let say: str = if !s.shelf.list.entries.is_empty() { "Nothing here has that in its name." } else if s.shelf.asking != NO_JOB { "" } else if s.shelf.at > 0 { if s.shelf.bad { "" } else { "There are no .ovpn files in this folder." } } else { "Paste a link to a folder on GitHub, such as\ngithub.com/name/profiles/tree/main/asia\n\nIt can also be a link to an .ovpn file, or a folder on this PC, such as C:\\VPN." }
+            Window.text(24.0, y + 22.0, w - 48.0, 120.0, say, 13.0, 400, MUTED, 3)
+        }
+        s.draw_shelf_head(status, label)
+        Window.box(0.0, h - SHELF_FOOT, w, SHELF_FOOT, 0.0, NODE, 0, 0.0)
+        Window.box(0.0, h - SHELF_FOOT, w, 1.0, 0.0, EDGE, 0, 0.0)
+        Window.text(16.0, h - SHELF_FOOT + 8.0, w - 32.0, 36.0, "Whoever runs a VPN server can see which sites its users open. Only use profiles from people you trust.", 11.0, 400, FAINT, 2)
+        Window.box(w - 1.0, 0.0, 1.0, h, 0.0, EDGE, 0, 0.0)
+        Window.card_end()
+    }
+    Window.put(SHELF_CARD, (s.shelf.shown - 1.0) * w, 0.0, 0.0, 1.0, 0, 0.0)
+}
+fn State.draw_shelf_head(s: State, status: (str, u32), label: str) needs { Window } {
+    let w = SHELF_W
+    Window.box(0.0, 0.0, w, SHELF_HEAD, 0.0, NODE, 0, 0.0)
+    Window.text(16.0, 10.0, w - 80.0, 30.0, "Profile library", 16.0, 600, TEXT, 0)
+    let x = s.glow(.Shelf(.Close))
+    if x > 0.0 { Window.box(w - 44.0, 11.0, 30.0, 28.0, 7.0, mix(NODE, HOVER, x), 0, 0.0) }
+    cross(w - 29.0, 25.0, mix(MUTED, TEXT, x))
+    if s.shelf.adding {
+        Window.box(12.0, 48.0, w - 88.0, 40.0, 8.0, FIELD, mix(EDGE, FAINT, s.glow(.Shelf(.Link))), 1.0)
+        if s.shelf.typing != 2 { Window.text(22.0, 48.0, w - 108.0, 38.0, if s.shelf.draft.is_empty() { "Paste a link" } else { s.shelf.draft }, 13.0, 400, if s.shelf.draft.is_empty() { FAINT } else { TEXT }, 0) }
+        button(w - 70.0, 50.0, 58.0, 36.0, "Add", s.glow(.Shelf(.AddLink)), true, true)
+    } else {
+        let hot = s.glow(.Shelf(.From))
+        Window.box(12.0, 48.0, w - 24.0, 44.0, 8.0, mix(BUTTON, HOVER, hot), 0, 0.0)
+        let title: str = "All that I saved"
+        let place: str = "On this PC"
+        if s.link() is .Some(l) {
+            title = library.title(l)
+            place = library.place(l)
+            if l.kind == .Here { folder_sign(24.0, 61.0, TEXT) } else { globe(24.0, 61.0, TEXT) }
+        } else { books(24.0, 61.0, TEXT) }
+        for t in s.shelf.trail { title = t.name.clone() }
+        Window.text(52.0, 50.0, w - 100.0, 22.0, title, 14.0, 600, TEXT, 0)
+        Window.text(52.0, 69.0, w - 100.0, 18.0, place, 11.0, 400, MUTED, 0)
+        line(w - 36.0, 67.5, w - 31.0, 72.5, MUTED)
+        line(w - 31.0, 72.5, w - 26.0, 67.5, MUTED)
+    }
+    Window.box(12.0, 99.0, w - 24.0, 32.0, 8.0, FIELD, mix(EDGE, FAINT, s.glow(.Shelf(.Find))), 1.0)
+    let ring: [f32; 18] = [32.0, 113.5, 30.7, 116.7, 27.5, 118.0, 24.3, 116.7, 23.0, 113.5, 24.3, 110.3, 27.5, 109.0, 30.7, 110.3, 32.0, 113.5]
+    Window.wire(ring, MUTED, 1.5, 0.0, 0.0)
+    line(30.8, 116.8, 34.6, 120.6, MUTED)
+    if s.shelf.typing != 1 { Window.text(44.0, 99.0, w - 92.0, 30.0, if s.shelf.find.is_empty() { "Search" } else { s.shelf.find }, 13.0, 400, if s.shelf.find.is_empty() { FAINT } else { TEXT }, 0) }
+    if !s.shelf.find.is_empty() { cross(w - 28.0, 115.0, mix(FAINT, TEXT, s.glow(.Shelf(.Clear)))) }
+    let room = w - 30.0 - (if label.is_empty() { 0.0 } else { 118.0 })
+    let long = status.0.len().to_f32() * 5.6 > room
+    Window.text(16.0, if long { 136.0 } else { 140.0 }, room, if long { 38.0 } else { 26.0 }, status.0, if long { 11.0 } else { 12.0 }, 400, status.1, if long { 2 } else { 0 })
+    if !label.is_empty() { button(w - 124.0, 140.0, 112.0, 28.0, label, s.glow(.Shelf(.All)), true, label != "Stop") }
+    if !s.shelf.queue.is_empty() && s.shelf.batch > 0 {
+        let done = (s.shelf.batch - std.num.min(s.shelf.queue.len(), s.shelf.batch)).to_f32() / s.shelf.batch.to_f32()
+        Window.box(12.0, SHELF_HEAD - 5.0, w - 24.0, 2.0, 1.0, BUTTON, 0, 0.0)
+        if done > 0.0 { Window.box(12.0, SHELF_HEAD - 5.0, std.f32.max((w - 24.0) * done, 2.0), 2.0, 1.0, GREEN, 0, 0.0) }
+    }
+}
+fn State.draw_row(s: State, i: u64, y: f32) needs { Window } {
+    let w = SHELF_W
+    let e = s.shelf.list.entries[i]
+    let get = s.glow(.Shelf(.Get(i)))
+    let hot = std.f32.max(s.glow(.Shelf(.Row(i))), get)
+    let behind = mix(NODE, BUTTON, hot)
+    if hot > 0.0 { Window.box(8.0, y, w - 16.0, SHELF_ROW, 7.0, behind, 0, 0.0) }
+    if e.folder { folder_sign(15.0, y + 7.0, MUTED) } else { globe(15.0, y + 7.0, FAINT) }
+    let room = w - 94.0
+    if s.shelf.at == 0 { // where it is from
+        Window.text(w - 134.0, y, 86.0, SHELF_ROW - 2.0, e.file.split("\\")[0], 11.0, 400, FAINT, 4)
+        room -= 88.0
+    }
+    Window.text(42.0, y, room, SHELF_ROW - 2.0, bare(e.name), 13.0, 400, TEXT, 0)
+    if !s.has_get(i) { return }
+    let x = w - 35.0
+    if get > 0.0 { Window.box(w - 42.0, y + 3.0, 32.0, 26.0, 6.0, mix(behind, HOVER, get), 0, 0.0) }
+    match s.shelf.marks[i] {
+        .New => arrow_down(x, y + 7.0, mix(MUTED, TEXT, get))
+        .Bad => { Window.box(x + 8.0, y + 10.0, 2.2, 8.0, 1.0, AMBER, 0, 0.0); Window.dot(x + 9.1, y + 21.4, 1.4, AMBER) }
+        .Waits => for k in 0..3u64 { Window.dot(x + 4.0 + k.to_f32() * 5.0, y + 16.0, 1.5, FAINT) }
+        .Loads => for k in 0..3u64 { Window.dot(x + 4.0 + k.to_f32() * 5.0, y + 16.0, 1.8, GREEN) }
+        .Here => { line(x + 3.6, y + 16.4, x + 7.4, y + 20.0, GREEN); line(x + 7.4, y + 20.0, x + 14.4, y + 12.0, GREEN) }
+    }
+}
+/// The profile that is on its way from the list to the canvas, at the mouse.
+fn State.draw_taken(s: State) needs { Window } {
+    let .Take(i) = s.drag else { return }
+    if !s.moved || i >= s.shelf.list.entries.len() { return }
+    let name = bare(s.shelf.list.entries[i].name)
+    let w = std.f32.clamp(name.len().to_f32() * 7.4 + 48.0, 90.0, graph.W)
+    let x = s.last_x - 20.0
+    let y = s.last_y - 17.0
+    Window.box(x, y, w, 34.0, 9.0, NODE, 0x5A5A66, 1.0)
+    globe(x + 10.0, y + 8.0, MUTED)
+    Window.text(x + 36.0, y, w - 44.0, 32.0, name, 13.0, 600, TEXT, 0)
+}
+
+// ---- its signs, each 18 by 18 ----
+
+/// Into this PC.
+fn arrow_down(x: f32, y: f32, color: u32) needs { Window } {
+    line(x + 9.0, y + 2.4, x + 9.0, y + 11.0, color)
+    line(x + 5.4, y + 7.8, x + 9.0, y + 11.4, color)
+    line(x + 9.0, y + 11.4, x + 12.6, y + 7.8, color)
+    line(x + 3.4, y + 15.2, x + 14.6, y + 15.2, color)
+}
+fn folder_sign(x: f32, y: f32, color: u32) needs { Window } {
+    line(x + 2.0, y + 4.0, x + 7.0, y + 4.0, color)
+    line(x + 7.0, y + 4.0, x + 8.6, y + 6.0, color)
+    line(x + 2.0, y + 4.0, x + 2.0, y + 8.0, color)
+    frame(x + 1.4, y + 5.4, 15.2, 10.4, 2.0, color)
+}
+fn books(x: f32, y: f32, color: u32) needs { Window } {
+    frame(x + 1.6, y + 2.2, 4.4, 13.6, 1.0, color)
+    frame(x + 6.8, y + 4.6, 4.0, 11.2, 1.0, color)
+    line(x + 12.4, y + 5.0, x + 15.8, y + 15.4, color)
+}

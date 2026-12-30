@@ -29,6 +29,7 @@ const EV_TRAY: i32 = 14
 const EV_DROP: i32 = 15
 const EV_GRAB: i32 = 16 // the right button or the wheel's went down
 const EV_LET: i32 = 17  // and up
+const EV_TYPED: i32 = 18 // the text that is being edited changed
 
 // The keys that are down during an EV_DOWN, in its `w`.
 const WITH_CTRL: i32 = 1
@@ -64,6 +65,15 @@ extern service Engine {
     fn state(id: u64) -> u32 = "at_state"
     fn message(id: u64, mut out: [u8]) -> u64 = "at_message"
     fn count(id: u64, which: u32) -> u64 = "at_count"
+    fn networks(mut out: [u8]) -> u64 = "at_networks"
+    fn fetch(job: u32, address: [u8], json: u32, most: u32) -> u32 = "at_fetch"
+    fn fetched(job: u32) -> u32 = "at_fetched"
+    fn fetched_size(job: u32) -> u64 = "at_fetched_size"
+    fn take(job: u32, mut out: [u8]) -> u64 = "at_take"
+    fn shelf(mut out: [u8]) -> u64 = "at_shelf"
+    fn shelf_save(name: [u8], data: [u8]) -> u32 = "at_shelf_save"
+    fn shelf_remove(name: [u8]) -> u32 = "at_shelf_remove"
+    fn files(path: [u8], deep: u32, mut out: [u8]) -> u64 = "at_files"
     fn pick(kind: u32) = "at_pick"
     fn picked(kind: u32, mut out: [u8]) -> u64 = "at_picked"
     fn running(mut out: [u8]) -> u64 = "at_running"
@@ -111,7 +121,7 @@ pub extern service Window {
     fn card_end() = "wn_card_end"
     fn put(id: u64, x: f32, y: f32, radius: f32, alpha: f32, border: u32, border_w: f32) = "wn_put"
     fn cursor(kind: u32) = "wn_cursor"
-    fn edit(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32) = "wn_edit"
+    fn edit(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32, most: u32) = "wn_edit"
     fn edited(mut out: [u8]) -> u64 = "wn_edited"
     fn take_files() = "wn_take_files"
     fn dropped(mut out: [u8]) -> u64 = "wn_dropped"

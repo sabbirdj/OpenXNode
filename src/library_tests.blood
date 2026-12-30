@@ -1,0 +1,67 @@
+namespace openxnode.library
+
+test "links to GitHub, to a file and to a folder here are understood" {
+    let .Some(l) = read_link("  https://github.com/some-one/vpn.profiles/tree/main/free%20ones/Asia/?tab=readme#top ") else { assert false; return }
+    assert l.kind == .GitHub && l.owner == "some-one" && l.repo == "vpn.profiles" && l.rest == "main/free%20ones/Asia"
+    assert l.text == "github.com/some-one/vpn.profiles/tree/main/free%20ones/Asia" && read_link(l.text) == .Some(l.clone())
+    assert title(l) == "Asia" && place(l) == "GitHub, some-one/vpn.profiles"
+    assert page(l) == "https://github.com/some-one/vpn.profiles/tree/main/free%20ones/Asia"
+    assert api(l) == "https://api.github.com/repos/some-one/vpn.profiles/contents/free%20ones/Asia?ref=main"
+    let .Some(r) = read_link("GitHub.com/a/b.git") else { assert false; return }
+    assert r.repo == "b" && r.rest == "" && title(r) == "b" && page(r) == "https://github.com/a/b" && api(r) == "https://api.github.com/repos/a/b/contents"
+    let .Some(f) = read_link("https://github.com/a/b/blob/main/x/Tokyo%201.ovpn") else { assert false; return }
+    assert f.kind == .File && f.text == "raw.githubusercontent.com/a/b/main/x/Tokyo%201.ovpn" && title(f) == "Tokyo 1.ovpn" && read_link(f.text) == .Some(f.clone())
+    let .Some(w) = read_link("http://vpn.example.com/get/paris.OVPN?x=1") else { assert false; return }
+    assert w.kind == .File && w.text == "vpn.example.com/get/paris.OVPN" && place(w) == "vpn.example.com"
+    let .Some(h) = read_link("\"C:\\VPN\\all profiles\\\"") else { assert false; return }
+    assert h.kind == .Here && h.text == "C:\\VPN\\all profiles" && title(h) == "all profiles"
+    for bad in ["", "hello", "https://github.com", "github.com/a", "github.com/a/b/issues", "github.com/a/b/blob/main/readme.md", "github.com/../b", "example.com/list.txt", "C:", "github.com/a/b c", "ftp://x/y.ovpn z"] { assert read_link(bad) is .None }
+}
+test "what GitHub's page says is read" {
+    let l = Link { kind: .GitHub, text: "", owner: "a", repo: "b" }
+    let page_text: str = "{\"meta\":{\"title\":\"x \\\"tree\\\": {[\"},\"payload\":{\"other\":[1,{\"tree\":2}],\"fileTree\":{\"\":{\"items\":[{\"name\":\"no.ovpn\"}]}},\"codeViewTreeRoute\":{\"path\":\"v\",\"refInfo\":{\"name\":\"main\",\"currentOid\":\"abc123\"},\"tree\":{\"items\":[{\"name\":\"Asia\",\"path\":\"v/Asia\",\"contentType\":\"directory\"},{\"name\":\"readme.md\",\"path\":\"v/readme.md\",\"contentType\":\"file\"},{\"name\":\"S\\u00e3o & Co \\ud83d\\ude00.ovpn\",\"path\":\"v/S\\u00e3o & Co.ovpn\",\"contentType\":\"file\"}],\"totalCount\":1204}}}}"
+    let .Some(got) = read_page(page_text, l) else { assert false; return }
+    assert got.total == 1204 && got.entries.len() == 2
+    assert got.entries[0].folder && got.entries[0].url == "https://github.com/a/b/tree/abc123/v/Asia" && got.entries[0].api.contains("/contents/v/Asia?ref=abc123")
+    assert got.entries[1].name == "São & Co 😀.ovpn" && got.entries[1].url == "https://raw.githubusercontent.com/a/b/abc123/v/S%C3%A3o%20%26%20Co.ovpn"
+    let .Some(old) = read_api("[{\"name\":\"x.ovpn\",\"path\":\"d/x.ovpn\",\"type\":\"file\"},{\"name\":\"d2\",\"path\":\"d/d2\",\"type\":\"dir\"}]", Link { rest: "dev/d", ..l.clone() }) else { assert false; return }
+    assert old.entries.len() == 2 && old.entries[0].url == "https://raw.githubusercontent.com/a/b/dev/d/x.ovpn" && old.entries[1].folder
+    // Whatever else comes must not break anything.
+    for bad in ["", "{", "[", "<html>", "{\"payload\"", "{\"payload\":{\"tree\":{\"items\"", "{\"message\":\"Not Found\"}", "{\"payload\":{\"a\":{\"tree\":null}}}", "\"\\", "{\"payload\":{\"tree\":{\"items\":[{\"name\":\"\\u12"] {
+        if read_page(bad, l) is .Some(x) { assert x.entries.is_empty() }
+        if read_api(bad, l) is .Some(x) { assert x.entries.is_empty() }
+    }
+}
+test "names from the web can't do harm on this PC" {
+    assert safe_file("Tokyo 1.ovpn") == "Tokyo 1.ovpn" && safe_file("a/b\\..\\c:d.ovpn") == "a_b_.._c_d.ovpn"
+    assert safe_file("..ovpn") == "_.ovpn" && safe_file("...  .OVPN") == "_.ovpn" && safe_file("con.ovpn") == "_con.ovpn" && safe_file("LPT1.x.ovpn") == "_LPT1.x.ovpn"
+    assert safe_file("Zürich.ovpn") == "Zürich.ovpn" && safe_file("contra.ovpn") == "contra.ovpn"
+    let long: str = ""
+    for _ in 0..80u64 { long.push("é") }
+    assert safe_file("$long.ovpn").len() <= 95
+    let l = Listing {}
+    for n in ["A.ovpn", "a.ovpn", "a?.ovpn", "a_.ovpn"] { l.entries.push(Entry { name: n.clone() }) }
+    name_files(mut l)
+    assert l.entries[0].file == "A.ovpn" && l.entries[1].file == "a (2).ovpn" && l.entries[2].file == "a_.ovpn" && l.entries[3].file == "a_ (2).ovpn"
+}
+test "each folder of a link gets its own place" {
+    let .Some(l) = read_link("github.com/some/repo/tree/main/free%20ones") else { assert false; return }
+    assert shelf_of(l, []) == "some.repo\\main - free ones" && shelf_of(l, ["Asia"]) == "some.repo\\main - free ones - Asia"
+    let .Some(r) = read_link("github.com/some/repo") else { assert false; return }
+    assert shelf_of(r, []) == "some.repo" && shelf_of(r, ["Asia"]) == "some.repo\\Asia"
+    let a = shelf_of(r, ["a very long name of a folder that goes on and on", "Asia"])
+    let b = shelf_of(r, ["another very long name of a folder that goes on and on", "Asia"])
+    assert a != b && a.len() < 60 && a.ends_with(" - Asia")
+}
+test "a list is kept for when there is no internet, and searched" {
+    let l = Listing { total: 3, entries: [Entry { name: "Asia", folder: true, url: "https://x/a", api: "https://y" }, Entry { name: "Tokyo 1.ovpn", url: "https://x/t" }] }
+    name_files(mut l)
+    let back = read_list(write_list(l))
+    assert back.total == 3 && back.entries.len() == 2 && back.entries[0] == l.entries[0] && back.entries[1] == l.entries[1]
+    assert read_list("f\tx.ovpn\thttp://plain/\t\nbroken").entries.is_empty()
+    let here = read_folder("f\tsome.repo\\main\\Oslo.ovpn\nd\tsub\n")
+    assert here.entries.len() == 2 && here.entries[0].name == "Oslo.ovpn" && here.entries[0].file == "some.repo\\main\\Oslo.ovpn" && here.entries[1].folder
+    sort(mut here)
+    assert here.entries[0].folder
+    assert matches("US New York 12.ovpn", "york us") && matches("x", "") && !matches("US New York", "paris")
+}

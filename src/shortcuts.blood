@@ -57,6 +57,7 @@ fn State.run_for(mut s: State, exe: str, file: str, now: f64) -> str needs { Eng
     let buf = Vec.filled<u8>(1_048_576, 0)
     let one = graph.kind_of(s.g, graph.before(s.g, apps)) == .Some(.Profile)
     for id in graph.way(s.g, apps) {
+        if graph.is_net(s.g, id) { continue }
         let .Some(p) = graph.index_of(s.g, id) else { return "profile" }
         if Engine.read(s.g.nodes[p].path, mut buf) != 0 { continue }
         return if one { "profile" } else { "error\nCan't read the file of ${graph.title(s.g.nodes[p])}. Choose it again in OpenXNode." } // moved or deleted

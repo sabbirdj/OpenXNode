@@ -30,7 +30,16 @@ const C_SLOT: u64 = 52
 const C_EPOCH: u64 = 56
 const C_PID: u64 = 60
 const C_WAITING: u64 = 64
-const C_DATA: u64 = 96
+// For a connection over one of several networks: which line, a bit for each one tried, the server and its port, and when
+// it began to connect.
+const C_LINE: u64 = 96
+const C_TRIED: u64 = 100
+const C_SERVER: u64 = 104
+const C_SERVER_PORT: u64 = 108
+const C_SINCE: u64 = 112
+const C_DATA: u64 = 120
+/// How long a server may take to answer before another network gets a chance, in ms.
+const PATIENCE: u64 = 3000
 
 fn conn_socket(c: u64, side: u64) -> u64 needs { std.Unsafe } { r64(c + side * 8) }
 fn waiting(c: u64, side: u64) -> u64 needs { std.Unsafe } { r64(c + C_WAITING + side * 16 + 8) }
@@ -45,10 +54,59 @@ fn hang_up(s: u64, rude: bool) needs { std.Unsafe, Api, Net } {
     }
     let _ = Net.close(s)
 }
-fn drop_conn(c: u64, rude: bool) needs { std.Unsafe, Api, Net } {
+/// Before the socket to the server closes, because anyone can have its port after that. With FLOW_LOCK held.
+fn give_up_port(c: u64) needs { std.Unsafe } {
+    if r16(c + C_OWN) == 0 { return }
     let own = OWN_TCP + r16(c + C_OWN).to_u64() * 8
+    w64(own, r64(own) | OVER)
+    w16(c + C_OWN, 0)
+    let open = line_at(r32(c + C_SLOT).to_i32(), r32(c + C_LINE).to_i32()) + L_OPEN
+    if r32(open) > 0 { w32(open, r32(open) - 1) }
+}
+/// Makes the socket to the server, and begins to connect. False if that went wrong.
+fn reach(c: u64) -> bool needs { std.Unsafe, Api, Net } {
+    let slot = r32(c + C_SLOT).to_i32()
+    let line = r32(c + C_LINE).to_i32()
+    let b = Net.socket(2, 1, 6)
+    w64(c + 8, b)
+    w32(c + C_CONNECTING, 1)
+    w32(c + C_EPOCH, epoch_of(slot, line))
+    w64(c + C_SINCE, Api.tick())
+    if b == INVALID { return false }
+    if !bind_to_vpn(b, slot, line) || !no_waiting(b) { return false }
     Api.lock(FLOW_LOCK)
-    if r16(c + C_OWN) != 0 { w64(own, r64(own) | OVER) } // before it closes, because anyone can have the port after that
+    w16(c + C_OWN, claim(b, OWN_TCP))
+    if r16(c + C_OWN) != 0 { let open = line_at(slot, line) + L_OPEN; w32(open, r32(open) + 1) }
+    Api.unlock(FLOW_LOCK)
+    if r16(c + C_OWN) == 0 { return false }
+    let m = alloc(24) // where to, then "yes"
+    defer free(m)
+    w16(m, 2)
+    w16(m + 2, r16(c + C_SERVER_PORT))
+    w32(m + 4, r32(c + C_SERVER))
+    w32(m + 16, 1)
+    let _ = Net.set_option(b, 6, 1, m + 16, 4)
+    Net.connect(b, m, 16) == 0 || Net.error() == WOULD_BLOCK
+}
+/// Tries the server over another network, as long as nothing has been sent yet. False if there is none left.
+fn next_line(c: u64) -> bool needs { std.Unsafe, Api, Net } {
+    let slot = r32(c + C_SLOT).to_i32()
+    if !is_net(slot) || r32(c + C_CONNECTING) == 0 { return false }
+    loop {
+        w32(c + C_TRIED, r32(c + C_TRIED) | (1 << r32(c + C_LINE)))
+        let line = best_line(slot, r32(c + C_TRIED))
+        if line < 0 { return false }
+        Api.lock(FLOW_LOCK)
+        give_up_port(c)
+        Api.unlock(FLOW_LOCK)
+        hang_up(conn_socket(c, 1), true)
+        w32(c + C_LINE, line.to_u32())
+        if reach(c) { return true }
+    }
+}
+fn drop_conn(c: u64, rude: bool) needs { std.Unsafe, Api, Net } {
+    Api.lock(FLOW_LOCK)
+    give_up_port(c)
     let f = find_flow(r32(c + C_ADDRESS), r16(c + C_PORT))
     if f != 0 { if r32(f + F_GEN) == r32(c + C_GEN) { w64(f + F_DEAD, Api.tick()) } }
     Api.unlock(FLOW_LOCK)
@@ -82,29 +140,18 @@ fn accept_one() needs { std.Unsafe, Api, Net } {
             w16(c + C_PORT, r16(f + F_PORT))
             w32(c + C_SLOT, r32(f + F_SLOT))
             w32(c + C_PID, r32(f + F_PID))
-            w32(c + C_EPOCH, r32(vpn(r32(f + F_SLOT).to_i32()) + V_EPOCH))
+            w32(c + C_LINE, r32(f + F_LINE))
         }
         Api.unlock(FLOW_LOCK)
     }
     if to_port == 0 { hang_up(a, true); free(c); return }
-    let b = Net.socket(2, 1, 6)
     w64(c, a)
-    w64(c + 8, b)
-    w32(c + C_CONNECTING, 1)
-    w16(m + 16, 2)
-    put_net16(m + 18, to_port)
-    w32(m + 20, if via != 0 { via } else { server })
+    put_net16(c + C_SERVER_PORT, to_port)
+    w32(c + C_SERVER, if via != 0 { via } else { server })
     w32(m + 40, 1)
     let _ = no_waiting(a)
     let _ = Net.set_option(a, 6, 1, m + 40, 4)
-    if b == INVALID { drop_conn(c, true); return }
-    if !bind_to_vpn(b, r32(c + C_SLOT).to_i32()) || !no_waiting(b) { drop_conn(c, true); return }
-    Api.lock(FLOW_LOCK)
-    w16(c + C_OWN, claim(b, OWN_TCP))
-    Api.unlock(FLOW_LOCK)
-    if r16(c + C_OWN) == 0 { drop_conn(c, true); return }
-    let _ = Net.set_option(b, 6, 1, m + 40, 4)
-    if Net.connect(b, m + 16, 16) != 0 { if Net.error() != WOULD_BLOCK { drop_conn(c, true); return } }
+    if !reach(c) { if !next_line(c) { drop_conn(c, true); return } }
     w64(CONNS + r64(CONN_COUNT) * 8, c)
     w64(CONN_COUNT, r64(CONN_COUNT) + 1)
 }
@@ -120,7 +167,11 @@ fn conn_read(c: u64, side: u64) needs { std.Unsafe, Api, Net } {
     let room = BUF - at - len
     if room == 0 { return }
     let n = Net.recv(conn_socket(c, side), data + at + len, room.to_i32(), 0)
-    if n > 0 { w64(w + 8, len + n.to_u64()); add64(vpn(r32(c + C_SLOT).to_i32()) + V_BYTES, n.to_u64()) }
+    if n > 0 {
+        w64(w + 8, len + n.to_u64())
+        let slot = r32(c + C_SLOT).to_i32()
+        if !is_net(slot) { add64(vpn(slot) + V_BYTES, n.to_u64()) } else if side == 1 { w64(line_at(slot, r32(c + C_LINE).to_i32()) + L_HEARD, Api.tick()) }
+    }
     else if n == 0 { w32(c + C_EOF + side * 4, 1) }
     else if Net.error() != WOULD_BLOCK { w32(c + C_DEAD, 1) }
 }
@@ -142,7 +193,7 @@ fn conn_wants(c: u64, side: u64) -> u32 needs { std.Unsafe } {
 fn conn_event(c: u64, side: u64, what: u32) needs { std.Unsafe, Api, Net } {
     if r32(c + C_DEAD) != 0 { return }
     if side == 1 && r32(c + C_CONNECTING) != 0 {
-        if what & (POLL_ERR | POLL_HUP | POLL_BAD) != 0 { w32(c + C_DEAD, 1); return }
+        if what & (POLL_ERR | POLL_HUP | POLL_BAD) != 0 { if !next_line(c) { w32(c + C_DEAD, 1) }; return }
         if what & POLL_OUT != 0 { w32(c + C_CONNECTING, 0) }
     }
     if what & (POLL_IN | POLL_HUP | POLL_ERR) != 0 && r32(c + C_EOF + side * 4) == 0 { conn_read(c, side) }
@@ -219,7 +270,7 @@ fn sweep_assocs(all: bool) needs { std.Unsafe, Api, Net } {
     while r64(link) != 0 {
         let a = r64(link)
         let most: u64 = if r32(a + A_DNS) != 0 { 15000 } else { 120000 }
-        if all || r32(a + A_EPOCH) != r32(vpn(r32(a + A_SLOT).to_i32()) + V_EPOCH) || age(now, r64(a + A_SEEN)) > most {
+        if all || r32(a + A_EPOCH) != epoch_of(r32(a + A_SLOT).to_i32(), r32(a + A_LINE).to_i32()) || age(now, r64(a + A_SEEN)) > most {
             w64(link, r64(a))
             if r32(a + A_PING) == 0 { w64(OWN_UDP + r16(a + A_OWN).to_u64() * 8, 0) }
             let _ = Net.close(r64(a + A_SOCKET))
@@ -267,7 +318,8 @@ pub fn relay_main(unused: u64) -> u32 {
                 while i < r64(CONN_COUNT) {
                     let c = r64(CONNS + i * 8)
                     let slot = r32(c + C_SLOT).to_i32()
-                    let gone = r32(c + C_EPOCH) != r32(vpn(slot) + V_EPOCH)
+                    let gone = r32(c + C_EPOCH) != epoch_of(slot, r32(c + C_LINE).to_i32())
+                    if gone { gone = !next_line(c) }
                     if !gone && moved { gone = vpn_of(r32(c + C_PID)) != slot }
                     if gone { drop_conn(take_conn(i), true) } else { i += 1 }
                 }
@@ -300,9 +352,14 @@ pub fn relay_main(unused: u64) -> u32 {
                     else { conn_event(at, who - WHO_CONN, what) }
                 }
             }
+            let now = Api.tick()
             let i: u64 = 0
             while i < r64(CONN_COUNT) {
                 let c = r64(CONNS + i * 8)
+                if r32(c + C_CONNECTING) != 0 && age(now, r64(c + C_SINCE)) > PATIENCE {
+                    w64(c + C_SINCE, now)
+                    if !next_line(c) && r16(c + C_OWN) == 0 { w32(c + C_DEAD, 1) }
+                }
                 let dead = r32(c + C_DEAD) != 0
                 let done = r32(c + C_EOF) != 0 && r32(c + C_EOF + 4) != 0 && waiting(c, 0) == 0 && waiting(c, 1) == 0
                 if dead || done { drop_conn(take_conn(i), dead) } else { i += 1 }

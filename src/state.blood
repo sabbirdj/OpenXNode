@@ -3,12 +3,12 @@ namespace openxnode
 
 /// Everything that can be pointed at.
 @derive(Eq, Copy)
-enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), AddApp(u64), RemoveApp(u64, u64), HopUp(u64, u64), Unhop(u64, u64), Go(u64), Again(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update }
+enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), How(u64), AddApp(u64), RemoveApp(u64, u64), HopUp(u64, u64), Unhop(u64, u64), Go(u64), Again(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update, Library, Shelf(Spot) }
 @derive(Copy) struct Hit { x: f32, y: f32, w: f32, h: f32, act: Act }
 
 /// What a menu item does.
 @derive(Eq)
-enum Pick { NewNode(graph.Kind), NewRow, NewWhole, Whole, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, CopyAll, UnplugAll, DeleteAll, App(str), Shortcut(str), Browse, Cut(graph.Wire), Tidy, Fit, Undo }
+enum Pick { NewNode(graph.Kind), NewRow, NewWhole, Whole, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, CopyAll, UnplugAll, DeleteAll, App(str), Shortcut(str), Browse, Network(str, str), Use(graph.Mode), NewCombine, Library, From(u64), NewLink, LookAgain, GetAgain, ForgetLink, RemoveFile(u64), Cut(graph.Wire), Tidy, Fit, Undo }
 struct Item { label: str, icon: str = "", hint: str = "", pick: Pick }
 struct Menu {
     x: f32
@@ -22,10 +22,11 @@ struct Menu {
     scroll_to: f32 = 0.0
     shown: f32 = 0.0
     closing: bool = false
+    /// The most rows that the window has room for.
+    most: f32 = 12.0
 }
 const MENU_W: f32 = 250.0
 const MENU_ROW: f32 = 32.0
-const MENU_ROWS: f32 = 10.0
 
 /// The Settings panel, while it is on screen.
 @derive(Copy) struct Panel { shown: f32 = 0.0, scroll: f32 = 0.0, closing: bool = false }
@@ -59,12 +60,52 @@ struct Held {
     rope: rope.Rope
     dragged: f32 = 0.0
 }
-/// `Box`: a rectangle that selects what it touches.
-enum Drag { None, Pan, Node(u64), Wire, Box }
+/// `Box`: a rectangle that selects what it touches. `Take`: a profile from the library.
+enum Drag { None, Pan, Node(u64), Wire, Box, Take(u64) }
 
 /// What the engine last said about a VPN.
 /// `since`: when it connected.
-struct Live { id: u64, engine: u32 = 0, message: str = "", conns: u64 = 0, bytes: u64 = 0, speed: f32 = 0.0, since: f64 = 0.0 }
+struct Live {
+    id: u64
+    engine: u32 = 0
+    message: str = ""
+    conns: u64 = 0
+    bytes: u64 = 0
+    speed: f32 = 0.0
+    since: f64 = 0.0
+    /// Only if it is networks and no VPN: each one.
+    lines: Vec<NetLine> = []
+}
+/// A network in use. `how`: 0 not connected, 1 no internet, 2 it works. `rate`: bytes a second, everything on it.
+/// `spare`: a backup that isn't needed now.
+struct NetLine { name: str, how: u32, rate: u64, spare: bool = false }
+/// A network of this PC, whether or not anything uses it here. `what`: "wifi", "cable", "phone" or "other".
+struct NetInfo { name: str, what: str, up: bool, speed: u64 }
+
+/// What the engine says about networks: a sentence, and then each of them.
+fn read_lines(text: str) -> (str, Vec<NetLine>) {
+    let part = text.split("\t")
+    let out: Vec<NetLine> = []
+    for i in 1..std.num.max(part.len(), 1) {
+        let f = part[i].split("|")
+        if f.len() == 3 { out.push(NetLine { name: f[0].clone(), how: (std.num.parse_u64(f[1]) ?? 0).to_u32(), rate: std.num.parse_u64(f[2]) ?? 0 }) }
+    }
+    (part[0].clone(), move out)
+}
+fn read_networks(text: str) -> Vec<NetInfo> {
+    let out: Vec<NetInfo> = []
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() == 4 { out.push(NetInfo { name: f[0].clone(), what: f[1].clone(), up: f[2] == "1", speed: std.num.parse_u64(f[3]) ?? 0 }) }
+    }
+    out
+}
+/// "Ethernet", "Ethernet and Wi-Fi", "A, B and C".
+fn and_list(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() { if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }; out.push(names[i]) }
+    out
+}
 fn is_active(engine: u32) -> bool { engine != OFF && engine != ERROR }
 /// Whether the VPN has given up, and only blocks its apps until the user decides.
 fn has_failed(engine: u32) -> bool { engine == LOST || engine == BLOCKED }
@@ -104,6 +145,9 @@ struct State {
     /// VPNs the engine was told to run, and what it says about them.
     runs: Vec<graph.Run> = []
     live: Vec<Live> = []
+    /// This PC's networks, and when they were last looked at.
+    nets: Vec<NetInfo> = []
+    nets_at: f64 = -100.0
     w: f32 = 980.0
     h: f32 = 620.0
     /// The canvas on the screen, and where it is easing to.
@@ -118,6 +162,7 @@ struct State {
     motion: bool = true
     opts: options.Options = options.Options {}
     panel: Option<Panel> = .None
+    shelf: Shelf = Shelf {}
     /// How far each switch in the panel has slid.
     knobs: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// "Start with Windows": 0 off, 1 on, 2 not possible for this copy.
@@ -176,10 +221,51 @@ fn State.apps_state(s: State, apps: u64) -> u32 {
     for id in graph.sessions_of(s.g, apps) { let e = s.engine_of(id); if rank(e) > rank(best) { best = e } }
     best
 }
-/// The state of a wire, and how much goes through it. One into a Hop node has the state of its own VPN.
+/// What is known of a network that is in use here, by its node.
+fn State.net_line(s: State, id: u64) -> Option<NetLine> {
+    let .Some(k) = graph.index_of(s.g, id) else { return .None }
+    let found: Option<NetLine> = .None
+    for l in s.live {
+        if !is_active(l.engine) { continue }
+        let node = graph.profile_of(l.id)
+        if node != id && !graph.inputs(s.g, node).contains(id) { continue }
+        for one in l.lines { if one.name == s.g.nodes[k].path && (found is .None || !one.spare) { found = .Some(one.clone()) } } // in use for one group is in use
+    }
+    found
+}
+/// The same for one of the networks that go into a Mix node, going only by that node's own apps.
+fn State.mix_line(s: State, mix: u64, id: u64) -> Option<NetLine> {
+    let .Some(k) = graph.index_of(s.g, id) else { return .None }
+    for l in s.live {
+        if graph.profile_of(l.id) != mix || !is_active(l.engine) { continue }
+        for one in l.lines { if one.name == s.g.nodes[k].path { return .Some(one.clone()) } }
+    }
+    .None
+}
+fn State.net_state(s: State, id: u64) -> u32 {
+    let .Some(one) = s.net_line(id) else { return OFF }
+    if one.how != 2 { RECONNECTING } else if one.spare { OFF } else { ON }
+}
+/// Which of the networks behind a node are only waiting for another one to fail.
+fn State.mark_spares(s: State, node: u64, mut lines: Vec<NetLine>) {
+    let .Some(k) = graph.index_of(s.g, node) else { return }
+    if s.g.nodes[k].kind != .Mix || s.g.nodes[k].mode != .Backup { return }
+    let used = false
+    for i in 0..lines.len() { if lines[i].how == 2 { lines[i].spare = used; used = true } }
+}
+/// The state of a wire, and how much goes through it. One into a Hop node has the state of its own VPN, and one from a
+/// network that of the network.
 fn State.wire_state(s: State, w: graph.Wire) -> (u32, f32) {
     let best: u32 = OFF
     let speed: f32 = 0.0
+    if graph.kind_of(s.g, w.to) == .Some(.Mix) {
+        if s.mix_line(w.to, w.from) is .Some(one) { return (if one.how != 2 { RECONNECTING } else if one.spare { OFF } else { ON }, one.rate.to_f32()) }
+        return (OFF, 0.0)
+    }
+    if graph.kind_of(s.g, w.to) == .Some(.Profile) {
+        for l in s.live { if graph.profile_of(l.id) == w.from { if rank(l.engine) > rank(best) { best = l.engine }; speed += l.speed } }
+        return (best, speed)
+    }
     let to_hop = graph.kind_of(s.g, w.to) == .Some(.Hop)
     for n in s.g.nodes {
         if n.kind != .Apps { continue }
@@ -318,12 +404,13 @@ fn State.bounds(s: State) -> (f32, f32, f32, f32) {
 /// Brings the nodes into view, shrinking the canvas if it has to.
 fn State.fit(mut s: State) {
     let b = s.bounds()
-    let room_w = s.w - 56.0
+    let left = s.left()
+    let room_w = s.w - left - 56.0
     let room_h = s.h - BAR_H - 48.0
     // The width always fits. A tall graph is scrolled rather than shrunk until nobody can read it.
     let z = std.f32.min(room_w / (b.2 - b.0), std.f32.max(room_h / (b.3 - b.1), 0.75))
     s.to_z = std.f32.clamp(z, 0.45, 1.0)
-    s.to_x = (s.w - (b.2 - b.0) * s.to_z) / 2.0 - b.0 * s.to_z
+    s.to_x = left + (s.w - left - (b.2 - b.0) * s.to_z) / 2.0 - b.0 * s.to_z
     let spare = (s.h - BAR_H - (b.3 - b.1) * s.to_z) / 2.0
     s.to_y = (if spare > 24.0 { spare } else { 24.0 }) - b.1 * s.to_z
 }
@@ -337,7 +424,7 @@ fn State.zoom_at(mut s: State, x: f32, y: f32, by: f32) {
 /// Keeps some of the canvas on the screen.
 fn State.keep_in_view(mut s: State) {
     let b = s.bounds()
-    s.to_x = std.f32.clamp(s.to_x, 80.0 - b.2 * s.to_z, s.w - 80.0 - b.0 * s.to_z)
+    s.to_x = std.f32.clamp(s.to_x, s.left() + 80.0 - b.2 * s.to_z, s.w - 80.0 - b.0 * s.to_z)
     s.to_y = std.f32.clamp(s.to_y, 60.0 - b.3 * s.to_z, s.h - BAR_H - 60.0 - b.1 * s.to_z)
 }
 
@@ -400,7 +487,7 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
             busy = 2
         } else { s.looks[i].x = nx; s.looks[i].y = ny }
         if s.looks[i].alpha < 1.0 { s.looks[i].alpha = std.f32.min(s.looks[i].alpha + (if s.motion { dt * 6.0 } else { 1.0 }), 1.0); busy = 2 }
-        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id), .Hop => s.hop_state(id) }
+        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id), .Hop => s.hop_state(id), .Net => s.net_state(id), .Mix => s.profile_state(id) }
         if engine == ERROR && s.g.nodes[k].kind != .Connect { engine = OFF } // only the Connect node shows a failed try
         let plain = if engine == OFF { EDGE } else { mix(EDGE, state_color(engine), 0.55) }
         let want = rgb(if s.chosen.contains(id) { mix(plain, 0xFFFFFF, 0.5) } else { plain })
@@ -463,6 +550,10 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
 
     if s.menu_step(quick, dt) { busy = 2 }
     if s.panel_step(quick, dt) { busy = 2 }
+    let out = s.shelf.open
+    let shown = std.f32.clamp(s.shelf.shown + (if !s.motion { 1.0 } else { dt * 6.0 }) * (if out { 1.0 } else { -1.0 }), 0.0, 1.0)
+    if shown != s.shelf.shown { s.shelf.shown = shown; busy = 2 }
+    if std.f32.abs(s.shelf.scroll_to - s.shelf.scroll) > 0.4 { s.shelf.scroll = s.shelf.scroll + (s.shelf.scroll_to - s.shelf.scroll) * quick; busy = 2 } else { s.shelf.scroll = s.shelf.scroll_to }
     busy
 }
 fn State.end_moved(s: State, i: u64, a: (f32, f32), b: (f32, f32)) -> bool {

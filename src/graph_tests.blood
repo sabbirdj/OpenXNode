@@ -476,3 +476,92 @@ test "copies of several nodes are wired like the originals" {
     assert hops(g, 7) == [6] && before(g, 8) == 7 && after(g, 8) == 0 // the wires to nodes that weren't copied stay out
     assert hops(g, 3) == [1, 2] && g.nodes[7].name == "Work copy" && g.nodes[7].x == 630.0
 }
+
+/// Two networks into a Mix node, that into a group with an app, and that into Connect: 1 2 -> 3 -> 4 -> 5.
+priv fn mixed() -> Graph {
+    let g = Graph {}
+    for kind in [Kind.Net, .Net, .Mix, .Apps, .Connect] { let _ = add(mut g, kind, 0.0, 0.0) }
+    g.nodes[0].path = "Ethernet"
+    g.nodes[1].path = "Wi-Fi"
+    g.nodes[3].apps.push("C:\\get.exe")
+    for w in [(1u64, 3u64), (2, 3), (3, 4), (4, 5)] { assert join(mut g, w.0, w.1) }
+    g
+}
+test "networks go into a Mix node, a group of apps or a profile, and nowhere else" {
+    let g = mixed()
+    let p = add(mut g, .Profile, 0.0, 0.0)
+    let h = add(mut g, .Hop, 0.0, 0.0)
+    assert can_join(g, 1, 3) && can_join(g, 1, 4) && can_join(g, 1, p) && can_join(g, 3, 4) && can_join(g, 3, p)
+    assert !can_join(g, 1, 5) && !can_join(g, 1, 2) && !can_join(g, 3, 3) && !can_join(g, p, 1) && !can_join(g, p, 3) && !can_join(g, 1, h) && !can_join(g, 3, h)
+    assert join(mut g, 1, p) && join(mut g, 3, p) && inputs(g, p) == [3] // a profile has one way out
+    assert inputs(g, 3) == [1, 2] // and the network stays where it was
+    move_up(mut g, 3, 1)
+    assert nets(g, 3) == ["Wi-Fi", "Ethernet"]
+    let many = add(mut g, .Mix, 0.0, 0.0)
+    for i in 0..9u64 { let n = add(mut g, .Net, 0.0, 0.0); assert join(mut g, n, many) == (i < 8) }
+}
+test "apps on several networks need no VPN" {
+    let g = mixed()
+    assert way(g, 4) == [3] && way_is_ready(g, 4) && sessions(g, []).0.is_empty()
+    g.nodes[4].on = true
+    let all = sessions(g, []).0
+    assert all.len() == 1 && all[0].path == "networks=speed|Ethernet|Wi-Fi" && all[0].apps == ["C:\\get.exe"] && all[0].via == 0
+    assert profile_of(all[0].id) == 3 && session_of(g, 4) == all[0].id
+    g.nodes[2].mode = .Backup
+    let now = sessions(g, [all[0].id]).0
+    assert now[0].path == "networks=backup|Ethernet|Wi-Fi" && now[0].id == all[0].id
+    let run = Run { id: all[0].id, path: all[0].path.clone(), apps: lines(all[0]) }
+    assert steps([run], now, [all[0].id]) == [.Start(all[0].id)] // it goes on in the new way
+    cut(mut g, Wire { from: 1, to: 3 })
+    assert net_line(g, 3) == "networks=one|Wi-Fi" // one alone is nothing to combine
+    g.nodes[1].path = ""
+    assert !way_is_ready(g, 4) && sessions(g, []).0.is_empty()
+}
+test "a VPN can go out over a network of its own" {
+    let g = mixed()
+    let p = add(mut g, .Profile, 0.0, 0.0)
+    g.nodes[5].path = "C:\\tokyo.ovpn"
+    assert join(mut g, p, 4) && way(g, 4) == [p]
+    assert join(mut g, 3, p) && way(g, 4) == [3, p]
+    g.nodes[4].on = true
+    let all = sessions(g, []).0
+    assert all.len() == 2 && all[0].path.starts_with("networks=") && all[0].apps.is_empty() && all[0].via == 0
+    assert all[1].path == "C:\\tokyo.ovpn" && all[1].via == all[0].id && all[1].apps == ["C:\\get.exe"]
+    assert all[1].id == session_id(5, p) // the same as without the network, so plugging one in moves a running VPN over
+    // In a Hop node, the network of the first profile counts.
+    let q = add(mut g, .Profile, 0.0, 0.0)
+    let h = add(mut g, .Hop, 0.0, 0.0)
+    g.nodes[6].path = "C:\\paris.ovpn"
+    for w in [(p, h), (q, h), (h, 4)] { assert join(mut g, w.0, w.1) }
+    assert way(g, 4) == [3, p, q]
+    let hop = sessions(g, []).0
+    assert hop.len() == 3 && hop[1].id == session_id(5, p) && hop[2].id == hop_id(5, h, q) && hop[2].via == hop[1].id && hop[1].via == hop[0].id
+}
+test "networks are saved, tidied and deleted with their row" {
+    let g = mixed()
+    g.nodes[2].mode = .Steady
+    let back = read(write(g))
+    assert write(back) == write(g) && back.nodes[0].path == "Ethernet" && back.nodes[2].mode == .Steady && back.nodes[2].kind == .Mix && title(back.nodes[0]) == "Ethernet"
+    let other = add(mut g, .Apps, 0.0, 0.0)
+    assert row_of(g, 4).len() == 5 && row_of(g, 3).len() == 5 && row_of(g, 1).len() == 5
+    assert join(mut g, 1, other)
+    let row = row_of(g, 4)
+    assert row.len() == 4 && !row.contains(1) && row.contains(2) // another group uses Ethernet, so it stays
+    g.nodes.retain { n => n.id != other }
+    g.wires.retain { w => w.to != other }
+    tidy(mut g)
+    assert g.nodes[0].x == 0.0 && g.nodes[2].x == STEP_X && g.nodes[3].x == STEP_X * 2.0 && g.nodes[4].x == STEP_X * 3.0
+    assert g.nodes[1].y >= g.nodes[0].y + height(g, g.nodes[0])
+    let p = add(mut g, .Profile, 0.0, 0.0)
+    assert join(mut g, 3, p) && join(mut g, p, 4)
+    tidy(mut g)
+    assert g.nodes[5].x == STEP_X * 2.0 && g.nodes[3].x == STEP_X * 3.0
+}
+test "giving an app a VPN keeps the network it had" {
+    let g = mixed()
+    set_up(mut g, "C:\\get.exe", "C:\\tokyo.ovpn")
+    let w = way(g, 4)
+    assert w.len() == 1 // it is ready without a VPN, but this one was asked for
+        || (w.len() == 2 && w[0] == 3)
+    assert w.len() == 2 && kind_of(g, w[1]) == .Some(.Profile)
+}

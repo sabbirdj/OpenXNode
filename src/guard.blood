@@ -63,6 +63,7 @@ fn guard_changed() needs { std.Unsafe, Api } { if r64(G_CHANGED) != 0 { let _ = 
 
 /// Remembers a program that goes with a chosen app but has another path. With MATCH_LOCK held.
 fn note_helper(slot: u64, path: u64) needs { std.Unsafe, Api } {
+    if is_net(slot.to_i32()) { return }
     let set = SETS + slot * SET_SIZE
     for i in 0..r64(set) { if Api.same_text(r64(set + 8 + i * 8), -1, path, -1, 1) == 2 { return } }
     let place: u64 = 0
@@ -90,9 +91,11 @@ fn forget_helpers(slot: u64) needs { std.Unsafe, Api } {
 fn wanted_rules() -> str needs { std.Unsafe, Api } {
     let out: str = ""
     Api.lock(MATCH_LOCK)
-    let whole = r32(WHOLE_ON) != 0
+    // Ethernet and Wi-Fi hide nothing, so apps on them needn't stay offline without this program.
+    let whole = r32(WHOLE_ON) != 0 && !is_net(r32(WHOLE).to_i32() - 1)
     if whole { out.push("*\n") }
     for s in 0..MAX_VPNS {
+        if is_net(s.to_i32()) { continue }
         let set = SETS + s * SET_SIZE
         for i in 0..r64(set) { out.push("+${text_at(r64(set + 8 + i * 8))}\n") }
     }

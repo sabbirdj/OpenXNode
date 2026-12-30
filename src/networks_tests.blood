@@ -1,0 +1,266 @@
+namespace openxnode.win
+
+// These need the shared memory, and clean it first (route_tests.blood has `fresh` and `make4`).
+
+/// Makes a place stand for networks with these addresses, all of which work.
+fn pretend_nets(slot: u64, kind: u32, addresses: [u32]) needs { std.Unsafe, Api, Net } {
+    w32(vpn(slot.to_i32()) + V_KIND, kind)
+    for i in 0..addresses.len() { let _ = route_set_line(slot, i, addresses[i], 1, 0) }
+    route_lines_set(slot)
+}
+const CABLE: u32 = 0x0201A8C0 // 192.168.1.2
+const WIFI: u32 = 0x052BA8C0  // 192.168.43.5
+const PHONE: u32 = 0x0314A8C0
+
+test "what a node says about its networks is read back" {
+    assert network_kind("networks=speed|Ethernet|Wi-Fi") == SPEED && network_kind("networks=backup|A|B") == BACKUP
+    assert network_kind("networks=one|Wi-Fi 2") == ONE && network_kind("networks=steady|A|B") == STEADY
+    assert network_kind("client\nremote x 1\n") == 0 && network_kind("networks=|x") == 0 && network_kind("") == 0
+    assert network_names("networks=speed|Ethernet|Wi-Fi 2\n") == ["Ethernet", "Wi-Fi 2"]
+    assert network_names("networks=one").is_empty() && network_names("networks=speed|1|2|3|4|5|6|7|8|9").len() == 8
+}
+
+test "phones and Wi-Fi are told apart from cables" {
+    assert network_sort(71, "Intel(R) Wi-Fi 6", "Wi-Fi") == "wifi" && network_sort(6, "Realtek PCIe GbE", "Ethernet") == "cable"
+    assert network_sort(6, "Remote NDIS based Internet Sharing Device", "Ethernet 3") == "phone"
+    assert network_sort(6, "Apple Mobile Device Ethernet", "Ethernet 4") == "phone" && network_sort(243, "Modem", "Cellular") == "phone"
+    assert network_sort(53, "TAP-Windows Adapter V9", "Other VPN") == "other"
+}
+
+test "this PC's networks can be listed" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        let all = list_networks()
+        for n in all {
+            assert !n.name.is_empty() && n.index != 0 && !n.name.starts_with("OpenXNode ")
+            assert (n.address == 0) == (n.gateway == 0) // connected means that it leads somewhere
+            if n.address != 0 { assert network_bytes(n.index) > 0 }
+        }
+        for i in 0..all.len() { for k in 0..i { assert all[i].name != all[k].name } }
+    } }
+}
+
+test "the faster network gets more of the connections, and a new one still gets some" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        pretend_nets(3, SPEED, [CABLE, WIFI, PHONE])
+        assert r32(vpn(3) + V_ADDRESS) == CABLE && home_line(3) == 0
+        w32(line_at(3, 0) + L_RATE, 9000)
+        w32(line_at(3, 1) + L_RATE, 3000)
+        let got: Vec<u32> = [0, 0, 0]
+        for i in 0..140u32 {
+            let line = line_for(3, 0x08080808 + i)
+            got[line.to_u64()] = got[line.to_u64()] + 1
+            let open = line_at(3, line) + L_OPEN
+            w32(open, r32(open) + 1)
+        }
+        assert got[0] > got[1] * 2 && got[1] > got[2] && got[2] >= 10 // 9000 : 3000 : 1500
+        assert best_line(3, 1) == 1 || best_line(3, 1) == 2
+        assert best_line(3, 7) == -1
+        // One that fails gets nothing, and comes back.
+        let epoch = epoch_of(3, 0)
+        assert route_set_line(3, 0, 0, 1, 0) && !route_set_line(3, 0, 0, 1, 0)
+        route_lines_set(3)
+        assert epoch_of(3, 0) != epoch && r32(vpn(3) + V_ADDRESS) == WIFI
+        for i in 0..20u32 { assert line_for(3, i * 7777) != 0 }
+        for i in 1..3u64 { let _ = route_set_line(3, i, 0, 1, 0) }
+        route_lines_set(3)
+        assert line_for(3, 1) == -1 && line_for_port(3, 5000, 1) == -1 && r32(vpn(3) + V_ADDRESS) == 0
+    } }
+}
+
+test "a few downloads use every network that is worth it" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        pretend_nets(3, SPEED, [CABLE, WIFI, PHONE])
+        for it in [(0u64, 4000u32), (1, 2000), (2, 1000)] { w32(line_at(3, it.0.to_i32()) + L_RATE, it.1) }
+        let order: Vec<i32> = []
+        for i in 0..4u32 { let l = line_for(3, i); order.push(l); w32(line_at(3, l) + L_OPEN, r32(line_at(3, l) + L_OPEN) + 1) }
+        assert order[0] == 0 && order[1] == 1 && order.contains(2) // the fastest first, then an idle one, and not the same again
+        w32(line_at(3, 2) + L_RATE, 10) // a very slow one is still left alone at first
+        for i in 0..3u64 { w32(line_at(3, i.to_i32()) + L_OPEN, 0) }
+        w32(line_at(3, 0) + L_OPEN, 1)
+        w32(line_at(3, 1) + L_OPEN, 1)
+        assert line_for(3, 9) == 0
+    } }
+}
+
+test "a site stays on one network, and moves only when that one fails" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        pretend_nets(2, STEADY, [CABLE, WIFI])
+        let bank: u32 = 0x0A0BC0CB
+        let first = line_for(2, bank)
+        for i in 0..50u32 { w32(line_at(2, first) + L_OPEN, i * 10); assert line_for(2, bank) == first && line_for(2, bank ^ 0x07450000) == first } // its neighbors as well
+        assert line_for(2, 0x0A0BC1CB) == 1 - first // another site takes the free one
+        let _ = route_set_line(2, first.to_u64(), 0, 1, 0)
+        assert line_for(2, bank) == 1 - first
+        let _ = route_set_line(2, first.to_u64(), if first == 0 { CABLE } else { WIFI }, 1, 0)
+        assert line_for(2, bank) == 1 - first // it doesn't jump back
+    } }
+}
+
+test "a backup is only used while the first network is down" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        pretend_nets(1, BACKUP, [CABLE, WIFI])
+        for i in 0..30u32 { w32(line_at(1, 0) + L_OPEN, i * 100); assert line_for(1, i) == 0 && line_for_port(1, 1000, i) == 0 }
+        let _ = route_set_line(1, 0, 0, 1, 0)
+        assert line_for(1, 5) == 1 && line_for_port(1, 1000, 5) == 1
+        let _ = route_set_line(1, 0, CABLE, 1, 0)
+        assert line_for(1, 5) == 0 && line_for_port(1, 1000, 5) == 0
+    } }
+}
+
+test "a call's datagrams stay on one network, and a torrent program's use them all" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        pretend_nets(4, SPEED, [CABLE, WIFI])
+        let home = line_for_port(4, 6881, 0x01000000)
+        for i in 0..5u32 { assert line_for_port(4, 6881, 0x02000000 + i) == home } // a call: a few servers and the other side
+        let used: Vec<u32> = [0, 0]
+        for i in 0..200u32 { let l = line_for_port(4, 6881, 0x03000000 + i * 65537); used[l.to_u64()] = used[l.to_u64()] + 1 }
+        assert used[0] > 60 && used[1] > 60
+        assert line_for_port(4, 6881, 0x03000000 + 199 * 65537) == line_for_port(4, 6881, 0x03000000 + 199 * 65537)
+        w32(line_at(4, 1) + L_RATE, 9000) // Wi-Fi turns out to be three times as fast
+        w32(line_at(4, 0) + L_RATE, 3000)
+        used = [0, 0]
+        for i in 0..400u32 { let l = dealt_line(4, i); used[l.to_u64()] = used[l.to_u64()] + 1 }
+        assert used[0] > 80 && used[0] < 120 && used[1] > 280
+    } }
+}
+
+test "what leaves on the right network passes, and the rest goes to the relay" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        w32(RELAY_PORT, 4000)
+        vpn_apps(2, "*") // the whole PC on Ethernet, with Wi-Fi as its backup
+        pretend_nets(2, BACKUP, [CABLE, WIFI])
+        assert whole_slot() == 2
+        let p = alloc(300)
+        let a = p + 200
+        w32(a + 8, OUTBOUND)
+        // Windows sends from Ethernet as usual, and that is where it should go.
+        assert on_packet(p, make4(p, 6, CABLE, 50001, FAR, 443, 0x02), a) == PASS && find_flow(stand_in(FAR), 50001) == 0
+        assert on_packet(p, make4(p, 6, CABLE, 50001, FAR, 443, 0x18), a) == PASS && r64(SENT) == 0
+        assert on_packet(p, make4(p, 17, CABLE, 50002, FAR, 443, 0), a) == PASS && r64(ASSOCS) == 0
+        ip4_head(p, 60, 47, CABLE, FAR) // also what has no ports
+        assert on_packet(p, 60, a) == PASS
+        assert route_count(2, 0) == 1 && r32(line_at(2, 0) + L_DIRECT) == 1
+        assert !from_vpn(CABLE) && is_right(NO_VPN, CABLE) // apps without a VPN go on using Ethernet
+        // A server that doesn't answer for 3 seconds is tried over Wi-Fi, even if Ethernet still seems to be fine.
+        let t = Api.tick()
+        assert !still_quiet(50009, FAR, t) && !still_quiet(50009, FAR, t + 1000) && still_quiet(50009, FAR, t + 3000)
+        assert !still_quiet(50009, FAR, t + 13000) && !still_quiet(50009, FAR, t + 14000) // much later it is another connection
+        // Ethernet fails: a running connection is ended, so that its app makes a new one, which goes over Wi-Fi.
+        let _ = route_set_line(2, 0, 0, 1, 0)
+        route_lines_set(2)
+        assert on_packet(p, make4(p, 6, CABLE, 50001, FAR, 443, 0x18), a) == DROP
+        assert on_packet(p, make4(p, 6, CABLE, 50003, FAR, 443, 0x02), a) == CHANGED && r32(p + 12) == stand_in(FAR)
+        let f = find_flow(stand_in(FAR), 50003)
+        assert f != 0 && r32(f + F_LINE) == 1 && r32(f + F_SLOT) == 2
+        w32(a + 8, OUTBOUND)
+        // And with neither, nothing gets out at all.
+        let _ = route_set_line(2, 1, 0, 1, 0)
+        route_lines_set(2)
+        assert on_packet(p, make4(p, 6, CABLE, 50004, FAR, 443, 0x02), a) == DROP && r8(SENT_BYTES + 33) == 0x14
+        assert on_packet(p, make4(p, 17, CABLE, 50002, FAR, 443, 0), a) == DROP
+        vpn_apps(2, "")
+        sweep_flows(true)
+        free(p)
+    } }
+}
+
+test "the kill switch has no rules for networks, because they hide nothing" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        w32(G_ON, 1)
+        vpn_apps(5, "C:\\a.exe")
+        assert wanted_rules() == "+C:\\a.exe\n"
+        pretend_nets(6, SPEED, [CABLE, WIFI])
+        vpn_apps(6, "C:\\torrent.exe\n*\nC:\\bank.exe")
+        assert wanted_rules() == "+C:\\a.exe\n"
+        vpn_apps(6, "")
+        vpn_apps(5, "")
+        w32(G_ON, 0)
+    } }
+}
+
+test "a network that misses twice is out, and has to answer three times to be back" {
+    let w = Watched { name: "Wi-Fi", now: Found { name: "Wi-Fi", what: "wifi" } }
+    judge(mut w, false)
+    assert w.works
+    judge(mut w, true)
+    judge(mut w, false)
+    assert w.works // one miss now and then is nothing
+    judge(mut w, false)
+    assert !w.works
+    judge(mut w, true)
+    judge(mut w, true)
+    assert !w.works
+    judge(mut w, false)
+    judge(mut w, true)
+    judge(mut w, true)
+    judge(mut w, true)
+    assert w.works
+}
+
+test "a network that gets used is asked more often from then on" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        pretend_nets(1, BACKUP, [CABLE, WIFI])
+        let w = Watched { name: "Wi-Fi", now: Found { name: "Wi-Fi", what: "wifi" }, up: true, next: 1_015_000 }
+        check_network(mut w, 1, 1, false, 1_000_000)
+        assert w.next == 1_015_000 && w.ask == 0
+        check_network(mut w, 1, 1, true, 1_000_000)
+        assert w.next == 1_002_000 && w.ask == 0
+        // While apps get something over it, nobody has to ask.
+        w64(line_at(1, 1) + L_HEARD, 1_001_900)
+        check_network(mut w, 1, 1, true, 1_002_000)
+        assert w.next == 1_004_000 && w.ask == 0 && w.works
+    } }
+}
+
+test "a server that can't be reached over one network is tried over the other" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Setup, Run } {
+        fresh()
+        assert open_sockets() && open_door()
+        // Two addresses of this PC stand in for the networks. The first one's adapter doesn't exist.
+        w32(vpn(1) + V_KIND, SPEED)
+        let _ = route_set_line(1, 0, HERE, 9999, 0)
+        let _ = route_set_line(1, 1, 0x0200007F, 1, 0)
+        route_lines_set(1)
+        w32(ROUTE_RUNNING, 1)
+        let relay = Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0)
+        let server = at_free_port(HERE, 1)
+        let _ = Net.listen(server.0, 5)
+        let echo = Api.create_thread(0, 0, Fake.echo().raw(), server.0, 0, 0)
+        let app = at_free_port(HERE, 1)
+        let f = alloc(FLOW_SIZE)
+        w32(f + F_ADDRESS, HERE)
+        w32(f + F_STAND_IN, HERE)
+        w16(f + F_PORT, app.1)
+        w16(f + F_TO_PORT, server.1)
+        w32(f + F_SLOT, 1)
+        w32(f + F_LINE, 0)
+        w64(f + F_SEEN, Api.tick())
+        w64(flow_list(HERE, app.1), f)
+        let m = alloc(100)
+        w16(m, 2)
+        put_net16(m + 2, r32(RELAY_PORT).to_u16())
+        w32(m + 4, HERE)
+        assert Net.connect(app.0, m, 16) == 0 && Net.send(app.0, m, 9, 0) == 9
+        assert readable(app.0, 5000) && Net.recv(app.0, m + 50, 20, 0) == 9 // and back it came, over the second
+        assert r32(line_at(1, 0) + L_OPEN) == 0 && r32(line_at(1, 1) + L_OPEN) == 1 && r64(line_at(1, 1) + L_HEARD) != 0
+        // That one goes as well: the connection ends at once.
+        let _ = route_set_line(1, 1, 0, 1, 0)
+        route_lines_set(1)
+        assert readable(app.0, 5000) && Net.recv(app.0, m, 10, 0) == -1
+        let _ = Net.close(app.0)
+        assert Api.wait(echo, 5000) == 0
+        w32(ROUTE_RUNNING, 0)
+        wake()
+        assert Api.wait(relay, 5000) == 0 && r32(line_at(1, 1) + L_OPEN) == 0
+        free(m)
+    } }
+}

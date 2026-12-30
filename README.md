@@ -4,7 +4,8 @@
 <h3>OpenXNode</h3>
 
 A small Windows app that sends the apps you choose, or the whole PC, through OpenVPN.<br>
-Different apps can use different VPNs at the same time, and a VPN can go through another VPN.
+Different apps can use different VPNs at the same time, and a VPN can go through another VPN.<br>
+It can also join Wi-Fi, Ethernet and a phone's network, for speed or as a backup for each other.
 
 **[Download for Windows](https://github.com/sabbirdj/OpenXNode/releases/latest)** · [xeroxviper.tech](https://xeroxviper.tech/apps/openxnode)
 
@@ -18,6 +19,7 @@ Its window is a canvas of nodes joined by wires: a VPN profile goes into a group
 |---|---|
 | ![A wire being dragged from the Tokyo profile to the Games apps.](docs/images/wires.png) | ![One VPN lost its connection: its wires are broken and its apps wait. The other one carries on.](docs/images/lost.png) |
 | ![Two profiles wired into a multi-hop node: Amsterdam first, and then Tokyo, which is what sites see.](docs/images/multihop.png) | ![The settings: kill switch, start with Windows, keep running in the tray, reconnect, notifications, animations and automatic updates.](docs/images/settings.png) |
+| ![Ethernet, Wi-Fi and a phone's network wired into a Combine node, which Steam and Firefox use.](docs/images/combine.png) | ![The profile library: a folder on GitHub, with a check mark at each profile that is saved, and one of them being dragged onto the canvas.](docs/images/library.png) |
 
 ## Install it
 
@@ -47,6 +49,9 @@ OpenVPN's own window (OpenVPN GUI) doesn't need to run. To use OpenXNode without
 | Put the whole PC on a VPN | Press Add app on an empty group and choose Whole PC, or Add, Whole PC. |
 | Keep an app off that VPN | Press Keep an app out, or drop the program on the Whole PC node. |
 | Send a VPN through another VPN | Press Add, Multi-hop. Wire your profiles into it, and it into a group of apps. |
+| Get profiles from GitHub or a folder | Press Library ([more](#profile-library)). |
+| Choose the network that apps use | Press Add, Network, and wire it into a group of apps, or into a VPN profile. |
+| Join several networks | Press Add, Combine networks ([more](#networks-and-combine)). |
 | Rename a node | Click its name. A profile's own file keeps its name; clear the box to show that again. |
 | Select several nodes | Drag a rectangle over them on the background. Shift or Ctrl adds to the selection, and Ctrl+A selects everything. |
 | Move, duplicate or delete what is selected | Drag one of the nodes, right-click one, or press Delete. |
@@ -86,6 +91,67 @@ A Multi-hop node sends one VPN through another. The first server knows your IP a
 - It is as slow as the slowest server on the way, and each one adds its delay.
 - A profile in a Multi-hop node can also have apps of its own. With the same Connect node, both share one VPN.
 - The servers must give this PC different addresses. If two give the same one, OpenXNode connects again by itself to get another.
+
+## Profile library
+
+The library shows all the profiles in a folder on GitHub, and gets those that you want. Press **Library** and paste a link, such as `github.com/name/profiles/tree/main/asia`.
+
+- Click a profile to put it on the canvas, or drag it to where you want it. It is saved on this PC first.
+- The arrow at its end only saves it, and **Download all** saves everything in the folder. A check mark means that it is on this PC, where it works without GitHub.
+- The search narrows the list down, and **Download** then gets what it found.
+- It also takes a link to one `.ovpn` file, or a folder on this PC such as `C:\VPN`. Dropping such a folder on the window does the same.
+- Each file is checked before it is saved. Pages that aren't profiles are refused, and scripts in a profile never run.
+- Saved profiles are in `%APPDATA%\OpenXNode\library`.
+
+What it can't do:
+
+- Private folders. OpenXNode doesn't sign in to GitHub.
+- More than the first 1000 things in one folder, because GitHub's page lists no more. Subfolders are separate.
+- Tell you whether a server can be trusted, or still works. **Whoever runs a VPN server can see which sites its users open**, so be careful with profiles from strangers.
+
+If you share profiles yourself: most have a private key inside, and some a password. In a public folder, everyone can use them.
+
+## Networks and Combine
+
+A **Network** node is one of this PC's own networks: Ethernet, Wi-Fi, a phone that shares its internet by cable, Wi-Fi or Bluetooth, or any other that leads to the internet. Wire it into a group of apps, and they use that network only. Wire it into a VPN profile, and that VPN goes out over it.
+
+A **Combine** node joins up to 8 of them. Its button chooses how:
+
+| Mode | What it does | Good for |
+|---|---|---|
+| All at once | Each new connection takes the network with the most room. | Many downloads at once |
+| One per site | The same, but a site stays on one network. Very big sites may still get two. | Browsing, and sites with a sign-in |
+| Backup | The first network in the list is used, and the next one only if it fails. | Work, calls and anything important |
+
+In every mode, a network that fails is left out and the others take over. If it is unplugged, that happens at once. If it is still connected but its internet is dead, new connections get through after about 3 seconds, and after 7 at most everything is as quick as before. When it is back, it is used again.
+
+### What Combine can and can't speed up
+
+One connection always stays on one network. Only a special server on the internet could put a split one back together. In a test with networks of 4, 2 and 1 MB/s, six downloads at once got 7 MB/s together, two got 6, and a single one got 4. So:
+
+| | Faster? |
+|---|---|
+| Torrents, and download managers that open several connections | **Yes**, close to the speed of all networks together |
+| Several downloads at the same time, game downloads in Steam and the like | **Yes** |
+| Opening web pages with many parts | A little |
+| One file downloaded in a browser | **No.** It uses the speed of one network. |
+| Streaming a film or music (YouTube, Netflix, Twitch) | **No**, mostly. A stream is one connection or a few. Two people watching at once may gain. |
+| Video calls, voice calls | **No.** A call stays on one network. |
+| Online games | **No.** It doesn't lower the ping either. |
+| Live streaming and other uploads of one file | **No** |
+| Wi-Fi and Ethernet of the same router | **No.** Both share one internet line, so they only help if the cable or the Wi-Fi itself fails. The Connect node tells you. |
+| A VPN over a Combine node | **No.** A VPN is one connection. It is only a backup there. |
+
+Also good to know:
+
+- **When a network fails, what was running on it is cut off.** A connection can't move to another network. Most apps connect again by themselves: a page loads after a moment, and a call or a stream may stop for up to 7 seconds. A download in a browser may have to be resumed.
+- **Sites can see more than one address of yours.** Some banks, shops and games then ask you to sign in again, or refuse. Use One per site or Backup for them.
+- **It hides nothing.** Without a VPN, sites and your internet providers see what they always see, and the kill switch doesn't apply.
+- Chosen apps use IPv4 only.
+- A phone's internet may cost money. In the first two modes it is used like the others, and as a backup only if it is needed.
+- To know whether a network works, OpenXNode asks 1.1.1.1 and 8.8.8.8 for a connection over it: every 2 seconds while it is in use and quiet, and every 15 seconds while it waits. That is less than 1 MB an hour. If a network blocks both, it counts as failed while another one answers.
+- Windows may leave Wi-Fi off while a cable is plugged in. Connect it in Windows yourself, and it stays on.
+- Virtual machines, WSL and devices on this PC's hotspot are not covered.
 
 ## The whole PC
 
@@ -147,7 +213,7 @@ It takes a name that Windows' Run box knows, or a path. Exit codes: 0 done, 1 it
 - Chosen apps use IPv4 only while the VPN is on. Devices on your own network stay reachable directly.
 - Programs that a chosen app starts from its own folder use the VPN too.
 - Scripts and plugins in a profile are ignored, because they would run as administrator.
-- Up to 16 VPNs can run at once. An app can only use one of them at a time.
+- Up to 16 VPNs can run at once, and each Network or Combine node in use counts as one. An app can only use one of them at a time.
 - Each VPN gets its own network adapter, "OpenXNode 1" and so on. It is made when you connect and removed when you disconnect, or at the next start if OpenXNode crashed.
 - Torrent programs and a few others use every network adapter that they find. So they also use VPNs that you turned on for other apps, unless they are in a group themselves or a Whole PC node is on.
 - Two servers may give this PC the same address. OpenXNode then tries a few times to get another one. If a server only ever gives that one, the two cannot run together.
@@ -189,7 +255,9 @@ Anyone who can publish a release here can put a program on every PC that updates
 | `src/window.blood` | the window and drawing, without the graphics driver |
 | `src/engine.blood`, `src/session.blood` | run OpenVPN and make the adapters |
 | `src/match.blood`, `src/dns.blood` | find which app owns a connection, or asked for a site lookup |
-| `src/route.blood`, `src/packets.blood`, `src/relay.blood` | move chosen apps' traffic to their VPN |
+| `src/networks.blood` | finds this PC's networks, and watches those that are in use |
+| `src/library.blood`, `src/shelf.blood`, `src/fetch.blood` | the profile library: its links and lists, its panel, and downloading and saving |
+| `src/route.blood`, `src/packets.blood`, `src/relay.blood` | move chosen apps' traffic to their VPN or network |
 | `src/guard.blood` | the kill switch: Windows' own rules for when the app itself is gone |
 | `src/update.blood` | finds, checks and starts new versions |
 | `src/startup.blood` | starts the app without an administrator prompt: with Windows, or for a shortcut |

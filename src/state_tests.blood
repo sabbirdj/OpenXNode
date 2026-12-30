@@ -307,7 +307,7 @@ test "a right click finds the node under any part of it" {
     s.right_click(s.x + (n.x + 20.0) * s.z, s.y + (n.y + graph.height(s.g, n) - 20.0) * s.z) // on its button
     if s.menu is .Some(m) { assert m.node == 2 }
     s.right_click(3.0, 3.0)
-    if s.menu is .Some(m) { assert m.node == 0 && m.items[0].pick == .NewRow && m.items[2].label == "Multi-hop" }
+    if s.menu is .Some(m) { assert m.node == 0 && m.items[0].pick == .NewRow && m.items[1].pick == .Library && m.items[3].label == "Multi-hop" }
 }
 
 test "the timer counts from when the VPN came up" {
@@ -381,4 +381,121 @@ test "the bar warns when a VPN is on but something of it doesn't work" {
     assert s.status().1 == GREEN
     s.live[0].message = "VPN address 10.8.0.2. Site lookups still use your normal connection"
     assert s.status().0 == "Site lookups still use your normal connection." && s.status().1 == AMBER
+}
+
+test "what the engine says about networks is taken apart" {
+    let it = read_lines("Two share a router\tEthernet|2|5242880\tWi-Fi 2|0|0")
+    assert it.0 == "Two share a router" && it.1.len() == 2 && it.1[0].name == "Ethernet" && it.1[0].how == 2 && it.1[0].rate == 5242880 && it.1[1].how == 0
+    assert read_lines("VPN address 10.8.0.2").0 == "VPN address 10.8.0.2" && read_lines("").1.is_empty()
+    assert working(it.1) == ["Ethernet"] && and_list(["A"]) == "A" && and_list(["A", "B", "C"]) == "A, B and C"
+    let nets = read_networks("Ethernet\tcable\t1\t1000000000\nWi-Fi\twifi\t0\t0\nbroken\n")
+    assert nets.len() == 2 && nets[0].up && !nets[1].up && nets[1].what == "wifi"
+    assert bits_text(1_000_000_000) == "1 Gbit/s" && bits_text(2_500_000_000) == "2.5 Gbit/s" && bits_text(866_700_000) == "866 Mbit/s"
+}
+test "a network node shows how its own network does" {
+    let g = graph.Graph {}
+    for kind in [graph.Kind.Net, .Net, .Mix, .Apps, .Connect] { let _ = graph.add(mut g, kind, 0.0, 0.0) }
+    g.nodes[0].path = "Ethernet"
+    g.nodes[1].path = "Wi-Fi"
+    for w in [(1u64, 3u64), (2, 3), (3, 4), (4, 5)] { let _ = graph.join(mut g, w.0, w.1) }
+    let s = State { g: move g }
+    assert s.net_state(1) == OFF
+    s.live = [Live { id: graph.session_id(5, 3), engine: ON, lines: [NetLine { name: "Ethernet", how: 1, rate: 0 }, NetLine { name: "Wi-Fi", how: 2, rate: 900 }] }]
+    assert s.net_state(1) == RECONNECTING && s.net_state(2) == ON && s.profile_state(3) == ON
+    assert s.wire_state(graph.Wire { from: 2, to: 3 }) == (ON, 900.0) && s.wire_state(graph.Wire { from: 1, to: 3 }).0 == RECONNECTING
+    s.g.nodes[2].mode = .Backup
+    let lines: Vec<NetLine> = [NetLine { name: "Ethernet", how: 2, rate: 5 }, NetLine { name: "Wi-Fi", how: 2, rate: 0 }]
+    s.mark_spares(3, mut lines)
+    assert !lines[0].spare && lines[1].spare && working(lines) == ["Ethernet"]
+    s.live[0].lines = move lines
+    assert s.net_state(1) == ON && s.net_state(2) == OFF && s.mix_about(3) == "Ethernet is used. If it fails, Wi-Fi takes over."
+    lines = [NetLine { name: "Ethernet", how: 0, rate: 0 }, NetLine { name: "Wi-Fi", how: 2, rate: 7 }]
+    s.mark_spares(3, mut lines)
+    s.live[0].lines = move lines
+    assert s.net_state(1) == RECONNECTING && s.net_state(2) == ON && s.mix_about(3) == "Wi-Fi took over, until Ethernet is back."
+    // Another group's VPN over Wi-Fi doesn't change what the first one says.
+    s.live[0].lines = [NetLine { name: "Ethernet", how: 2, rate: 5 }, NetLine { name: "Wi-Fi", how: 2, rate: 0, spare: true }]
+    s.live.push(Live { id: graph.session_id(9, 2), engine: ON, lines: [NetLine { name: "Wi-Fi", how: 2, rate: 7 }] })
+    assert s.net_state(2) == ON && s.wire_state(graph.Wire { from: 2, to: 3 }).0 == OFF && s.mix_about(3) == "Ethernet is used. If it fails, Wi-Fi takes over."
+    assert s.status().0 == "Your chosen apps use Ethernet. The rest is as usual."
+    s.live.push(Live { id: graph.session_id(9, 8), engine: ON })
+    assert s.status().0 == "1 VPN is on. Some other apps use Ethernet without a VPN."
+}
+
+/// A panel that shows a folder on GitHub with a folder and three profiles in it.
+fn shelved() -> State {
+    let s = sample()
+    s.w = 980.0
+    s.h = 620.0
+    s.shelf.root = "C:\\lib"
+    s.shelf.open = true
+    s.shelf.shown = 1.0
+    if library.read_link("github.com/some/repo/tree/main/vpn") is .Some(l) { s.shelf.links.push(l) }
+    s.shelf.at = 1
+    s.shelf.list.entries.push(library.Entry { name: "Asia", folder: true, url: "https://github.com/some/repo/tree/x/vpn/Asia" })
+    for n in ["Oslo 1.ovpn", "Paris 1.ovpn", "Paris 2.ovpn"] { s.shelf.list.entries.push(library.Entry { name: n.clone(), url: "https://raw/$n", file: n.clone() }) }
+    s.shelf.marks = [Mark.Here, .Here, .New, .New]
+    s.filter()
+    s
+}
+test "the library makes room, and only what is visible can be clicked" {
+    let s = shelved()
+    assert s.left() == SHELF_W && s.over_shelf(10.0, 300.0) && !s.over_shelf(400.0, 300.0) && !s.over_shelf(10.0, 600.0)
+    s.fit()
+    let b = s.bounds()
+    assert s.to_x + b.0 * s.to_z >= SHELF_W
+    let row = SHELF_HEAD + SHELF_ROW * 2.5
+    assert s.act_at(60.0, row) == .Some(.Shelf(.Row(2))) && s.act_at(SHELF_W - 30.0, row) == .Some(.Shelf(.Get(2)))
+    assert s.act_at(SHELF_W - 30.0, SHELF_HEAD + 5.0) == .Some(.Shelf(.Row(0))) // a folder has nothing to download
+    assert s.act_at(60.0, SHELF_HEAD + SHELF_ROW * 4.5) is .None
+    s.shelf.trail.push(s.shelf.list.entries[0].clone())
+    assert s.act_at(60.0, SHELF_HEAD + 5.0) == .Some(.Shelf(.Back)) && s.act_at(60.0, row) == .Some(.Shelf(.Row(1)))
+    s.w = 500.0
+    assert s.left() == 0.0 // a narrow window keeps its canvas
+    s.shelf.open = false
+    assert s.act_at(60.0, row) is .None || !(s.act_at(60.0, row) == .Some(.Shelf(.Row(1))))
+}
+test "the search narrows the list down" {
+    let s = shelved()
+    s.shelf.find = "paris"
+    s.filter()
+    assert s.shelf.rows == [2, 3] && s.act_at(60.0, SHELF_HEAD + 5.0) == .Some(.Shelf(.Row(2)))
+    s.shelf.find = "1 PARIS"
+    s.filter()
+    assert s.shelf.rows == [2]
+}
+test "everything that isn't here is downloaded once" {
+    let s = shelved()
+    assert s.missing() == (2, 0) && s.all_label() == "Download all" && s.shelf_status().0 == "1 of 3 on this PC"
+    s.get(3, .Keep)
+    s.get_all(false)
+    s.get(3, .Use) // clicked while it waits: it is still one download, and then goes to the canvas
+    assert s.shelf.queue.len() == 2 && s.shelf.batch == 2 && s.shelf.queue[0].to == "some.repo\\main - vpn\\Paris 2.ovpn" && s.shelf.queue[0].then == .Use
+    assert s.all_label() == "Stop" && s.shelf.marks[2] == .Waits && s.shelf_status().0 == "Downloading, 0 of 2"
+    s.stop_getting()
+    assert s.shelf.queue.is_empty() && s.missing() == (2, 0)
+    s.get_all(true) // the saved one again
+    assert s.shelf.queue.len() == 1 && s.shelf.queue[0].name == "Oslo 1"
+    s.stop_getting()
+    s.shelf.marks = [Mark.Here, .Here, .Bad, .New]
+    s.get_all(false)
+    assert s.shelf.queue.len() == 1 && s.shelf.queue[0].name == "Paris 2"
+    s.stop_getting()
+    s.shelf.marks[3] = .Here
+    assert s.all_label() == "Try again"
+    s.shelf.marks = [Mark.Here, .New, .New, .New]
+    s.shelf.find = "paris"
+    s.filter()
+    assert s.all_label() == "Download 2" && s.shelf_status().0 == "2 found"
+    s.get_all(false)
+    assert s.shelf.queue.len() == 2
+    s.shelf.at = 0
+    assert s.missing() == (0, 0) && !s.from_web()
+}
+test "a long menu fits a low window" {
+    let s = sample()
+    s.w = 460.0
+    s.h = 340.0
+    s.add_menu(100.0, 300.0)
+    if s.menu is .Some(m) { assert m.y >= 8.0 && m.y + m.height() <= s.h && m.items.len() == 12 }
 }

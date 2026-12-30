@@ -6,10 +6,19 @@
 ///
 ///     Profile, Profile --> Hop --> Apps --> Connect
 ///
+/// Apps can also use networks of this PC without a VPN, one by itself or several through a Mix node. A profile can take
+/// them as its way out, too.
+///
+///     Net, Net --> Mix --> Apps --> Connect
+///     Net --> Profile --> Apps --> Connect
+///
 /// This file has the rules, the saved format and the sizes, with nothing that needs a window.
 namespace openxnode.graph
 
-@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect, Hop }
+@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect, Hop, Net, Mix }
+/// How a Mix node uses its networks: the fastest way for each connection, each server always over the same one, or only
+/// the first that works.
+@derive(Eq, Copy, Show) pub enum Mode { Speed, Steady, Backup }
 
 pub struct Node {
     id: u64
@@ -22,8 +31,10 @@ pub struct Node {
     apps: Vec<str> = []
     /// Apps only: it stands for the whole PC, and `apps` are the ones that stay off the VPN.
     all: bool = false
-    /// Profile only: the .ovpn file.
+    /// The .ovpn file of a profile, or the name that Windows gives a network.
     path: str = ""
+    /// Mix only.
+    mode: Mode = .Speed
     /// Connect only: switched on. Never saved, so nothing connects by itself.
     on: bool = false
 }
@@ -57,23 +68,27 @@ pub fn before(g: Graph, id: u64) -> u64 {
 // ---- wiring ----
 
 /// The kind of node that a wire grows when it is dropped in the open: from a node's right side, and from its left.
-pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Hop => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
-pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Profile => .None, .Hop => .Some(.Profile), .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
+pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Hop => .Some(.Apps), .Net => .Some(.Apps), .Mix => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
+pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Net => .None, .Mix => .Some(.Net), .Profile => .Some(.Net), .Hop => .Some(.Profile), .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
 
 pub fn can_join(g: Graph, from: u64, to: u64) -> bool {
     let .Some(a) = kind_of(g, from) else { return false }
     let .Some(b) = kind_of(g, to) else { return false }
-    (a == .Profile && b == .Hop) || kind_after(a) == .Some(b)
+    (a == .Profile && b == .Hop) || (a == .Net && b == .Mix) || (b == .Profile && (a == .Net || a == .Mix)) || kind_after(a) == .Some(b)
 }
+/// The most networks that one Mix node takes.
+pub const MOST_NETS: u64 = 8
 
-/// Plugs `from` into `to`. A group of apps has one way in and one Connect, so an older wire makes way. A Hop node
-/// takes any number of profiles, and the last one that came is the last on the way.
+/// Plugs `from` into `to`. A group of apps has one way in and one Connect, so an older wire makes way, and so does a
+/// profile's. A Hop node takes any number of profiles, and the last one that came is the last on the way. A Mix node
+/// takes a few networks.
 pub fn join(mut g: Graph, from: u64, to: u64) -> bool {
     if !can_join(g, from, to) { return false }
     let into = kind_of(g, to) ?? .Connect
+    if into == .Mix { let there = inputs(g, to); if there.len() >= MOST_NETS && !there.contains(from) { return false } }
     let kept: Vec<Wire> = []
     for w in g.wires {
-        let old = match into { .Apps => w.to == to, .Hop => w.from == from && w.to == to, _ => w.from == from }
+        let old = match into { .Connect => w.from == from, .Hop => w.from == from && w.to == to, .Mix => w.from == from && w.to == to, _ => w.to == to }
         if !old { kept.push(w) }
     }
     kept.push(Wire { from, to })
@@ -82,13 +97,16 @@ pub fn join(mut g: Graph, from: u64, to: u64) -> bool {
 }
 pub fn cut(mut g: Graph, wire: Wire) { g.wires.retain { w => w != wire } }
 
-/// The profiles that go into a Hop node, in the order that the traffic takes.
-pub fn hops(g: Graph, hop: u64) -> Vec<u64> {
+/// Everything that goes into a node, in the order of its wires.
+pub fn inputs(g: Graph, id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    for w in g.wires { if w.to == hop { out.push(w.from) } }
+    for w in g.wires { if w.to == id { out.push(w.from) } }
     out
 }
-/// Moves a profile one place forward on the way through a Hop node.
+/// The profiles that go into a Hop node in the order that the traffic takes, or the networks of a Mix node with the
+/// preferred one first.
+pub fn hops(g: Graph, hop: u64) -> Vec<u64> { inputs(g, hop) }
+/// Moves one of those a place forward.
 pub fn move_up(mut g: Graph, hop: u64, place: u64) {
     let last = g.wires.len()
     let seen: u64 = 0
@@ -104,15 +122,44 @@ pub fn move_up(mut g: Graph, hop: u64, place: u64) {
         seen += 1
     }
 }
-/// The profiles that a group of apps goes through, from the first to the last. Usually there is one.
+/// What a group of apps goes through, from the first to the last: usually one profile. Before that comes a Net or Mix
+/// node, if one is wired in. In a Hop node, only the first profile's network counts: the others go through that VPN.
 pub fn way(g: Graph, apps: u64) -> Vec<u64> {
     let from = before(g, apps)
-    if kind_of(g, from) == .Some(.Hop) { hops(g, from) } else if from != 0 { [from] } else { [] }
+    if from == 0 { return [] }
+    let out: Vec<u64> = if kind_of(g, from) == .Some(.Hop) { hops(g, from) } else { [from] }
+    if out.is_empty() || kind_of(g, out[0]) != .Some(.Profile) { return out }
+    let net = before(g, out[0])
+    if net == 0 { return out }
+    let all: Vec<u64> = [net]
+    for p in out { all.push(p) }
+    all
 }
-/// Whether every profile on that way has a file.
+/// Whether this is a network, or several of them.
+pub fn is_net(g: Graph, id: u64) -> bool { let k = kind_of(g, id); k == .Some(.Net) || k == .Some(.Mix) }
+/// The networks behind a Net or Mix node, by their names in Windows. Those that nobody chose yet are left out.
+pub fn nets(g: Graph, id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<u64> = if kind_of(g, id) == .Some(.Mix) { inputs(g, id) } else { [id] }
+    for n in all { if index_of(g, n) is .Some(i) { if !g.nodes[i].path.is_empty() && !out.contains(g.nodes[i].path) { out.push(g.nodes[i].path.clone()) } } }
+    out
+}
+/// The same for the engine: "networks=speed|Ethernet|Wi-Fi".
+pub fn net_line(g: Graph, id: u64) -> str {
+    let how: str = "one"
+    if index_of(g, id) is .Some(i) { if g.nodes[i].kind == .Mix { how = mode_word(g.nodes[i].mode) } }
+    let names = nets(g, id)
+    "networks=${if names.len() == 1 { "one" } else { how }}|${std.text.join(names, "|")}"
+}
+pub fn is_net_line(path: str) -> bool { path.starts_with("networks=") }
+priv fn mode_word(m: Mode) -> str { match m { .Speed => "speed", .Steady => "steady", .Backup => "backup" } }
+/// Whether every profile on that way has a file, and every network a name.
 pub fn way_is_ready(g: Graph, apps: u64) -> bool {
     let all = way(g, apps)
-    for p in all { if index_of(g, p) is .Some(i) { if g.nodes[i].path.is_empty() { return false } } else { return false } }
+    for p in all {
+        if is_net(g, p) { if nets(g, p).is_empty() { return false }; continue }
+        if index_of(g, p) is .Some(i) { if g.nodes[i].path.is_empty() { return false } } else { return false }
+    }
     !all.is_empty()
 }
 
@@ -120,7 +167,7 @@ pub fn add(mut g: Graph, kind: Kind, x: f32, y: f32) -> u64 {
     let id = next_id(g)
     let same: u64 = 1
     for n in g.nodes { if n.kind == kind { same += 1 } }
-    let name = match kind { .Apps => "Apps $same", .Hop => if same > 1 { "Multi-hop $same" } else { "Multi-hop" }, _ => "" }
+    let name = match kind { .Apps => "Apps $same", .Hop => if same > 1 { "Multi-hop $same" } else { "Multi-hop" }, .Mix => if same > 1 { "Combine $same" } else { "Combine" }, _ => "" }
     g.nodes.push(Node { id, kind, x, y, name })
     id
 }
@@ -136,26 +183,28 @@ pub fn set_all(mut g: Graph, id: u64, all: bool) {
     g.nodes[i].apps = []
     if all { g.nodes[i].name = "Whole PC" } else if g.nodes[i].name == "Whole PC" { g.nodes[i].name = "Apps" }
 }
-/// The row that a node is in: its groups of apps, and what only they are wired to. A profile or Connect node that
+/// The row that a node is in: its groups of apps, and what only they are wired to. A profile, network or Connect node that
 /// another row uses as well is not part of it.
 pub fn row_of(g: Graph, id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     if index_of(g, id) is .None { return out }
     out.push(id)
-    for n in g.nodes { if n.kind == .Hop && n.id != id && hops(g, n.id).contains(id) { out.push(n.id) } }
-    for n in g.nodes { if n.kind == .Apps && n.id != id && (out.contains(before(g, n.id)) || after(g, n.id) == id) { out.push(n.id) } }
     let grew = true
-    while grew { // a Hop node first, and then the profiles that only it uses
+    while grew { // what it leads to, up to the groups of apps
+        grew = false
+        for w in g.wires { if out.contains(w.from) && !out.contains(w.to) && kind_of(g, w.to) != .Some(.Connect) { out.push(w.to); grew = true } }
+    }
+    for n in g.nodes { if n.kind == .Apps && !out.contains(n.id) && after(g, n.id) == id { out.push(n.id) } }
+    grew = true
+    while grew { // and then, one after the other, whatever only those use
         grew = false
         for n in g.nodes {
             if n.kind == .Apps || out.contains(n.id) { continue }
             let ours = false
             let others = false
-            for w in g.wires {
-                if w.from != n.id && w.to != n.id { continue }
-                let other = if w.from == n.id { w.to } else { w.from }
-                // What comes into a Hop node says nothing about whose it is.
-                if out.contains(other) { ours = true } else if n.kind != .Hop || w.from == n.id { others = true }
+            for w in g.wires { // whose a node is shows in what it leads to, or for Connect in what comes in
+                let other = if n.kind == .Connect { if w.to != n.id { continue }; w.from } else { if w.from != n.id { continue }; w.to }
+                if out.contains(other) { ours = true } else { others = true }
             }
             if ours && !others { out.push(n.id); grew = true }
         }
@@ -271,7 +320,8 @@ priv fn free_below(g: Graph, x: f32, y: f32, tall: f32) -> f32 {
 
 // ---- which VPNs to run ----
 
-/// One VPN: everything that reaches a Connect node from one profile.
+/// One VPN: everything that reaches a Connect node from one profile. Or networks without one: then `path` is what
+/// `net_line` gives.
 /// `whole`: it also has every app that no other VPN has, except those in `out`.
 /// `via`: the VPN that it goes through, or 0. One that others go through may have no apps of its own.
 pub struct Session { id: u64, connect: u64, profile: u64, name: str, path: str, apps: Vec<str>, whole: bool = false, out: Vec<str> = [], via: u64 = 0 }
@@ -287,7 +337,12 @@ pub fn sessions_of(g: Graph, apps: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let c = after(g, apps)
     if c == 0 { return out }
-    for p in way(g, apps) { out.push(hop_id(c, if out.is_empty() { 0 } else { before(g, apps) }, p)) }
+    let first = true
+    for p in way(g, apps) {
+        let vpn = !is_net(g, p)
+        out.push(hop_id(c, if first || !vpn { 0 } else { before(g, apps) }, p))
+        if vpn { first = false }
+    }
     out
 }
 /// The VPN a group of apps belongs to: the last of those. 0: not fully wired.
@@ -324,6 +379,8 @@ pub fn set_up(mut g: Graph, exe: str, file: str) {
     let y = g.nodes[a].y
     let profile = before(g, apps)
     let into = apps
+    let net = if is_net(g, profile) { profile } else { 0 } // it had no VPN until now. This one gets to use its network
+    if net != 0 { profile = 0 }
     if kind_of(g, profile) == .Some(.Hop) { // the first profile there that still needs a file, or a new one
         into = profile
         profile = 0
@@ -333,6 +390,7 @@ pub fn set_up(mut g: Graph, exe: str, file: str) {
         for n in g.nodes { if n.kind == .Profile && std.text.eq_ignore_ascii_case(n.path, file) { profile = n.id } }
         if profile == 0 { profile = add(mut g, .Profile, x - STEP_X, y) }
         let _ = join(mut g, profile, into)
+        if net != 0 && before(g, profile) == 0 { let _ = join(mut g, net, profile) }
     }
     if index_of(g, profile) is .Some(p) {
         if !std.text.eq_ignore_ascii_case(g.nodes[p].path, file) { g.nodes[p].name = "" }
@@ -382,7 +440,7 @@ priv fn collect(g: Graph) -> Vec<Session> {
             if at is .None {
                 let .Some(p) = index_of(g, profile_of(id)) else { continue }
                 at = .Some(out.len())
-                out.push(Session { id, connect: g.nodes[c].id, profile: g.nodes[p].id, name: n.name.clone(), path: g.nodes[p].path.clone(), apps: [], via })
+                out.push(Session { id, connect: g.nodes[c].id, profile: g.nodes[p].id, name: n.name.clone(), path: if is_net(g, g.nodes[p].id) { net_line(g, g.nodes[p].id) } else { g.nodes[p].path.clone() }, apps: [], via })
             }
             via = id
         }
@@ -490,17 +548,32 @@ pub fn height(g: Graph, n: Node) -> f32 {
         .Profile => 122.0
         .Apps => HEAD + rows(n).to_f32() * ROW + 46.0
         .Connect => 146.0
+        .Net => 122.0
+        .Mix => { let k = hops(g, n.id).len(); HEAD + k.to_f32() * ROW + 84.0 }
         .Hop => { let k = hops(g, n.id).len(); HEAD + k.to_f32() * ROW + (if k < 2 { 48.0 } else { 30.0 }) }
     }
 }
 
-/// Lines everything up in rows, one per Connect node. Hop nodes get a column of their own.
+/// Where the column of a kind of node is. Only kinds that are on the canvas get one, besides the usual three.
+priv fn column(g: Graph, kind: Kind) -> f32 {
+    let x: f32 = 0.0
+    let vpn = false
+    for n in g.nodes { if n.kind == .Profile { vpn = true } }
+    for k in [Kind.Net, .Mix, .Profile, .Hop, .Apps, .Connect] {
+        if k == kind { return x }
+        let there = k == .Profile && (vpn || x == 0.0)
+        for n in g.nodes { if n.kind == k { there = true } }
+        if there { x += STEP_X }
+    }
+    x
+}
+/// Lines everything up in rows, one per Connect node.
 pub fn tidy(mut g: Graph) {
     let placed: Vec<u64> = []
     let y: f32 = 0.0
     let order: Vec<u64> = []
-    let apps_x = STEP_X
-    for n in g.nodes { if n.kind == .Connect { order.push(n.id) }; if n.kind == .Hop { apps_x = STEP_X * 2.0 } }
+    let apps_x = column(g, .Apps)
+    for n in g.nodes { if n.kind == .Connect { order.push(n.id) } }
     order.push(0) // then the groups with no Connect
     for c in order {
         let top = y
@@ -518,25 +591,25 @@ pub fn tidy(mut g: Graph) {
             if y < top + height(g, g.nodes[k]) + 48.0 { y = top + height(g, g.nodes[k]) + 48.0 }
         }
     }
-    for kind in [Kind.Hop, .Profile] { // those that no group uses
+    for kind in [Kind.Hop, .Profile, .Mix, .Net] { // those that no group uses
         for i in 0..g.nodes.len() {
             if g.nodes[i].kind != kind || placed.contains(g.nodes[i].id) { continue }
             y += place_before(mut g, mut placed, g.nodes[i].id, y) + 48.0
         }
     }
 }
-/// Puts a profile, or a Hop node with its profiles, at its place from `y` down. Gives how much room they take: nothing if they have a place already.
+/// Puts a node, and all that goes into it, at their places from `y` down. Gives how much room they take: nothing if they
+/// have a place already.
 priv fn place_before(mut g: Graph, mut placed: Vec<u64>, id: u64, y: f32) -> f32 {
     let .Some(k) = index_of(g, id) else { return 0.0 }
     if placed.contains(id) { return 0.0 }
     placed.push(id)
-    let hop = g.nodes[k].kind == .Hop
-    g.nodes[k].x = if hop { STEP_X } else { 0.0 }
+    let kind = g.nodes[k].kind
+    g.nodes[k].x = column(g, kind)
     g.nodes[k].y = y
     let tall = height(g, g.nodes[k])
-    if !hop { return tall }
     let end = y
-    for p in hops(g, id) { let h = place_before(mut g, mut placed, p, end); if h > 0.0 { end += h + 20.0 } }
+    for p in inputs(g, id) { let h = place_before(mut g, mut placed, p, end); if h > 0.0 { end += h + 20.0 } }
     std.f32.max(tall, end - y - 20.0)
 }
 
@@ -557,12 +630,12 @@ pub fn short_name(path: str) -> str {
 pub fn wrapped_name(path: str) -> str { short_name(path).replace("_", " ") }
 
 /// What a node is called: the name the user gave it, or else the one of its file.
-pub fn title(n: Node) -> str { if n.kind == .Profile && n.name.is_empty() { wrapped_name(n.path) } else { n.name.clone() } }
+pub fn title(n: Node) -> str { if n.kind == .Net { n.path.clone() } else if n.kind == .Profile && n.name.is_empty() { wrapped_name(n.path) } else { n.name.clone() } }
 /// Gives a node a new name. An empty one, or the name of its file, takes a profile back to following its file.
 pub fn rename(mut g: Graph, id: u64, name: str) {
     let .Some(i) = index_of(g, id) else { return }
     if g.nodes[i].kind == .Profile { g.nodes[i].name = if name == wrapped_name(g.nodes[i].path) { "" } else { name.clone() } }
-    else if !name.is_empty() { g.nodes[i].name = name.clone() }
+    else if g.nodes[i].kind != .Net && !name.is_empty() { g.nodes[i].name = name.clone() }
 }
 
 // ---- saved as text ----
@@ -570,9 +643,11 @@ pub fn rename(mut g: Graph, id: u64, name: str) {
 pub fn write(g: Graph) -> str {
     let out: str = "graph=1\n"
     for n in g.nodes {
-        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect", .Hop => "hop" }
+        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect", .Hop => "hop", .Net => "net", .Mix => "mix" }
         out.push("node=${n.id} $kind ${n.x.to_i64()} ${n.y.to_i64()}\n")
-        if n.kind == .Apps || n.kind == .Hop { out.push("name=${n.name}\n") }
+        if n.kind == .Apps || n.kind == .Hop || n.kind == .Mix { out.push("name=${n.name}\n") }
+        if n.kind == .Mix { out.push("mode=${mode_word(n.mode)}\n") }
+        if n.kind == .Net { out.push("path=${n.path}\n") }
         if n.all { out.push("all=1\n") }
         if n.kind == .Profile {
             if !n.name.is_empty() { out.push("name=${n.name}\n") }
@@ -594,7 +669,7 @@ pub fn read(text: str) -> Graph {
         let value = raw[at + 1..].clone()
         let part = value.split(" ")
         if key == "node" && part.len() == 4 {
-            let kind: Kind = if part[1] == "profile" { .Profile } else if part[1] == "apps" { .Apps } else if part[1] == "hop" { .Hop } else { .Connect }
+            let kind: Kind = if part[1] == "profile" { .Profile } else if part[1] == "apps" { .Apps } else if part[1] == "hop" { .Hop } else if part[1] == "net" { .Net } else if part[1] == "mix" { .Mix } else { .Connect }
             let id = std.num.parse_u64(part[0]) ?? 0
             if id == 0 || id >= 1_000_000 || index_of(g, id) is .Some(_) { continue }
             g.nodes.push(Node { id, kind, x: (std.num.parse_i64(part[2]) ?? 0).to_f32(), y: (std.num.parse_i64(part[3]) ?? 0).to_f32() })
@@ -605,6 +680,7 @@ pub fn read(text: str) -> Graph {
         if key == "name" { g.nodes[last].name = value.clone() }
         if key == "all" && g.nodes[last].kind == .Apps { g.nodes[last].all = true }
         if key == "path" { g.nodes[last].path = value.clone() }
+        if key == "mode" { g.nodes[last].mode = if value == "backup" { .Backup } else if value == "steady" { .Steady } else { .Speed } }
         if key == "app" && !value.is_empty() { g.nodes[last].apps.push(value.clone()) }
     }
     g

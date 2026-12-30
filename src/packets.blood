@@ -46,6 +46,7 @@ const F_FROM: u64 = 44
 const F_SEEN: u64 = 48
 const F_DEAD: u64 = 56
 const F_STAND_IN: u64 = 64
+const F_LINE: u64 = 68 // which line, if its VPN stands for networks
 const FLOW_SIZE: u64 = 72
 
 /// The address by which the relay knows a server: one of the 254 in 192.0.2.0/24, which lead nowhere. If this program is
@@ -98,11 +99,111 @@ const A_SERVER: u64 = 56
 const A_PING: u64 = 60 // for ping only; it has no port
 const A_ME: u64 = 64
 const A_THEM: u64 = 80
-const ASSOC_SIZE: u64 = 96
+const A_LINE: u64 = 96
+const ASSOC_SIZE: u64 = 104
 
-/// Makes a socket go out through a VPN, and nowhere else.
-fn bind_to_vpn(s: u64, slot: i32) -> bool needs { std.Unsafe, Api, Net } {
-    let v = vpn(slot)
+// ---- which line, if a VPN's place stands for networks ----
+
+fn line_works(slot: i32, i: i32) -> bool needs { std.Unsafe } { r32(line_at(slot, i) + L_ADDRESS) != 0 }
+/// The first line that works, or -1. A VPN has only one, 0.
+fn home_line(slot: i32) -> i32 needs { std.Unsafe } {
+    if !is_net(slot) { return 0 }
+    for i in 0..MOST_LINES.to_i32() { if line_works(slot, i) { return i } }
+    -1
+}
+/// The speed of the fastest line.
+fn top_speed(slot: i32) -> u64 needs { std.Unsafe } {
+    let top: u64 = 0
+    for i in 0..MOST_LINES.to_i32() { if line_works(slot, i) { top = std.num.max(top, r32(line_at(slot, i) + L_RATE).to_u64()) } }
+    top
+}
+/// What to count on from a line. One that nobody has seen working hard yet still gets its share, or it could never show
+/// what it can do.
+fn line_speed(slot: i32, i: i32, top: u64) -> u64 needs { std.Unsafe } { std.num.max(std.num.max(r32(line_at(slot, i) + L_RATE).to_u64(), top / 6), 64) }
+/// The line with the most room for one more connection, or -1. The faster ones get more of them. `not`: a bit for each
+/// line that is out of the question.
+fn best_line(slot: i32, not: u32) -> i32 needs { std.Unsafe } {
+    let top = top_speed(slot)
+    let best: i32 = -1
+    let best_load: u64 = 0
+    for i in 0..MOST_LINES.to_i32() {
+        if !line_works(slot, i) || not >> i.to_u32() & 1 != 0 { continue }
+        let l = line_at(slot, i)
+        let open = (r32(l + L_OPEN) + r32(l + L_DIRECT)).to_u64()
+        // One with nothing on it adds all of its speed, and another one only shares what it has. So it counts double.
+        let load = (if open == 0 { 500_000 } else { (open + 1) * 1_000_000 }) / line_speed(slot, i, top)
+        if best < 0 || load < best_load { best = i; best_load = load }
+    }
+    best
+}
+/// Deals out one after the other, and the faster lines get more. For what has no connection that could be counted.
+fn dealt_line(slot: i32, n: u32) -> i32 needs { std.Unsafe } {
+    let top = top_speed(slot)
+    let all: u64 = 0
+    for i in 0..MOST_LINES.to_i32() { if line_works(slot, i) { all += line_speed(slot, i, top) } }
+    if all == 0 { return -1 }
+    let at = std.u32.wrapping_mul(n, 0x9E3779B1).to_u64() * all >> 32 // evenly spread from 0 to `all`
+    for i in 0..MOST_LINES.to_i32() {
+        if !line_works(slot, i) { continue }
+        let speed = line_speed(slot, i, top)
+        if at < speed { return i }
+        at -= speed
+    }
+    home_line(slot)
+}
+fn given(key: u64) -> u64 { GIVEN + (std.u64.wrapping_mul(key, 0x9E3779B97F4A7C15) >> 53) * 16 }
+/// The line that something was given before, if it still works, or -1.
+fn line_given(slot: i32, key: u64) -> i32 needs { std.Unsafe } {
+    let g = given(key)
+    if r64(g) != key { return -1 }
+    let line = r32(g + 8).to_i32()
+    if line_works(slot, line) { line } else { -1 }
+}
+fn give_line(key: u64, line: i32) needs { std.Unsafe } { let g = given(key); w64(g, key); w32(g + 8, line.to_u32()); w32(g + 12, 0) }
+/// The line for a new connection to a server, or -1 if none works.
+fn line_for(slot: i32, server: u32) -> i32 needs { std.Unsafe } {
+    let kind = r32(vpn(slot) + V_KIND)
+    if kind != SPEED && kind != STEADY { return home_line(slot) }
+    if kind == SPEED { return best_line(slot, 0) }
+    // Big sites have many servers with addresses close to each other, so 65536 of them count as one.
+    let key = 1 << 62 | slot.to_u64() << 48 | (std.u32.swap_bytes(server) >> 16).to_u64()
+    let line = line_given(slot, key)
+    if line < 0 { line = best_line(slot, 0); if line >= 0 { give_line(key, line) } }
+    line
+}
+/// Whether a program has been knocking at a server for 3 seconds without an answer. Windows repeats that after 1, 3 and 7
+/// seconds. The first time is noted here.
+fn still_quiet(port: u16, server: u32, now: u64) -> bool needs { std.Unsafe } {
+    let key = 1 << 61 | port.to_u64() << 32 | server.to_u64()
+    let g = given(key)
+    let since = std.u32.wrapping_sub((now & 0xFFFFFFFF).to_u32(), r32(g + 12))
+    if r64(g) == key && since < 12000 { return since >= 2500 }
+    w64(g, key)
+    w32(g + 8, 0)
+    w32(g + 12, (now & 0xFFFFFFFF).to_u32())
+    false
+}
+/// The line for a program's datagrams from a port to a server, or -1. All of a port's go the same way, because calls and
+/// games would break otherwise. Only one that talks to many others at once, as torrent programs do, gets several.
+fn line_for_port(slot: i32, port: u16, server: u32) -> i32 needs { std.Unsafe } {
+    let kind = r32(vpn(slot) + V_KIND)
+    if kind != SPEED && kind != STEADY { return home_line(slot) }
+    let home = 1 << 63 | slot.to_u64() << 48 | port.to_u64() << 32
+    let line = line_given(slot, home)
+    if line < 0 { line = line_for(slot, server); if line >= 0 { give_line(home, line) }; return line }
+    if kind != SPEED { return line }
+    let known = line_given(slot, home | server.to_u64())
+    if known >= 0 { return known }
+    let count = given(home) + 12
+    w32(count, r32(count) + 1)
+    if r32(count) > 6 { line = dealt_line(slot, r32(count)) }
+    give_line(home | server.to_u64(), line)
+    line
+}
+
+/// Makes a socket go out through a VPN, or one line of networks, and nowhere else.
+fn bind_to_vpn(s: u64, slot: i32, line: i32) -> bool needs { std.Unsafe, Api, Net } {
+    let v = if is_net(slot) { line_at(slot, line) } else { vpn(slot) } // the address and the adapter are first in both
     let address = r32(v + V_ADDRESS)
     if address == 0 { return false }
     let m = alloc(24)
@@ -138,10 +239,10 @@ fn is_own(from: u32, proto: u8, u: u64) -> bool needs { std.Unsafe, Api } {
     false
 }
 /// With ASSOC_LOCK held. 0: it couldn't be made.
-fn new_assoc(port: u16, slot: i32, ping: bool) -> u64 needs { std.Unsafe, Api, Net } {
+fn new_assoc(port: u16, slot: i32, line: i32, ping: bool) -> u64 needs { std.Unsafe, Api, Net } {
     let s = if ping { Net.socket(2, 3, 1) } else { Net.socket(2, 2, 17) }
     if s == INVALID { return 0 }
-    let own: u16 = if !bind_to_vpn(s, slot) || !no_waiting(s) { 0 } else if ping { 1 } else { claim(s, OWN_UDP) } // a ping has no port
+    let own: u16 = if !bind_to_vpn(s, slot, line) || !no_waiting(s) { 0 } else if ping { 1 } else { claim(s, OWN_UDP) } // a ping has no port
     let a: u64 = if own != 0 { alloc(ASSOC_SIZE) } else { 0 }
     if a == 0 { let _ = Net.close(s); return 0 }
     let got: u32 = 0
@@ -155,7 +256,8 @@ fn new_assoc(port: u16, slot: i32, ping: bool) -> u64 needs { std.Unsafe, Api, N
     w16(a + A_OWN, own)
     w32(a + A_PING, if ping { 1 } else { 0 })
     w32(a + A_SLOT, slot.to_u32())
-    w32(a + A_EPOCH, r32(vpn(slot) + V_EPOCH))
+    w32(a + A_LINE, line.to_u32())
+    w32(a + A_EPOCH, epoch_of(slot, line))
     w64(ASSOCS, a)
     add64(vpn(slot) + V_CONNS, 1)
     a
@@ -163,14 +265,18 @@ fn new_assoc(port: u16, slot: i32, ping: bool) -> u64 needs { std.Unsafe, Api, N
 
 // ---- near or far ----
 
-/// Whether a packet leaves from a VPN's own address.
+/// Whether a packet leaves from a VPN's own address. Ethernet and the like are not a VPN, whoever uses them.
 fn from_vpn(address: u32) -> bool needs { std.Unsafe } {
-    for s in 0..MAX_VPNS { if address != 0 && r32(vpn(s.to_i32()) + V_ADDRESS) == address { return true } }
+    for s in 0..MAX_VPNS { if address != 0 && r32(vpn(s.to_i32()) + V_ADDRESS) == address && !is_net(s.to_i32()) { return true } }
     false
 }
 /// Whether a packet that leaves from this address is already where its app belongs: on the app's own VPN, or on none.
 /// An app that is kept out of the whole PC's VPN has no business on any other.
 fn is_right(slot: i32, from: u32) -> bool needs { std.Unsafe } {
+    if is_net(slot) {
+        for i in 0..MOST_LINES.to_i32() { if from != 0 && r32(line_at(slot, i) + L_ADDRESS) == from { return true } }
+        return false
+    }
     if slot != NO_VPN { return from != 0 && r32(vpn(slot) + V_ADDRESS) == from }
     whole_slot() == NO_VPN || !from_vpn(from)
 }
@@ -190,7 +296,7 @@ fn is_local4(address: u32, from: u32) -> bool needs { std.Unsafe, Api, Net } {
     // On this network there is no next stop on the way.
     let yes = Net.best_route(0, 0, 0, PACKET_ROOM, 0, row, PACKET_ROOM + 200) == 0 && r32(row + 48) == 0 && r8(row + 40) >= 8
     // A VPN's own network is not this PC's: two VPNs often use the same private addresses.
-    for s in 0..MAX_VPNS { let v = vpn(s.to_i32()); if r32(v + V_ADDRESS) != 0 && r32(v + V_INDEX) == r32(row + 8) { yes = false } }
+    for s in 0..MAX_VPNS { let v = vpn(s.to_i32()); if r32(v + V_ADDRESS) != 0 && r32(v + V_INDEX) == r32(row + 8) && !is_net(s.to_i32()) { yes = false } }
     w32(c + 4, if yes { 1 } else { 0 })
     w64(c + 8, now)
     w32(c, address)
@@ -365,8 +471,21 @@ fn on_tcp4(ip: u64, t: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net, D
     let who: (i32, u32) = if !local || (to_port == 53 && to & 0xFF != 127) { tcp_slot(2, from, from_port, to, to_port) } else { (NO_VPN, 0) }
     let slot = who.0
     let chosen = slot != NO_VPN
-    let stopped = if chosen { r32(vpn(slot) + V_ADDRESS) == 0 } else { !local && !is_right(slot, from) }
+    let line: i32 = if chosen { line_for(slot, to) } else { 0 }
+    let stopped = if chosen { r32(vpn(slot) + V_ADDRESS) == 0 || line < 0 } else { !local && !is_right(slot, from) }
     if stopped { refuse(ip, t, address, false, slot); return DROP }
+    if chosen && is_net(slot) {
+        let l = line_at(slot, line)
+        if r32(l + L_ADDRESS) == from && still_quiet(from_port, to, Api.tick()) { // the relay tries another one, as with its own
+            let other = best_line(slot, 1 << line.to_u32())
+            if other >= 0 { line = other; l = line_at(slot, line) }
+        }
+        if r32(l + L_ADDRESS) == from { // it leaves on that line anyway, so it needs no relay
+            w32(l + L_DIRECT, r32(l + L_DIRECT) + 1)
+            add64(vpn(slot) + V_CONNS, 1)
+            chosen = false
+        }
+    }
     let result = PASS
     Api.lock(FLOW_LOCK)
     let f = find_flow(known_as, from_port)
@@ -397,6 +516,7 @@ fn on_tcp4(ip: u64, t: u64, address: u64) -> i32 needs { std.Unsafe, Api, Net, D
             w32(f + F_SUB, r32(address + 20))
             w64(f + F_SEEN, Api.tick())
             w32(f + F_SLOT, slot.to_u32())
+            w32(f + F_LINE, line.to_u32())
             w32(f + F_PID, who.1)
             w32(f + F_VIA, if local { dns_server(slot) } else { 0 })
             put_net16(t + 2, relay)
@@ -425,16 +545,17 @@ fn dns_forward(p: u64, len: u64, address: u64, slot: i32) needs { std.Unsafe, Ap
     let u = p + head
     let port = net16(u)
     let v = vpn(slot)
-    if r32(v + V_ADDRESS) == 0 { add64(v + V_BLOCKED, 1); return }
+    let line = home_line(slot)
+    if r32(v + V_ADDRESS) == 0 || line < 0 { add64(v + V_BLOCKED, 1); return }
     let made = false
     Api.lock(ASSOC_LOCK)
     let a = r64(ASSOCS)
     while a != 0 {
-        if r32(a + A_DNS) != 0 && r32(a + A_SLOT).to_i32() == slot && (r32(a + A_V6) != 0) == v6 && r16(a + A_PORT) == port && same8(a + A_ME, me, size) && same8(a + A_THEM, them, size) { break }
+        if r32(a + A_DNS) != 0 && r32(a + A_SLOT).to_i32() == slot && r32(a + A_LINE).to_i32() == line && (r32(a + A_V6) != 0) == v6 && r16(a + A_PORT) == port && same8(a + A_ME, me, size) && same8(a + A_THEM, them, size) { break }
         a = r64(a)
     }
     if a == 0 {
-        a = new_assoc(port, slot, false)
+        a = new_assoc(port, slot, line, false)
         if a != 0 {
             made = true
             w32(a + A_DNS, 1)
@@ -498,19 +619,23 @@ fn on_udp4(ip: u64, u: u64, room: u64, address: u64) -> i32 needs { std.Unsafe, 
     if is_local4(r32(ip + 16), from) { return PASS }
     let slot = udp_slot(2, from, port)
     let len = net16(u + 4).to_u64()
-    if is_right(slot, from) { if slot != NO_VPN { add64(vpn(slot) + V_BYTES, len) }; return PASS }
+    let line: i32 = 0
+    if is_net(slot) {
+        line = line_for_port(slot, port, r32(ip + 16))
+        if line >= 0 { if r32(line_at(slot, line) + L_ADDRESS) == from { return PASS } }
+    } else if is_right(slot, from) { if slot != NO_VPN { add64(vpn(slot) + V_BYTES, len) }; return PASS }
     if slot == NO_VPN { count_blocked(slot); return DROP }
     let v = vpn(slot)
-    if r32(v + V_ADDRESS) == 0 || len < UDP || len > room { add64(v + V_BLOCKED, 1); return DROP }
+    if r32(v + V_ADDRESS) == 0 || line < 0 || len < UDP || len > room { add64(v + V_BLOCKED, 1); return DROP }
     let made = false
     Api.lock(ASSOC_LOCK)
     let a = r64(ASSOCS)
     while a != 0 {
-        if r32(a + A_DNS) == 0 && r32(a + A_PING) == 0 && r32(a + A_SLOT).to_i32() == slot && r16(a + A_PORT) == port && r32(a + A_ADDRESS) == from { break }
+        if r32(a + A_DNS) == 0 && r32(a + A_PING) == 0 && r32(a + A_SLOT).to_i32() == slot && r32(a + A_LINE).to_i32() == line && r16(a + A_PORT) == port && r32(a + A_ADDRESS) == from { break }
         a = r64(a)
     }
     if a == 0 {
-        a = new_assoc(port, slot, false)
+        a = new_assoc(port, slot, line, false)
         if a != 0 { w32(a + A_ADDRESS, from); made = true }
     }
     if a != 0 {
@@ -518,7 +643,7 @@ fn on_udp4(ip: u64, u: u64, room: u64, address: u64) -> i32 needs { std.Unsafe, 
         w32(a + A_SUB, r32(address + 20))
         w64(a + A_SEEN, Api.tick())
         let n = send_from(r64(a + A_SOCKET), u + UDP, len - UDP, r32(ip + 16), r16(u + 2))
-        if n > 0 { add64(v + V_BYTES, n.to_u64()) }
+        if n > 0 && !is_net(slot) { add64(v + V_BYTES, n.to_u64()) }
     } else { add64(v + V_BLOCKED, 1) }
     Api.unlock(ASSOC_LOCK)
     if made { wake() }
@@ -542,16 +667,17 @@ fn on_control(ip: u64, head: u64, len: u64, address: u64) -> i32 needs { std.Uns
     if slot == NO_VPN { return PASS }
     let v = vpn(slot)
     let p = ip + head
-    if r32(v + V_ADDRESS) == 0 || len < head + 8 || r8(p) != 8 { add64(v + V_BLOCKED, 1); return DROP }
+    let line = home_line(slot)
+    if r32(v + V_ADDRESS) == 0 || line < 0 || len < head + 8 || r8(p) != 8 { add64(v + V_BLOCKED, 1); return DROP }
     let made = false
     Api.lock(ASSOC_LOCK)
     let a = r64(ASSOCS)
     while a != 0 {
-        if r32(a + A_PING) != 0 && r32(a + A_SLOT).to_i32() == slot && r32(a + A_ADDRESS) == r32(ip + 12) { break }
+        if r32(a + A_PING) != 0 && r32(a + A_SLOT).to_i32() == slot && r32(a + A_LINE).to_i32() == line && r32(a + A_ADDRESS) == r32(ip + 12) { break }
         a = r64(a)
     }
     if a == 0 {
-        a = new_assoc(0, slot, true)
+        a = new_assoc(0, slot, line, true)
         if a != 0 { w32(a + A_ADDRESS, r32(ip + 12)); made = true }
     }
     if a != 0 {

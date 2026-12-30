@@ -1,0 +1,342 @@
+/// Networks of this PC, such as Ethernet, Wi-Fi and a phone's, used by chosen apps the way they use a VPN.
+///
+/// A network node is one of them. A Combine node is several: together for speed, or one as the backup of another. Its
+/// thread here watches them, and tells the router (route.blood) which lines can be used. The router then gives each
+/// connection one of them. A single connection always stays on one network.
+///
+/// "Works" means more than being plugged in: a router can be up while its internet is down. So with several networks,
+/// each one is asked now and then for a connection to 1.1.1.1 and 8.8.8.8, which are open to everyone.
+namespace openxnode.win
+
+/// A network adapter that can reach the internet, or could if it were connected.
+struct Found { name: str, what: str, index: u32 = 0, address: u32 = 0, gateway: u32 = 0, dns: u32 = 0, speed: u64 = 0 }
+
+// Where things are in Windows' description of an adapter: 4 its number, 8 the next one, 24 its addresses, 48 its DNS
+// servers, 64 what it is, 72 its name, 100 its kind, 104 whether it is up, 184 its speed, 208 its routers. In those
+// lists: 8 the next one, 16 where the address is.
+
+fn first_ip4(list: u64) -> u32 needs { std.Unsafe } {
+    let at = list
+    while at != 0 {
+        let a = r64(at + 16)
+        if a != 0 { if r16(a) == 2 && r32(a + 4) != 0 { return r32(a + 4) } }
+        at = r64(at + 8)
+    }
+    0
+}
+/// "wifi", "phone", "cable" or "other".
+fn network_sort(kind: u32, about: str, name: str) -> str {
+    let text = std.text.lower("$about $name")
+    if kind == 71 { return "wifi" }
+    if kind == 243 || kind == 244 || kind == 237 { return "phone" }
+    for word in ["remote ndis", "rndis", "apple mobile device", "iphone", "android", "tether", "bluetooth"] { if text.contains(word) { return "phone" } }
+    if kind == 6 { "cable" } else { "other" }
+}
+fn list_networks() -> Vec<Found> needs { std.Unsafe, Api, Net } {
+    let out: Vec<Found> = []
+    let size: u32 = 32768
+    let m: u64 = 0
+    for _ in 0..4u64 {
+        free(m)
+        m = alloc(size.to_u64())
+        if m == 0 { return out }
+        let r = Net.adapters(2, 0x86, 0, m, mut size)
+        if r == 0 { break }
+        if r != 111 { free(m); return out }
+    }
+    let row = alloc(1352)
+    let at = m
+    while at != 0 {
+        let kind = r32(at + 100)
+        let name = text_at(r64(at + 72))
+        let up = r32(at + 104) == 1
+        let n = Found { name, what: network_sort(kind, text_at(r64(at + 64)), name), index: r32(at + 4) }
+        at = r64(at + 8)
+        if kind == 24 || kind == 131 || n.name.starts_with("OpenXNode ") || n.name.is_empty() { continue }
+        let it = m
+        while it != 0 && r32(it + 4) != n.index { it = r64(it + 8) }
+        if up && it != 0 {
+            n.gateway = first_ip4(r64(it + 208))
+            if n.gateway != 0 { n.address = first_ip4(r64(it + 24)); n.dns = first_ip4(r64(it + 48)); n.speed = r64(it + 192) }
+        }
+        if n.address == 0 { // it leads nowhere now. Real ones are listed all the same, since they may be connected later
+            let _ = Api.fill(row, 0, 1352)
+            w32(row + 8, n.index)
+            if Net.adapter(row) != 0 || r8(row + 1152) & 1 == 0 || r8(row + 1152) & 2 != 0 { continue }
+        }
+        out.push(move n)
+    }
+    free(row)
+    free(m)
+    out
+}
+/// Everything that went through an adapter so far, in and out.
+fn network_bytes(index: u32) -> u64 needs { std.Unsafe, Api, Net } {
+    let row = alloc(1352)
+    w32(row + 8, index)
+    let n = if Net.adapter(row) == 0 { r64(row + 1208) + r64(row + 1280) } else { 0 }
+    free(row)
+    n
+}
+/// The router's hardware address, or 0. Two networks with the same one share one internet line.
+fn router_of(n: Found) -> u64 needs { std.Unsafe, Api, Net } {
+    let m = alloc(8)
+    let len: u32 = 6
+    let mac = if Net.ask_hardware(n.gateway, n.address, m, mut len) == 0 && len == 6 { r64(m) } else { 0 }
+    free(m)
+    mac
+}
+
+// ---- how a node says which networks it uses ----
+
+/// "networks=speed|Ethernet|Wi-Fi" -> how. 0: this is a VPN's profile.
+fn network_kind(text: str) -> u32 {
+    for it in [("one", ONE), ("speed", SPEED), ("steady", STEADY), ("backup", BACKUP)] { if text.starts_with("networks=${it.0}|") { return it.1 } }
+    0
+}
+fn network_names(text: str) -> Vec<str> {
+    let part = text.replace("\n", "").split("|")
+    let out: Vec<str> = []
+    for i in 1..std.num.max(part.len(), 1) { if out.len() < MOST_LINES && !part[i].is_empty() { out.push(part[i].clone()) } }
+    out
+}
+
+// ---- watching them ----
+
+/// Two servers that are always there: 1.1.1.1 and 8.8.8.8.
+const ALWAYS_THERE: [u32; 2] = [0x01010101, 0x08080808]
+const ASK_AGAIN: u64 = 2000   // ms between two questions to a network in use
+const ASK_IDLE: u64 = 15000   // and to one that only waits, which may be paid for by the megabyte
+const ANSWER_IN: u64 = 2000   // how long an answer may take
+
+/// One network that a node uses, as its thread knows it.
+struct Watched {
+    name: str
+    now: Found
+    /// Connected, and whether the internet behind it answers. Until it was asked, that is taken for granted.
+    up: bool = false
+    works: bool = true
+    /// How often in a row it did not answer, or did again after that.
+    missed: u32 = 0
+    answered: u32 = 0
+    /// Two connections on their way, or 0.
+    ask: u64 = 0
+    ask_too: u64 = 0
+    asked: u64 = 0
+    next: u64 = 0
+    bytes: u64 = 0
+    rate: u64 = 0
+    router: u64 = 0
+}
+/// Begins a connection that only this network can carry. Gives the socket, or 0.
+fn ask_over(slot: u64, line: u64, server: u32) -> u64 needs { std.Unsafe, Api, Net } {
+    let s = Net.socket(2, 1, 6)
+    if s == INVALID { return 0 }
+    // `bind_to_vpn` needs a line that is in use, and this one may not be.
+    let l = line_at(slot.to_i32(), line.to_i32())
+    let m = alloc(32)
+    defer free(m)
+    put_net32(m + 16, r32(l + L_INDEX))
+    w16(m, 2)
+    w32(m + 4, r32(l + L_ASKED_FROM))
+    if Net.set_option(s, 0, 31, m + 16, 4) != 0 || Net.bind(s, m, 16) != 0 || !no_waiting(s) { let _ = Net.close(s); return 0 }
+    Api.lock(FLOW_LOCK)
+    let port = claim(s, OWN_TCP)
+    Api.unlock(FLOW_LOCK)
+    if port == 0 { let _ = Net.close(s); return 0 }
+    put_net16(m + 2, 443)
+    w32(m + 4, server)
+    let _ = Net.connect(s, m, 16)
+    s
+}
+fn stop_asking(mut w: Watched) needs { std.Unsafe, Api, Net } {
+    for s in [w.ask, w.ask_too] {
+        if s == 0 { continue }
+        let m = alloc(16)
+        let len: i32 = 16
+        if Net.name(s, m, mut len) == 0 {
+            let own = OWN_TCP + net16(m + 2).to_u64() * 8
+            Api.lock(FLOW_LOCK)
+            w64(own, r64(own) | OVER)
+            Api.unlock(FLOW_LOCK)
+        }
+        free(m)
+        hang_up(s, true)
+    }
+    w.ask = 0
+    w.ask_too = 0
+}
+/// Whether one of the two has answered.
+fn has_answer(w: Watched) -> bool needs { std.Unsafe, Api, Net } {
+    let m = alloc(32)
+    let n: u64 = 0
+    for s in [w.ask, w.ask_too] { if s != 0 { w64(m + n * 16, s); w16(m + n * 16 + 8, POLL_OUT.to_u16()); n += 1 } }
+    let yes = false
+    if n > 0 { if Net.poll(m, n.to_u32(), 0) > 0 { for i in 0..n { let got = r16(m + i * 16 + 10).to_u32(); if got & POLL_OUT != 0 && got & (POLL_ERR | POLL_HUP | POLL_BAD) == 0 { yes = true } } } }
+    free(m)
+    yes
+}
+/// Asks a network whether the internet behind it is there, and thinks about the answer.
+fn check_network(mut w: Watched, slot: u64, line: u64, in_use: bool, now: u64) needs { std.Unsafe, Api, Net } {
+    let l = line_at(slot.to_i32(), line.to_i32())
+    let heard = age(now, r64(l + L_HEARD)) < ASK_AGAIN && r64(l + L_HEARD) != 0 // an app has just got something over it
+    if heard { w.missed = 0; w.works = true }
+    if w.ask != 0 || w.ask_too != 0 {
+        let good = has_answer(w)
+        if !good && age(now, w.asked) < ANSWER_IN { return }
+        stop_asking(mut w)
+        judge(mut w, good)
+        w.next = now + (if !w.works { 1000 } else if w.missed > 0 { 0 } else if in_use { ASK_AGAIN } else { ASK_IDLE }) // no answer: again at once
+        return
+    }
+    if in_use { w.next = std.num.min(w.next, now + ASK_AGAIN) } // it was only waiting until now
+    if now < w.next { return }
+    if heard { w.next = now + ASK_AGAIN; return } // so there is nothing to ask, which a phone's owner may pay for
+    w.ask = ask_over(slot, line, ALWAYS_THERE[0])
+    w.ask_too = ask_over(slot, line, ALWAYS_THERE[1])
+    w.asked = now
+    if w.ask == 0 && w.ask_too == 0 { judge(mut w, false); w.next = now + 1000 }
+}
+/// Two misses in a row and a network counts as down. It has to answer three times to count again, so that one that
+/// comes and goes doesn't drag its apps along.
+fn judge(mut w: Watched, good: bool) {
+    if good { w.missed = 0; w.answered += 1; if w.answered >= 3 { w.works = true } }
+    else { w.answered = 0; w.missed += 1; if w.missed >= 2 { w.works = false } }
+}
+
+/// How many of the programs' own connections leave on each line. The relay counts its own.
+fn count_direct(slot: u64, lines: u64) needs { std.Unsafe, Api } {
+    let counts: Vec<u32> = []
+    for _ in 0..lines { counts.push(0) }
+    let t = table(false, IPV4)
+    if t == 0 { return }
+    let me = Api.my_pid()
+    let wanted: Vec<(u64, u32)> = []
+    for i in 0..r32(t).to_u64() {
+        let row = t + 4 + i * TCP_ROW
+        if r32(row) != 5 || r32(row + 20) == me { continue }
+        for k in 0..lines { let a = r32(line_at(slot.to_i32(), k.to_i32()) + L_ADDRESS); if a != 0 && r32(row + 4) == a { wanted.push((k, r32(row + 20))) } }
+    }
+    for w in wanted { if vpn_of(w.1) == slot.to_i32() { counts[w.0] = counts[w.0] + 1 } }
+    for k in 0..lines { w32(line_at(slot.to_i32(), k.to_i32()) + L_DIRECT, counts[k]) }
+}
+
+/// "Ethernet", "Ethernet and Wi-Fi", "A, B and C".
+fn and_list(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() { if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }; out.push(names[i]) }
+    out
+}
+/// What the node says, and then each network with whether it works and its speed, for the canvas.
+fn tell_networks(slot: u64, all: Vec<Watched>, was_on: bool) -> bool needs { std.Unsafe, Api } {
+    let on = r32(vpn(slot.to_i32()) + V_ADDRESS) != 0
+    let kind = r32(vpn(slot.to_i32()) + V_KIND)
+    let names: Vec<str> = []
+    let more: str = ""
+    let routers: Vec<u64> = []
+    let shared = false
+    for w in all {
+        names.push(w.name.clone())
+        let how: u32 = if !w.up { 0 } else if !w.works { 1 } else { 2 }
+        more.push("\t${w.name}|$how|${w.rate}")
+        if w.up && w.router != 0 { if routers.contains(w.router) { shared = true }; routers.push(w.router) }
+    }
+    let verb = if names.len() == 1 { "isn't" } else { "aren't" }
+    if !on { say(slot, if was_on { ST_RECONNECTING } else { ST_CONNECTING }, "${and_list(names)} $verb connected. ${if was_on { "Its apps wait until ${if names.len() == 1 { "it is" } else { "one is" }} back." } else { "Connect ${if names.len() == 1 { "it" } else { "one" }} in Windows." }}$more") }
+    else { say(slot, ST_ON, "${if shared && kind != BACKUP { "Two of these use the same router, so they are a backup but no faster" } else { "" }}$more") }
+    on
+}
+
+/// The thread of a node with networks, for as long as it is switched on.
+fn use_networks(slot: u64) needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    let v = take_profile(slot)
+    let problem = route_join(slot)
+    if !problem.is_empty() {
+        vpn_apps(slot, "")
+        w32(vpn(slot.to_i32()) + V_KIND, 0)
+        say(slot, ST_ERROR, problem)
+        return
+    }
+    for i in 0..MOST_LINES { let l = line_at(slot.to_i32(), i.to_i32()); w32(l + L_OPEN, 0); w32(l + L_DIRECT, 0); w32(l + L_RATE, 0); w64(l + L_HEARD, 0) }
+    route_recheck()
+    let was_on = false
+    loop {
+        watch_networks(slot, network_names(v.config), mut was_on)
+        if !swapped(slot) { break }
+        v = take_profile(slot)
+        route_recheck()
+    }
+    vpn_apps(slot, "")
+    for i in 0..MOST_LINES { let _ = route_set_line(slot, i, 0, 0, 0) }
+    route_lines_set(slot)
+    route_leave(slot)
+    w32(vpn(slot.to_i32()) + V_KIND, 0)
+    forget_table()
+    say(slot, ST_OFF, "")
+}
+fn watch_networks(slot: u64, names: Vec<str>, mut was_on: bool) needs { std.Unsafe, Api, Net } {
+    let s = slot.to_i32()
+    let all: Vec<Watched> = []
+    for n in names { all.push(Watched { name: n.clone(), now: Found { name: n.clone(), what: "" } }) }
+    let told: u64 = 0
+    let turn: u64 = 0
+    loop {
+        let now = Api.tick()
+        if turn % 2 == 0 { // twice a second: what is connected
+            let found = list_networks()
+            for i in 0..all.len() {
+                let it = Found { name: all[i].name.clone(), what: "" }
+                for f in found { if std.text.eq_ignore_ascii_case(f.name, all[i].name) { it = f.clone() } }
+                let same = it.address == all[i].now.address && it.index == all[i].now.index
+                all[i].now = move it
+                all[i].up = all[i].now.address != 0
+                if same { continue }
+                stop_asking(mut all[i])
+                all[i].works = true
+                all[i].missed = 0
+                all[i].answered = 0
+                all[i].next = 0
+                all[i].bytes = 0
+                all[i].router = if all[i].up && names.len() > 1 { router_of(all[i].now) } else { 0 }
+                w32(line_at(s, i.to_i32()) + L_ASKED_FROM, all[i].now.address)
+                if !all[i].up { continue }
+                w64(line_at(s, i.to_i32()) + L_HEARD, 0)
+                if r32(line_at(s, i.to_i32()) + L_ADDRESS) == 0 { w32(line_at(s, i.to_i32()) + L_INDEX, all[i].now.index) }
+            }
+        }
+        if names.len() > 1 {
+            let home = home_line(s)
+            for i in 0..all.len() { if all[i].up { check_network(mut all[i], slot, i, r32(vpn(s) + V_KIND) != BACKUP || home == i.to_i32() || home < 0, now) } }
+        }
+        let any = false
+        for w in all { if w.up && w.works { any = true } }
+        let changed = false
+        for i in 0..MOST_LINES {
+            // If none answers, those that are connected are still the best guess: some networks block the question.
+            let use_it = if i < all.len() { all[i].up && (all[i].works || !any) } else { false }
+            if use_it { if route_set_line(slot, i, all[i].now.address, all[i].now.index, all[i].now.dns) { changed = true } }
+            else if route_set_line(slot, i, 0, if i < all.len() { all[i].now.index } else { 0 }, 0) { changed = true }
+        }
+        if changed { route_lines_set(slot); told = 0 }
+        if age(now, told) >= 1000 || told == 0 {
+            let ms = std.num.max(age(now, told), 1)
+            for i in 0..all.len() {
+                let bytes = if all[i].up { network_bytes(all[i].now.index) } else { 0 }
+                let more = if told != 0 && all[i].bytes != 0 && bytes >= all[i].bytes { bytes - all[i].bytes } else { 0 }
+                if told != 0 { all[i].rate = more * 1000 / ms }
+                all[i].bytes = bytes
+                let l = line_at(s, i.to_i32())
+                let kb = std.num.min(all[i].rate / 1024, 4_000_000).to_u32()
+                // The most it has done, which fades: half of it in ten minutes.
+                w32(l + L_RATE, std.num.max(kb, r32(l + L_RATE) - r32(l + L_RATE) / 900))
+                if r32(l + L_ADDRESS) != 0 { add64(vpn(s) + V_BYTES, more) }
+            }
+            count_direct(slot, all.len())
+            told = now
+            if tell_networks(slot, all, was_on) { was_on = true }
+        }
+        turn += 1
+        if stopping(slot, 250) { break }
+    }
+    for i in 0..all.len() { stop_asking(mut all[i]) }
+}

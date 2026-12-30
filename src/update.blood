@@ -107,7 +107,13 @@ fn waiting_setup() -> str needs { std.Unsafe, Api, Http } {
 
 /// Gets a file from the web. Nothing if it isn't there, is larger than `most`, or stops halfway.
 fn fetch(address: str, most: u64) -> Vec<u8> needs { std.Unsafe, Api, Http } {
-    let none: Vec<u8> = []
+    let got = ask_web(address, most, "")
+    if got.0 == 200 { got.1.clone() } else { [] }
+}
+/// Asks a web server for something: its answer's number (200 if all is well, 0 if none came), and what it sent.
+/// `headers`: more lines for the request.
+fn ask_web(address: str, most: u64, headers: str) -> (u32, Vec<u8>) needs { std.Unsafe, Api, Http } {
+    let none: (u32, Vec<u8>) = (0, [])
     let secure = address.starts_with("https://")
     let rest = address[(if secure { 8 } else { 7 })..].clone()
     let slash = rest.find("/") ?? rest.len()
@@ -125,11 +131,15 @@ fn fetch(address: str, most: u64) -> Vec<u8> needs { std.Unsafe, Api, Http } {
     let req = Http.request(con, wide("GET"), wide(rest[slash..].clone()), 0, 0, 0, 0x100 | (if secure { 0x800000 } else { 0 }))
     if req == 0 { return none }
     defer { let _ = Http.close(req) }
-    if Http.send(req, 0, 0, 0, 0, 0, 0) == 0 { return none }
+    let more = wide(headers)
+    let sent = Http.send(req, if headers.is_empty() { 0 } else { addr_of16(more.view_of()) }, headers.len().to_u32(), 0, 0, 0, 0)
+    keep(more)
+    if sent == 0 { return none }
     if Http.receive(req, 0) == 0 { return none }
     let code: u32 = 0
     let size: u32 = 4
-    if Http.header(req, 0x20000013, 0, mut code, mut size, 0) == 0 || code != 200 { return none }
+    if Http.header(req, 0x20000013, 0, mut code, mut size, 0) == 0 { return none }
+    if code != 200 { return (code, []) }
     let out: Vec<u8> = []
     let chunk = Vec.filled<u8>(65536, 0)
     loop {
@@ -139,7 +149,7 @@ fn fetch(address: str, most: u64) -> Vec<u8> needs { std.Unsafe, Api, Http } {
         if out.len() + got.to_u64() > most { return none }
         out.push_bytes(chunk.view_of()[0..got.to_u64()])
     }
-    out
+    (code, move out)
 }
 
 fn set_state(v: u32) needs { std.Unsafe, Api } { Api.lock(UP_LOCK); w32(UP_STATE, v); Api.unlock(UP_LOCK) }

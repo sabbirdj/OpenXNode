@@ -53,9 +53,9 @@ gdiplus.dll
     GdipSetSmoothingMode GdiplusStartup
 
 iphlpapi.dll
-    ConvertInterfaceAliasToLuid ConvertInterfaceLuidToIndex CreateIpForwardEntry2 GetBestRoute2 GetExtendedTcpTable
-    GetExtendedUdpTable GetIpInterfaceEntry GetUnicastIpAddressEntry InitializeIpForwardEntry
-    InitializeIpInterfaceEntry InitializeUnicastIpAddressEntry SetIpInterfaceEntry
+    ConvertInterfaceAliasToLuid ConvertInterfaceLuidToIndex CreateIpForwardEntry2 GetAdaptersAddresses GetBestRoute2
+    GetExtendedTcpTable GetExtendedUdpTable GetIfEntry2 GetIpInterfaceEntry GetUnicastIpAddressEntry
+    InitializeIpForwardEntry InitializeIpInterfaceEntry InitializeUnicastIpAddressEntry SendARP SetIpInterfaceEntry
 
 kernel32.dll
     AcquireSRWLockExclusive AcquireSRWLockShared AssignProcessToJobObject AttachConsole CallNamedPipeW CloseHandle

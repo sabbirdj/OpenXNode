@@ -1,0 +1,179 @@
+/// What the profile library needs from Windows: things from the web, several at a time, and a folder to keep them in.
+///
+/// The app runs as administrator and the folder is the user's, so nothing is written anywhere but there, only under
+/// the names that a library has, and not through folders that lead somewhere else.
+namespace openxnode.win
+
+shareable extern service Files {
+    fn first(@ptr pattern: [u16], out: u64) -> u64 = "FindFirstFileW"
+    fn next(find: u64, out: u64) -> i32 = "FindNextFileW"
+    fn end(find: u64) -> i32 = "FindClose"
+    @c_symbol("fetch_main") fn fetch_main() -> std.ffi.CFn<u64>
+}
+
+// 8 jobs: state (4: 0 free, 1 running, 2 done), the answer's number (4), what came (8), how much of it (8).
+const JOBS_LOCK: u64 = UPDATE + 0x3F8
+const JOBS: u64 = UPDATE + 0x400
+const JOB_SIZE: u64 = 32
+const MOST_JOBS: u32 = 8
+const J_STATE: u64 = 0
+const J_CODE: u64 = 4
+const J_DATA: u64 = 8
+const J_SIZE: u64 = 16
+
+/// `ask`: the job, whether to ask for JSON, the most bytes to take (4 each), and the address as text at 16.
+@c_fn("fetch_main")
+pub fn fetch_main(ask: u64) -> u32 {
+    provide { std.Unsafe, Api, Http } {
+        let j = JOBS + r32(ask).to_u64() * JOB_SIZE
+        let got = ask_web(get_text(ask + 16), r32(ask + 8).to_u64(), if r32(ask + 4) != 0 { "Accept: application/json" } else { "" })
+        free(ask)
+        let n = got.1.len()
+        let data = if n > 0 { alloc(n) } else { 0 }
+        if data != 0 { let _ = Api.copy(data, addr_of(got.1.view_of()), n) }
+        keep(got)
+        Api.lock(JOBS_LOCK)
+        w32(j + J_CODE, got.0)
+        w64(j + J_DATA, data)
+        w64(j + J_SIZE, if data != 0 { n } else { 0 })
+        w32(j + J_STATE, 2)
+        Api.unlock(JOBS_LOCK)
+    }
+    0
+}
+/// Starts getting something. Returns 0 if that job is busy, or the address isn't one that is encrypted.
+@export("at_fetch")
+pub fn at_fetch(job: u32, address: [u8], json: u32, most: u32) -> u32 {
+    provide { std.Unsafe, Api, Files } {
+        ready()
+        let url = std.text.from_utf8_lossy(address)
+        if job >= MOST_JOBS || !url.starts_with("https://") || url.len() > 2000 { return 0 }
+        let j = JOBS + job.to_u64() * JOB_SIZE
+        Api.lock(JOBS_LOCK)
+        let is_free = r32(j + J_STATE) == 0
+        if is_free { w32(j + J_STATE, 1) }
+        Api.unlock(JOBS_LOCK)
+        if !is_free { return 0 }
+        let ask = alloc(2200)
+        w32(ask, job)
+        w32(ask + 4, json)
+        w32(ask + 8, most)
+        put_text(ask + 16, 2100, url)
+        let t = Api.create_thread(0, 0, Files.fetch_main().raw(), ask, 0, 0)
+        if t == 0 { free(ask); w32(j + J_STATE, 0); return 0 }
+        let _ = Api.close_handle(t)
+        1
+    }
+}
+/// 0: nothing is going on. 1: still at it. Otherwise 2 plus the answer's number, and then it waits to be taken.
+@export("at_fetched")
+pub fn at_fetched(job: u32) -> u32 {
+    provide { std.Unsafe, Api } {
+        ready()
+        if job >= MOST_JOBS { return 0 }
+        let j = JOBS + job.to_u64() * JOB_SIZE
+        Api.lock_shared(JOBS_LOCK)
+        let out = if r32(j + J_STATE) == 2 { 2 + r32(j + J_CODE) } else { r32(j + J_STATE) }
+        Api.unlock_shared(JOBS_LOCK)
+        out
+    }
+}
+/// How many bytes came.
+@export("at_fetched_size")
+pub fn at_fetched_size(job: u32) -> u64 { provide { std.Unsafe, Api } { ready(); if job < MOST_JOBS { r64(JOBS + job.to_u64() * JOB_SIZE + J_SIZE) } else { 0 } } }
+/// Takes what came, and makes room for the next thing.
+@export("at_take")
+pub fn at_take(job: u32, mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        ready()
+        if job >= MOST_JOBS { return 0 }
+        let j = JOBS + job.to_u64() * JOB_SIZE
+        Api.lock(JOBS_LOCK)
+        let done = r32(j + J_STATE) == 2
+        let data = r64(j + J_DATA)
+        let n = r64(j + J_SIZE)
+        if done { w64(j + J_DATA, 0); w64(j + J_SIZE, 0); w32(j + J_STATE, 0) }
+        Api.unlock(JOBS_LOCK)
+        if !done || data == 0 { return 0 }
+        let fits = std.num.min(n, out.len())
+        for i in 0..fits { out[i] = r8(data + i) }
+        free(data)
+        fits
+    }
+}
+
+// ---- the folder ----
+
+fn shelf_folder() -> str needs { std.Unsafe, Api } { data_file("library") }
+/// A name in the library's folder: one or two folders and a file, and nothing that means something else to Windows.
+pub fn is_shelf_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 400 || !(name.ends_with(".ovpn") || name.ends_with(".txt")) { return false }
+    let part = name.split("\\")
+    if part.len() > 3 { return false }
+    for p in part { if p.trim().is_empty() || p.starts_with(".") || p.ends_with(".") || p.ends_with(" ") { return false } }
+    for i in 0..name.len() { let c = name.byte(i); if c < 32 || c == ':' || c == '/' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return false } }
+    true
+}
+/// Makes a folder if it isn't there. False if it can't, or if it leads to another place.
+fn plain_folder(path: str) -> bool needs { std.Unsafe, Api } {
+    let _ = Api.create_folder(wide(path), 0)
+    let how = Api.attributes(wide(path))
+    how != 0xFFFFFFFF && how & 0x10 != 0 && how & 0x400 == 0
+}
+@export("at_shelf")
+pub fn at_shelf(mut out: [u8]) -> u64 { provide { std.Unsafe, Api } { hand_over(shelf_folder(), mut out) } }
+/// Keeps a file in the library. Returns 0 if that didn't work.
+@export("at_shelf_save")
+pub fn at_shelf_save(name: [u8], data: [u8]) -> u32 {
+    provide { std.Unsafe, Api } {
+        let file = std.text.from_utf8_lossy(name)
+        if !is_shelf_name(file) { return 0 }
+        let at = shelf_folder()
+        if !plain_folder(at) { return 0 }
+        let part = file.split("\\")
+        for i in 0..part.len() - 1 { at = "$at\\${part[i]}"; if !plain_folder(at) { return 0 } }
+        at = "$at\\${part[part.len() - 1]}"
+        if !write_all("$at.part", data) { let _ = delete("$at.part"); return 0 }
+        if Api.move_file(wide("$at.part"), wide(at), 1) == 0 { let _ = delete("$at.part"); return 0 }
+        1
+    }
+}
+@export("at_shelf_remove")
+pub fn at_shelf_remove(name: [u8]) -> u32 {
+    provide { std.Unsafe, Api } {
+        let file = std.text.from_utf8_lossy(name)
+        if is_shelf_name(file) && delete("${shelf_folder()}\\$file") { 1 } else { 0 }
+    }
+}
+/// What is in a folder: "d<tab>name" for each folder and "f<tab>name" for each .ovpn file. `deep`: only the files,
+/// also those in its folders.
+@export("at_files")
+pub fn at_files(path: [u8], deep: u32, mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Files } {
+        let all: str = ""
+        let left: u64 = 5000
+        list_files(std.text.from_utf8_lossy(path), "", if deep != 0 { 2 } else { 0 }, deep == 0, mut left, mut all)
+        if all.len() > out.len() { let end = out.len(); while end > 0 && all.byte(end - 1) != '\n' { end -= 1 }; all = all[0..end].clone() }
+        hand_over(all, mut out)
+    }
+}
+fn list_files(at: str, before: str, levels: u64, folders: bool, mut left: u64, mut out: str) needs { std.Unsafe, Api, Files } {
+    let m = alloc(700)
+    defer free(m)
+    let find = Files.first(wide("$at\\*"), m)
+    if find == INVALID { return }
+    let inside: Vec<str> = []
+    loop {
+        let name = text_at(m + 44)
+        let how = r32(m)
+        if how & 0x10 != 0 {
+            if !name.starts_with(".") && how & 0x406 == 0 { // none that is hidden, or leads elsewhere
+                if folders && left > 0 { left -= 1; out.push("d\t$name\n") }
+                if levels > 0 { inside.push(name.clone()) }
+            }
+        } else if std.text.lower(name).ends_with(".ovpn") && left > 0 { left -= 1; out.push("f\t$before$name\n") }
+        if Files.next(find, m) == 0 { break }
+    }
+    let _ = Files.end(find)
+    for name in inside { list_files("$at\\$name", "$before$name\\", levels - 1, false, mut left, mut out) }
+}

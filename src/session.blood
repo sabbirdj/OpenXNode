@@ -41,6 +41,9 @@ pub shareable extern service Net {
     fn best_route(luid: u64, index: u32, from: u64, to: u64, options: u32, row: u64, best: u64) -> u32 = "GetBestRoute2"
     fn new_route(row: u64) = "InitializeIpForwardEntry"
     fn add_route(row: u64) -> u32 = "CreateIpForwardEntry2"
+    fn adapters(family: u32, flags: u32, zero: u64, at: u64, mut size: u32) -> u32 = "GetAdaptersAddresses"
+    fn adapter(row: u64) -> u32 = "GetIfEntry2"
+    fn ask_hardware(to: u32, from: u32, out: u64, mut len: u32) -> u32 = "SendARP"
 }
 pub shareable extern service Run {
     fn pipe(mut r: u64, mut w: u64, security: u64, size: u32) -> i32 = "CreatePipe"
@@ -343,11 +346,11 @@ pub fn session_log_main(slot: u64) -> u32 {
     0
 }
 
-/// How many other VPNs this one goes through.
+/// How many other VPNs this one goes through. A network that it was given adds nothing to its packets.
 fn Vpn.around(v: Vpn) -> u32 needs { std.Unsafe } {
     let n: u32 = 0
     let at = way_out(v.slot)
-    while at >= 0 && at != NOWHERE && n < 16 { n += 1; at = way_out(at.to_u64()) }
+    while at >= 0 && at != NOWHERE && n < 16 { if !is_net(at) { n += 1 }; at = way_out(at.to_u64()) }
     n
 }
 /// Waits until the VPN that this one goes through is up. False if it can't be, or if there is no need any more.
@@ -358,8 +361,8 @@ fn Vpn.wait_for_way_out(mut v: Vpn) -> bool needs { std.Unsafe, Api } {
         if before == NO_VPN { return true }
         if before != NOWHERE { if r32(vpn(before) + V_ADDRESS) != 0 { return true } }
         let state = if before == NOWHERE { ST_OFF } else { r32(session(before.to_u64()) + S_STATE) }
-        if state == ST_OFF || state == ST_ERROR { v.problem = "The VPN before this one didn't connect."; return false }
-        say(v.slot, ST_CONNECTING, "Waiting for the VPN before it")
+        if state == ST_OFF || state == ST_ERROR { v.problem = if is_net(before) { "Its network can't be used." } else { "The VPN before this one didn't connect." }; return false }
+        say(v.slot, ST_CONNECTING, if is_net(before) { "Waiting for its network" } else { "Waiting for the VPN before it" })
         let _ = stopping(v.slot, 200)
     }
 }
@@ -699,6 +702,7 @@ fn Vpn.attempt(mut v: Vpn, mut joined: bool) needs { std.Unsafe, Api, Net, Run, 
 @c_fn("session_main")
 pub fn session_main(slot: u64) -> u32 {
     provide { std.Unsafe } { provide { Api, Net, Run, Log, Divert, Setup } {
+        if is_net(slot.to_i32()) { use_networks(slot); return 0 }
         let joined = false
         let v = take_profile(slot)
         let lost = false // it was connected once
