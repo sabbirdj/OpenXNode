@@ -56,11 +56,18 @@ function Get-Arrived($status = 'server.status') { $l = Find-Lines $status '^clie
 # The server counts once a second, and lists a connection that has ended for a while longer. The newest one counts.
 # This waits until the number nearly stands still: with the whole PC on the VPN, Windows itself always sends a little.
 function Get-Settled($status = 'server.status') { $was = -1; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 1300; $now = Get-Arrived $status; if ($was -ge 0 -and $now - $was -lt 3KB) { break }; $was = $now }; $now }
+# The adapter of the normal connection. GitHub's machines can have two for the same network, and only one has the address.
+function Get-Main {
+    for ($i = 0; $i -lt 20; $i++) {
+        foreach ($a in Get-NetAdapter -Physical -ErrorAction Ignore | Where-Object Status -eq 'Up') { if (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Ignore) { return $a } }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'There is no adapter with an address.'
+}
 # What left over the normal connection to the test's addresses, or to `$pattern`: Windows' own packet counter, on the main adapter only.
-function Get-Leaked($pattern = '> 203\.0\.113\.', $adapter = (Get-NetAdapter -Physical -ErrorAction Ignore | Where-Object Status -eq 'Up' | Select-Object -First 1)) {
+function Get-Leaked($pattern = '> 203\.0\.113\.', $adapter = (Get-Main)) {
     pktmon stop 2>&1 | Out-Null
     pktmon etl2txt watch.etl --out watch.txt 2>&1 | Out-Null
-    if (-not $adapter) { throw 'There is no adapter to watch.' }
     # Each packet has a line of its own that begins with "[", and then what is in it.
     @((Get-Content watch.txt -Raw) -split '(?m)^(?=\[)' | Where-Object { $_ -match $pattern -and $_ -match $adapter.MacAddress }).Count
 }
@@ -343,7 +350,7 @@ try {
     Assert "nothing gets out when OpenVPN crashes ($leaked packets)" ($leaked -eq 0)
     Assert 'and that is noticed' ((Get-Status) -match 'VPN lost: other, other-pc through test')
     # And from a network without a VPN to a VPN. That group has nothing else, so connecting the second one ends it.
-    $name = (Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1).Name
+    $name = (Get-Main).Name
     Open-Canvas '3 6' (@('node=1 net 0 0', "path=$name", 'node=2 apps 306 0') + $group + @('node=3 connect 612 0', 'node=4 profile 0 200', "path=$dir\second.ovpn") + $more)
     Assert 'the same with a group that has no VPN' (Wait-For 90 { (Get-Status) -match 'Connected: other through second' })
     $first, $last, $leaked = Send-From .\other.exe
@@ -416,7 +423,7 @@ try {
     Copy-Item "$env:SystemRoot\System32\curl.exe" asks.exe
     Copy-Item asks.exe asks-too.exe
     $dns = 'path=203.0.113.53,203.0.113.54'
-    $main = Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1
+    $main = Get-Main
     # Has a program look a new name up. Gives how often the first server was asked for it, the second, and any other.
     function Get-Asked($program, $name, $adapter = $main, $seconds = 2) {
         ipconfig /flushdns | Out-Null
