@@ -8,7 +8,9 @@ Different apps can use different VPNs at the same time, and a VPN can go through
 Several VPNs can take turns, so that your IP address keeps changing, and apps can have a DNS server of their own.<br>
 It can also join Wi-Fi, Ethernet and a phone's network, for speed or as a backup for each other.
 
-**[Download for Windows](https://github.com/sabbirdj/OpenXNode/releases/latest)** · [xeroxviper.tech](https://xeroxviper.tech/apps/openxnode)
+**Fully written in [Blood](https://github.com/anomalyco/blood)**: the app, its command line tool and the installer.
+
+**[Download for Windows](https://github.com/sabbirdj/OpenXNode/releases/latest)** · [What's new](https://github.com/sabbirdj/OpenXNode/releases) · [GitHub](https://github.com/sabbirdj/OpenXNode) · [xeroxviper.tech](https://xeroxviper.tech/apps/openxnode)
 
 </div>
 
@@ -18,8 +20,8 @@ Its window is a canvas of nodes joined by wires: a VPN profile goes into a group
 
 | | |
 |---|---|
-| ![A wire being dragged from the Tokyo profile to the Games apps.](docs/images/wires.png) | ![One VPN lost its connection: its wires are broken and its apps wait. The other one carries on.](docs/images/lost.png) |
-| ![Two profiles wired into a multi-hop node: Amsterdam first, and then Tokyo, which is what sites see.](docs/images/multihop.png) | ![The settings: kill switch, start with Windows, keep running in the tray, reconnect, notifications, animations and automatic updates.](docs/images/settings.png) |
+| ![A wire being dragged from the Tokyo profile to the Games apps.](docs/images/wires.png) | ![Three rows as groups: Work and Downloads are folded into cards with their apps' icons and a switch, and Games is open.](docs/images/groups.png) |
+| ![One VPN lost its connection: its wires are broken and its apps wait. The other one carries on.](docs/images/lost.png) | ![Two profiles wired into a multi-hop node: Amsterdam first, and then Tokyo, which is what sites see.](docs/images/multihop.png) |
 | ![Ethernet, Wi-Fi and a phone's network wired into a Combine node, which Steam and Firefox use.](docs/images/combine.png) | ![The profile library: a folder on GitHub, with a check mark at each profile that is saved, and one of them being dragged onto the canvas.](docs/images/library.png) |
 
 ## Install it
@@ -260,6 +262,8 @@ A Whole PC node sends everything through its VPN, as an ordinary VPN program doe
 
 Open them with the sliders button at the bottom right, Ctrl+comma, or the tray icon.
 
+![The settings: kill switch, start with Windows, keep running in the tray, notifications, animations and automatic updates.](docs/images/settings.png)
+
 | Setting | What it does | At first |
 |---|---|---|
 | Kill switch | Keeps apps offline if their VPN can't connect or OpenXNode crashes ([more](#kill-switch)) | on |
@@ -329,6 +333,8 @@ You need Windows 10 or 11, PowerShell 7, Node.js 22.15 or newer, and Visual Stud
 ### Making a release
 
 On GitHub, open Actions, choose **Build and release**, press **Run workflow**, and type the new version (or leave it empty for the next one). GitHub then builds and tests it, installs and removes it on a clean PC, saves the new number in `package.blood`, and publishes the release. Installed copies pick it up by themselves. If any step fails, nothing is published.
+
+The release page's "What's new" is made from the commit messages since the release before, by `setup/release-notes.ps1`. So write them for the people who use the app: lines that begin with `- ` become a list, and a line above them that ends with `:` its heading. Commits that only change tests, the README or the build are left out. To write the notes of a version yourself, put them in `docs/notes/<version>.md` before the release.
 
 It works the same way on a site that only has Linux, such as gitx. There it can't be tried out, so test it on Windows first.
 

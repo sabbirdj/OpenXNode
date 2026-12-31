@@ -104,7 +104,12 @@ jobs:
 
       - name: Publish the release
         run: |
-          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt --target (git rev-parse HEAD) --title "OpenXNode $env:VERSION" --generate-notes --latest
+          ./setup/release-notes.ps1 -Version $env:VERSION > notes.md # "What's new", from the commit messages
+          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt --target (git rev-parse HEAD) --title "OpenXNode $env:VERSION" --notes-file notes.md --latest
+
+      - name: Write the notes of earlier releases that have none
+        continue-on-error: true # the release is out already
+        run: ./setup/release-notes.ps1 -Fill
 
   linux:
     if: github.server_url != 'https://github.com'
@@ -175,4 +180,5 @@ jobs:
 
       - name: Publish the release
         run: |
-          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt --target (git rev-parse HEAD) --title "OpenXNode $env:VERSION" --generate-notes
+          ./setup/release-notes.ps1 -Version $env:VERSION > notes.md # "What's new", from the commit messages
+          gh release create "v$env:VERSION" out/OpenXNode-Setup.exe out/latest.txt --target (git rev-parse HEAD) --title "OpenXNode $env:VERSION" --notes-file notes.md
