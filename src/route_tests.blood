@@ -78,6 +78,15 @@ fn open_relay_here() -> bool needs { std.Unsafe, Api, Net } {
     w32(RELAY_PORT, door.1.to_u32())
     no_waiting(door.0) && open_door()
 }
+/// The number of the adapter that has 127.0.0.1: nearly always 1, but not everywhere.
+fn inner_adapter() -> u32 needs { std.Unsafe, Api, Net } {
+    let m = alloc(300)
+    w16(m, 2)
+    w32(m + 4, HERE)
+    let n = if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) == 0 { r32(m + 72) } else { 0 }
+    free(m)
+    n
+}
 /// A socket at a free port of ::1, which is this PC itself over IPv6. Windows' lists have it with its owner like any other, and
 /// `tcp_owner` and `tcp_listener` find it there by its port.
 fn at_inner_port() -> (u64, u16) needs { std.Unsafe, Api, Net } {
@@ -370,7 +379,7 @@ test "a connection goes through the relay whole, in both directions, and ends wi
         assert open_relay_here()
         let v = vpn(1)
         w32(v + V_ADDRESS, HERE)
-        w32(v + V_INDEX, 1)
+        w32(v + V_INDEX, inner_adapter())
         w32(ROUTE_RUNNING, 1)
         let relay = Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0)
         let server = at_free_port(HERE, 1)
@@ -467,10 +476,12 @@ test "a connection goes through the relay whole, in both directions, and ends wi
         assert readable(quiet, 5000) && Net.recv(quiet, m, 10, 0) == 0
         Api.sleep(1500) // the relay looks once a second
         assert r64(CONN_COUNT) == 1
-        w64(r64(CONNS) + C_HEARD, 1)
-        wake()
-        for _ in 0..50u64 { if r64(CONN_COUNT) == 0 { break }; Api.sleep(100) }
-        assert r64(CONN_COUNT) == 0
+        if Api.tick() > HALF_OPEN + 10000 { // or this PC has only just started, and nothing can be that long ago
+            w64(r64(CONNS) + C_HEARD, 1)
+            wake()
+            for _ in 0..50u64 { if r64(CONN_COUNT) == 0 { break }; Api.sleep(100) }
+            assert r64(CONN_COUNT) == 0
+        }
         let _ = Net.close(quiet)
         let _ = Net.close(app3.0)
 
@@ -843,7 +854,7 @@ test "Windows' own lookups go with the whole PC's VPN, even if nobody can tell w
         for i in 0..q.len() { w8(p + 28 + i, q[i]) }
         assert on_packet(p, 28 + q.len(), a) == PASS // it is down, and OpenVPN has to find its server
         w32(vpn(2) + V_ADDRESS, HERE)
-        w32(vpn(2) + V_INDEX, 1)
+        w32(vpn(2) + V_INDEX, inner_adapter())
         w32(vpn(2) + V_DNS, HERE)
         assert on_packet(p, 28 + q.len(), a) == DROP
         let one = r64(ASSOCS)
@@ -859,7 +870,7 @@ test "this program knows its own sockets on the VPNs' adapters by their ports" {
     provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
         fresh()
         w32(vpn(1) + V_ADDRESS, HERE) // stands in for the first VPN of a multi-hop. The last one has the whole PC, and is down.
-        w32(vpn(1) + V_INDEX, 1)
+        w32(vpn(1) + V_INDEX, inner_adapter())
         vpn_apps(2, "*")
         assert whole_starts(2)
         let p = alloc(300)
@@ -1122,13 +1133,13 @@ test "a packet with the address of a VPN that is down goes nowhere" {
         route_set_vpn(5, 0x0300080A, 7) // this VPN is up again, with another address
         assert !is_gone_address(0x0200080A, 0)
         route_set_vpn(5, 0, 0)
-        // Another adapter really has the address now: here 127.0.0.1, which every Windows has on its adapter 1.
+        // Another adapter really has the address now: here 127.0.0.1.
         let own: u32 = 0x0100007F
         route_set_vpn(5, own, 7)
         route_set_vpn(5, 0, 0)
-        assert !is_gone_address(own, 1) && is_gone_address(own, 7)
+        assert !is_gone_address(own, inner_adapter()) && is_gone_address(own, 9999)
         w32(TIES + 20, 2) // but while our own adapter is still being taken away, nothing goes
-        assert is_gone_address(own, 1)
+        assert is_gone_address(own, inner_adapter())
         w32(TIES + 20, 0)
         w32(GONE_ADDRESSES + 20, 0)
         free(p)

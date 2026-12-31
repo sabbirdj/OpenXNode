@@ -72,8 +72,8 @@ test "nothing is tried again for an app that has hung up" {
     provide { std.Unsafe } { provide { Api, Net, Fake } {
         fresh()
         w32(vpn(3) + V_KIND, OF_VPNS | TURNS)
-        let _ = route_set_line(3, 0, HERE, 1, 0)
-        let _ = route_set_line(3, 1, 0x0200007F, 1, 0)
+        let _ = route_set_line(3, 0, HERE, inner_adapter(), 0)
+        let _ = route_set_line(3, 1, 0x0200007F, inner_adapter(), 0)
         route_lines_set(3)
         let c = alloc(C_DATA + 2 * BUF)
         w64(c, INVALID)

@@ -90,13 +90,25 @@ test "a VPN may not put a large part of the internet on its adapter" {
     for bad in [("1.0.0.1", 1u8), ("10.8.0.2", 7), ("172.16.0.2", 11), ("192.168.1.2", 15), ("25.1.0.2", 15), ("10.8.0.2", 0)] { assert too_wide(parse_ip(bad.0), bad.1) }
 }
 test "only a pipe that belongs to administrators is taken for the app's" {
-    provide { std.Unsafe, Api, Pipe, Opener } {
-        let name = wide("\\\\.\\pipe\\OpenXNode.test.${Api.my_pid()}")
-        let door = Pipe.create(name, 3, 14, 1, 8192, 8192, 0, 0)
-        let p = Api.create_file(name, 0x12019B, 0, 0, 3, 0, 0)
-        assert door != INVALID && p != INVALID && !of_administrators(p)
-        let _ = Api.close_handle(p)
-        let _ = Api.close_handle(door)
+    provide { std.Unsafe, Api, Pipe, Opener, Task } {
+        let m = alloc(24)
+        // One of the user's own, and one of the administrators', which only they can make. Whatever an administrator makes is
+        // the group's unless it says something else, so it says so here: this has to hold in both cases.
+        for it in [(user_sid(), false), ("BA", true)] {
+            let access: u64 = 0
+            assert Pipe.rights(wide("O:${it.0}D:(A;;GA;;;WD)"), 1, mut access, 0) != 0
+            w32(m, 24)
+            w64(m + 8, access)
+            let name = wide("\\\\.\\pipe\\OpenXNode.test.${Api.my_pid()}.${it.1}")
+            let door = Pipe.create(name, 3, 14, 1, 8192, 8192, 0, m)
+            let _ = Task.local_free(access)
+            if it.1 && !is_administrator() { assert door == INVALID; continue }
+            let p = Api.create_file(name, 0x12019B, 0, 0, 3, 0, 0)
+            assert door != INVALID && p != INVALID && of_administrators(p) == it.1
+            let _ = Api.close_handle(p)
+            let _ = Api.close_handle(door)
+        }
+        free(m)
     }
 }
 test "a file's size is known, also while another program has it open" {
@@ -166,7 +178,7 @@ test "OpenVPN starts on hold, hears one thing at a time, and is let go last" {
         // Once it connects, silence is nothing unusual.
         v.stuck = false
         assert v.on_line(here.0, ">STATE:1,WAIT,,,,,,") && v.begun
-        v.heard = now - 60000
+        v.heard = 0 // as long ago as can be
         v.on_silence(here.0)
         assert !v.stuck && heard_by(there.0) == ""
         // If the greeting is lost, it goes on without it.

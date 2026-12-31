@@ -228,7 +228,7 @@ test "a server that can't be reached over one network is tried over the other" {
         // Two addresses of this PC stand in for the networks. The first one's adapter doesn't exist.
         w32(vpn(1) + V_KIND, SPEED)
         let _ = route_set_line(1, 0, HERE, 9999, 0)
-        let _ = route_set_line(1, 1, 0x0200007F, 1, 0)
+        let _ = route_set_line(1, 1, 0x0200007F, inner_adapter(), 0)
         route_lines_set(1)
         w32(ROUTE_RUNNING, 1)
         let relay = Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0)

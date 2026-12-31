@@ -79,7 +79,7 @@ test "a lookup goes to the app's DNS server, with a VPN and without one" {
         assert whole_starts(2) && set_rules("9.9.9.9\t*\n")
         assert on_packet(p, n, a) == PASS // it is down, and OpenVPN has to find its server
         w32(vpn(2) + V_ADDRESS, HERE)
-        w32(vpn(2) + V_INDEX, 1)
+        w32(vpn(2) + V_INDEX, inner_adapter())
         assert on_packet(p, n, a) == DROP
         let two = r64(ASSOCS)
         assert two != 0 && r32(two + A_SLOT) == 2 && r32(two + A_SERVER) == 0x09090909 && r32(two + A_RULE) == 1
