@@ -43,9 +43,9 @@ test "a rule is written the way Windows reads it" {
         assert r32(m + 224) == 0x101 && r8(first) == 0xFE && r8(first + 1) == 0x80 && r8(first + 16) == 10
         new_rule(m, false, 10, true)
         if_near(m, false)
-        assert r32(m + 112) == 6 && r32(m + 200 + 5 * 40) == 0xB235AE9A
+        assert r32(m + 112) == 7 && r32(m + 200 + 6 * 40) == 0xB235AE9A
         assert r32(r64(m + 232)) == 0x0A000000 && r32(r64(m + 232) + 4) == 0xFF000000
-        assert m + 640 >= m + 200 + 6 * 40 && r64(m + 232 + 5 * 40) + 8 <= m + 1024
+        assert m + 640 >= m + 200 + 7 * 40 && r64(m + 232 + 6 * 40) + 8 <= m + 1024
         assert rule_key(3).a == rule_key(0).a + 3
         free(m)
     }
@@ -105,5 +105,27 @@ test "a VPN waits for the one that it goes through" {
         let _ = Run.reset_event(r64(session(8) + S_STOP))
         assert v.wait_for_way_out() && v.around() == 0
         for slot in [7u64, 8] { let _ = Api.close_handle(r64(session(slot) + S_STOP)); w64(session(slot) + S_ID, 0); w64(session(slot) + S_STOP, 0); w32(session(slot) + S_STATE, 0) }
+    }
+}
+
+test "there are rules for as many programs as there can be" {
+    provide { std.Unsafe, Api } {
+        ready()
+        w32(G_ON, 1)
+        for s in 0..MAX_VPNS { let apps: str = ""; for i in 0..MAX_APPS { apps.push("C:\\$s-$i.exe\n") }; if s == 0 { apps.push("*\n"); for i in 0..MAX_APPS { apps.push("C:\\out-$i.exe\n") } }; vpn_apps(s, apps) }
+        for i in 0..MOST_HELPERS { let p = wide("C:\\helper-$i.exe"); note_helper(3, addr_of16(p.view_of())); keep(p) }
+        assert r32(G_FULL) == 0
+        let lines = wanted_rules().split("\n")
+        assert lines.len() == 1 + (MAX_VPNS + 1) * MAX_APPS + MOST_HELPERS + 1 && lines[0] == "*" // and an empty one at the end
+        assert MOST_RULES.to_u64() == 10 + 2 * (lines.len() - 2) && MOST_RULES < 0x10000 // from there on are those of tie_address
+        // One more than there is room for is said, until there is room again.
+        let more = wide("C:\\one more.exe")
+        note_helper(3, addr_of16(more.view_of()))
+        assert r32(G_FULL) == 1
+        note_helper(3, addr_of16(more.view_of()))
+        for s in 0..MAX_VPNS { vpn_apps(s, "") }
+        assert r32(G_FULL) == 0 && wanted_rules() == ""
+        w32(G_ON, 0)
+        keep(more)
     }
 }

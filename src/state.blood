@@ -3,12 +3,12 @@ namespace openxnode
 
 /// Everything that can be pointed at.
 @derive(Eq, Copy)
-enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), How(u64), AddApp(u64), RemoveApp(u64, u64), HopUp(u64, u64), Unhop(u64, u64), Go(u64), Again(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update, Library, Shelf(Spot) }
+enum Act { Body(u64), More(u64), Rename(u64), Choose(u64), How(u64), AddApp(u64), RemoveApp(u64, u64), HopUp(u64, u64), Unhop(u64, u64), Go(u64), Again(u64), Auto(u64), Retry(u64), Wifi(u64), Item(u64), Add, Tidy, Fit, Settings, CloseSettings, Set(u64), Update, Library, Shelf(Spot), Files, VaultGo, VaultField, VaultClose, Group(u64), GroupPower(u64), GroupMore(u64), GroupName(u64), FoldAll }
 @derive(Copy) struct Hit { x: f32, y: f32, w: f32, h: f32, act: Act }
 
 /// What a menu item does.
 @derive(Eq)
-enum Pick { NewNode(graph.Kind), NewRow, NewWhole, Whole, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, CopyAll, UnplugAll, DeleteAll, App(str), Shortcut(str), Browse, Network(str, str), Use(graph.Mode), NewCombine, Library, From(u64), NewLink, LookAgain, GetAgain, ForgetLink, RemoveFile(u64), Cut(graph.Wire), Tidy, Fit, Undo }
+enum Pick { Caption, MoreNodes, NewNode(graph.Kind), NewRow, NewWhole, NewWholeRow, NewPool, PoolAll, WifiOn, WifiList, Wifi(str, str, u32), WifiPage(u32), SaveNow, SaveCanvas, OpenCanvas, Earlier(str), Whole, Rename, Duplicate, Unplug, Delete, AskRow, DeleteRow, CopyAll, UnplugAll, DeleteAll, App(str), Shortcut(str), Browse, Network(str, str), NewDns, Server(str, str), TypeServer, Use(graph.Mode), NewCombine, Library, From(u64), NewLink, LookAgain, GetAgain, ForgetLink, RemoveFile(u64), Cut(graph.Wire), Undo, FoldGroup, Ungroup, GroupThese, LeaveGroup, FoldAll }
 struct Item { label: str, icon: str = "", hint: str = "", pick: Pick }
 struct Menu {
     x: f32
@@ -16,6 +16,10 @@ struct Menu {
     items: Vec<Item>
     /// The node it is about, or 0, and the place on the canvas it was opened at.
     node: u64
+    /// The group that it is about, or 0.
+    group: u64 = 0
+    /// It was opened from the bar, so its place on the canvas means nothing.
+    bar: bool = false
     at_x: f32
     at_y: f32
     scroll: f32 = 0.0
@@ -25,20 +29,23 @@ struct Menu {
     /// The most rows that the window has room for.
     most: f32 = 12.0
 }
-const MENU_W: f32 = 250.0
+const MENU_W: f32 = 260.0
 const MENU_ROW: f32 = 32.0
+/// A title over a few items. The first one needs no room above it.
+const MENU_CAPTION: f32 = 27.0
 
 /// The Settings panel, while it is on screen.
 @derive(Copy) struct Panel { shown: f32 = 0.0, scroll: f32 = 0.0, closing: bool = false }
-const ROWS: u64 = 7
+const ROWS: u64 = 6
 const ROW_H: f32 = 52.0
 const PANEL_HEAD: f32 = 52.0
 const PANEL_FOOT: f32 = 62.0
 
 @derive(Copy) struct Rgb { r: f32, g: f32, b: f32 }
 
-/// Where a node is drawn. It eases towards where the node really is.
-struct Look { id: u64, x: f32, y: f32, alpha: f32 = 0.0, edge: Rgb }
+/// Where a node is drawn, and how fast that moves. It eases towards where the node really is. `veil`: how much of it a folded
+/// group hides, from 0 to 1.
+struct Look { id: u64, x: f32, y: f32, vx: f32 = 0.0, vy: f32 = 0.0, alpha: f32 = 0.0, veil: f32 = 0.0, edge: Rgb }
 /// A deleted node, fading.
 struct Ghost { id: u64, x: f32, y: f32, alpha: f32 }
 struct Glow { act: Act, v: f32 }
@@ -60,8 +67,10 @@ struct Held {
     rope: rope.Rope
     dragged: f32 = 0.0
 }
+/// Where a menu is adding something: at the place on the canvas where it was opened, or anywhere, because it is the bar's.
+@derive(Copy) enum Adding { Nowhere, At(f32, f32), Bar }
 /// `Box`: a rectangle that selects what it touches. `Take`: a profile from the library.
-enum Drag { None, Pan, Node(u64), Wire, Box, Take(u64) }
+enum Drag { None, Pan, Node(u64), Group(u64), Wire, Box, Take(u64) }
 
 /// What the engine last said about a VPN.
 /// `since`: when it connected.
@@ -73,6 +82,8 @@ struct Live {
     bytes: u64 = 0
     speed: f32 = 0.0
     since: f64 = 0.0
+    /// Only for a node that rotates VPNs: each of them, by the number of its session.
+    vpns: Vec<NetLine> = []
     /// Only if it is networks and no VPN: each one.
     lines: Vec<NetLine> = []
 }
@@ -80,7 +91,16 @@ struct Live {
 /// `spare`: a backup that isn't needed now.
 struct NetLine { name: str, how: u32, rate: u64, spare: bool = false }
 /// A network of this PC, whether or not anything uses it here. `what`: "wifi", "cable", "phone" or "other".
-struct NetInfo { name: str, what: str, up: bool, speed: u64 }
+/// `off`: for Wi-Fi, 0 it is on, 1 it is off, 2 only a switch on the PC can turn it on.
+struct NetInfo { name: str, what: str, up: bool, speed: u64, off: u32 = 0 }
+/// A canvas file with a password, as they were before 3.1.2, that waits for it. `typed`: what was in the field when the user
+/// clicked elsewhere.
+struct Vault { path: str, data: Vec<u8> = [], typed: str = "", typing: bool = false, problem: str = "" }
+const VAULT_W: f32 = 420.0
+const VAULT_H: f32 = 232.0
+/// The list of Wi-Fi networks around, for a network node. After one of them was chosen: which one, by its name as hex, and
+/// whether its password is being typed or Windows is joining it. `wrong`: one whose saved password didn't work.
+struct Wifi { node: u64 = 0, adapter: str = "", looked: f64 = 0.0, scanned: f64 = 0.0, hex: str = "", name: str = "", typing: bool = false, joining: bool = false, wrong: str = "" }
 
 /// What the engine says about networks: a sentence, and then each of them.
 fn read_lines(text: str) -> (str, Vec<NetLine>) {
@@ -96,8 +116,34 @@ fn read_networks(text: str) -> Vec<NetInfo> {
     let out: Vec<NetInfo> = []
     for line in text.split("\n") {
         let f = line.split("\t")
-        if f.len() == 4 { out.push(NetInfo { name: f[0].clone(), what: f[1].clone(), up: f[2] == "1", speed: std.num.parse_u64(f[3]) ?? 0 }) }
+        if f.len() == 5 { out.push(NetInfo { name: f[0].clone(), what: f[1].clone(), up: f[2] == "1", speed: std.num.parse_u64(f[3]) ?? 0, off: (std.num.parse_u64(f[4]) ?? 0).to_u32() }) }
     }
+    out
+}
+/// The menu of Wi-Fi networks from what the engine says about them. Those that are in it already keep their places, so that
+/// none moves away from under the mouse.
+fn wifi_items(text: str, old: Vec<Item>) -> Vec<Item> {
+    let lines = text.split("\n")
+    if lines[0] == "off" { return [Item { label: "Wi-Fi is off", pick: .Caption }, Item { label: "Turn on Wi-Fi", pick: .WifiOn }] }
+    if lines[0] == "denied" {
+        return [Item { label: "Windows hides Wi-Fi names from apps", pick: .Caption }, Item { label: "Open Windows' own list", pick: .WifiPage(0) }, Item { label: "Let apps see them", hint: "Location", pick: .WifiPage(1) }]
+    }
+    if lines[0] != "ok" { return [Item { label: "No Wi-Fi on this PC right now", pick: .Caption }] }
+    let found: Vec<Item> = []
+    for line in lines {
+        let f = line.split("\t")
+        if f.len() != 5 || found.len() >= 40 { continue }
+        let hint = if !f[4].is_empty() { f[4].clone() } else if f[3] == "other" { "in Windows" } else { f[3].clone() }
+        found.push(Item { label: f[1].clone(), hint, pick: .Wifi(f[0].clone(), f[3].clone(), (std.num.parse_u64(f[2]) ?? 0).to_u32()) })
+    }
+    let out: Vec<Item> = [Item { label: if found.is_empty() { "Looking for Wi-Fi..." } else { "Wi-Fi around you" }, pick: .Caption }]
+    for turn in 0..2u64 { for it in if turn == 0 { old } else { found } {
+        let .Wifi(hex, _, _) = it.pick else { continue }
+        let there = false
+        for o in out { if o.pick is .Wifi(h, _, _) { if h == hex { there = true } } }
+        if there { continue }
+        for f in found { if f.pick is .Wifi(h, _, _) { if h == hex { out.push(f.clone()) } } }
+    } }
     out
 }
 /// "Ethernet", "Ethernet and Wi-Fi", "A, B and C".
@@ -119,6 +165,11 @@ struct State {
     glows: Vec<Glow> = []
     cables: Vec<Cable> = []
     falling: Vec<Falling> = []
+    /// How large each open group was after the last change: its number, width and height.
+    frames: Vec<(u64, f32, f32)> = []
+    /// The groups on the canvas, and those that are fading out.
+    sheets: Vec<Sheet> = []
+    gone: Vec<Sheet> = []
     held: Option<Held> = .None
     menu: Option<Menu> = .None
     drag: Drag = .None
@@ -139,15 +190,28 @@ struct State {
     box_y: f32 = 0.0
     box_kept: Vec<u64> = []
     renaming: u64 = 0
+    renaming_group: u64 = 0
+    adding: Adding = .Nowhere
+    /// The DNS server whose address is being typed.
+    typing_at: u64 = 0
+    /// What the engine was last told about DNS servers.
+    dns_told: str = ""
     picking: u64 = 0
     note: str = ""
     undo: Vec<str> = []
     /// VPNs the engine was told to run, and what it says about them.
     runs: Vec<graph.Run> = []
     live: Vec<Live> = []
+    /// What should be running now, and what the user was last told about an app that is in two groups which are on.
+    want: Vec<graph.Session> = []
+    clash_told: str = ""
     /// This PC's networks, and when they were last looked at.
     nets: Vec<NetInfo> = []
     nets_at: f64 = -100.0
+    wifi: Wifi = Wifi {}
+    vault: Option<Vault> = .None
+    /// The nodes that were copied, as text.
+    clip: str = ""
     w: f32 = 980.0
     h: f32 = 620.0
     /// The canvas on the screen, and where it is easing to.
@@ -157,6 +221,10 @@ struct State {
     to_x: f32 = 0.0
     to_y: f32 = 0.0
     to_z: f32 = 1.0
+    /// How fast it moves there.
+    vx: f32 = 0.0
+    vy: f32 = 0.0
+    vz: f32 = 0.0
     /// Keep everything in view until the user moves the canvas.
     fitting: bool = true
     motion: bool = true
@@ -164,7 +232,7 @@ struct State {
     panel: Option<Panel> = .None
     shelf: Shelf = Shelf {}
     /// How far each switch in the panel has slid.
-    knobs: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    knobs: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     /// "Start with Windows": 0 off, 1 on, 2 not possible for this copy.
     startup: u32 = 2
     version: str = ""
@@ -174,6 +242,7 @@ struct State {
     leave: u32 = 0
     /// Apps that shortcuts opened, and the Connect nodes that were switched on for them.
     guests: Vec<Guest> = []
+    wish: Option<Wish> = .None
     lent: Vec<u64> = []
     /// A shortcut started the app, and it quits when no shortcut needs it.
     once: bool = false
@@ -206,17 +275,28 @@ fn State.look(s: State, id: u64) -> Option<u64> {
     for i in 0..s.looks.len() { if s.looks[i].id == id { return .Some(i) } }
     .None
 }
-/// A plug on the canvas: a node's right side, or its left.
+/// A plug on the canvas: a node's right side, or its left. For a node in a folded group it is that of the card.
 fn State.plug(s: State, id: u64, out: bool) -> (f32, f32) {
-    if s.look(id) is .Some(i) { (s.looks[i].x + (if out { graph.W } else { 0.0 }), s.looks[i].y + graph.PLUG_Y) } else { (0.0, 0.0) }
+    let at = s.own_plug(id, out)
+    let veil = s.veil(id)
+    if veil <= 0.0 { return at }
+    let .Some(p) = s.sheet_of(id) else { return at }
+    (at.0 + (p.x + (if out { p.w } else { 0.0 }) - at.0) * veil, at.1 + (p.y + graph.GROUP_H / 2.0 - at.1) * veil)
+}
+/// The same without the card.
+fn State.own_plug(s: State, id: u64, out: bool) -> (f32, f32) {
+    let .Some(i) = s.look(id) else { return (0.0, 0.0) }
+    let at = s.shown_at(i)
+    (at.0 + (if out { graph.W } else { 0.0 }), at.1 + graph.PLUG_Y)
 }
 fn State.live_of(s: State, id: u64) -> Option<u64> {
     for i in 0..s.live.len() { if s.live[i].id == id { return .Some(i) } }
     .None
 }
 fn State.engine_of(s: State, id: u64) -> u32 { if s.live_of(id) is .Some(i) { s.live[i].engine } else { OFF } }
-/// The most telling state among the VPNs that a group of apps goes through.
+/// The most telling state among the VPNs that a group of apps goes through. Of several that take turns, one is enough.
 fn State.apps_state(s: State, apps: u64) -> u32 {
+    if graph.kind_of(s.g, graph.before(s.g, apps)) == .Some(.Pool) { return s.engine_of(graph.session_of(s.g, apps)) }
     let best: u32 = OFF
     for id in graph.sessions_of(s.g, apps) { let e = s.engine_of(id); if rank(e) > rank(best) { best = e } }
     best
@@ -263,7 +343,21 @@ fn State.wire_state(s: State, w: graph.Wire) -> (u32, f32) {
         return (OFF, 0.0)
     }
     if graph.kind_of(s.g, w.to) == .Some(.Profile) {
-        for l in s.live { if graph.profile_of(l.id) == w.from { if rank(l.engine) > rank(best) { best = l.engine }; speed += l.speed } }
+        for l in s.live {
+            if graph.profile_of(l.id) != w.from { continue }
+            let used = false // by this profile's VPN, and not only by apps without one
+            for r in s.runs { if r.via == l.id && graph.profile_of(r.id) == w.to { used = true } }
+            if used { if rank(l.engine) > rank(best) { best = l.engine }; speed += l.speed }
+        }
+        return (best, speed)
+    }
+    if graph.kind_of(s.g, w.from) == .Some(.Dns) { return (if s.apps_state(w.to) == ON { ON } else { OFF }, 0.0) }
+    if graph.kind_of(s.g, w.to) == .Some(.Pool) {
+        for l in s.live {
+            if graph.profile_of(l.id) != w.to || !is_active(l.engine) { continue }
+            best = s.profile_state(w.from)
+            for one in l.vpns { if graph.profile_of(std.num.parse_u64(one.name) ?? 0) == w.from { speed += one.rate.to_f32() } }
+        }
         return (best, speed)
     }
     let to_hop = graph.kind_of(s.g, w.to) == .Some(.Hop)
@@ -282,11 +376,44 @@ fn State.wire_state(s: State, w: graph.Wire) -> (u32, f32) {
     }
     (best, speed)
 }
+/// What switches itself on when OpenXNode opens: the Connect nodes with a check mark. After a crash or an update it is what was
+/// on before instead, and for a desktop shortcut it is nothing.
+fn State.switch_on_first(mut s: State) {
+    if s.opts.resume || s.left {
+        for id in s.opts.on { if graph.kind_of(s.g, id) == .Some(.Connect) { graph.switch_on(mut s.g, id) } }
+        return
+    }
+    if s.once { return }
+    for n in s.g.nodes.clone() { if n.kind == .Connect && n.auto { graph.switch_on(mut s.g, n.id) } }
+}
 /// The most telling state among a Connect node's VPNs.
 fn State.connect_state(s: State, id: u64) -> u32 {
     let best: u32 = OFF
-    for l in s.live { if graph.connect_of(l.id) == id && rank(l.engine) > rank(best) { best = l.engine } }
+    for l in s.live { if graph.connect_of(l.id) == id && rank(l.engine) > rank(best) && !graph.is_pooled(s.g, l.id) { best = l.engine } }
     best
+}
+fn State.group_name(s: State, id: u64) -> str { if graph.index_of(s.g, id) is .Some(i) { graph.title(s.g.nodes[i]) } else { "another group" } }
+/// Whether this session is a node that rotates VPNs, and none itself.
+fn State.is_pool(s: State, id: u64) -> bool { graph.kind_of(s.g, graph.profile_of(id)) == .Some(.Pool) }
+/// Which VPN of such a node has failed while others go on, and why. Or nothing.
+fn State.pool_trouble(s: State, connect: u64) -> str {
+    for l in s.live {
+        if !has_failed(l.engine) || (connect != 0 && graph.connect_of(l.id) != connect) || !graph.is_pooled(s.g, l.id) { continue }
+        let name = if graph.index_of(s.g, graph.profile_of(l.id)) is .Some(k) { graph.title(s.g.nodes[k]) } else { "A VPN" }
+        return "$name isn't used: ${l.message.split(" Its apps stay")[0]}"
+    }
+    ""
+}
+/// Whether this session is no VPN and no network, and only gives its apps another DNS server.
+fn State.only_dns(s: State, id: u64) -> bool { graph.kind_of(s.g, graph.profile_of(id)) == .Some(.Dns) }
+fn State.dns_for_all(s: State) -> bool {
+    for r in s.runs { if r.path == graph.ONLY_DNS && graph.has_whole(r.apps) { return true } }
+    false
+}
+/// A DNS server is in use while a group that it is wired into is on.
+fn State.dns_state(s: State, id: u64) -> u32 {
+    for w in s.g.wires { if w.from == id && s.apps_state(w.to) == ON { return ON } }
+    OFF
 }
 fn State.hop_state(s: State, id: u64) -> u32 {
     let best: u32 = OFF
@@ -315,10 +442,11 @@ fn State.world(s: State, x: f32, y: f32) -> (f32, f32) { ((x - s.x) / s.z, (y - 
 
 // ---- selecting ----
 
-/// Selects one node, or none with 0.
+/// Selects one node, or none with 0. One in a folded group stands for all of the group, because nobody can see it.
 fn State.pick(mut s: State, id: u64) {
     s.selected = id
     s.chosen = if id == 0 { [] } else { [id] }
+    if graph.group_of(s.g, id) is .Some(k) { if s.g.groups[k].folded { s.chosen = s.g.groups[k].nodes.clone() } }
 }
 /// Adds a node to the selection, or takes it out.
 fn State.also(mut s: State, id: u64) {
@@ -350,7 +478,13 @@ fn State.start_box(mut s: State, x: f32, y: f32, adding: bool) {
 fn State.box_select(mut s: State) {
     let b = s.box_at()
     let all = s.box_kept.clone()
+    for k in 0..s.g.groups.len() {
+        let a = graph.spot(s.g, k)
+        if !s.g.groups[k].folded || a.x >= b.2 || a.x + a.w <= b.0 || a.y >= b.3 || a.y + a.h <= b.1 { continue }
+        for id in s.g.groups[k].nodes { if !all.contains(id) { all.push(id) } }
+    }
     for n in s.g.nodes {
+        if graph.is_hidden(s.g, n.id) { continue }
         if n.x < b.2 && n.x + graph.W > b.0 && n.y < b.3 && n.y + graph.height(s.g, n) > b.1 && !all.contains(n.id) { all.push(n.id) }
     }
     s.selected = if all.is_empty() { 0 } else { all[all.len() - 1] }
@@ -360,16 +494,18 @@ fn State.box_select(mut s: State) {
 // ---- the Settings panel ----
 
 /// Whether a setting can be changed. Starting with Windows and updating need the copy that Setup installed.
-fn State.can_set(s: State, i: u64) -> bool { s.startup != 2 || (i != 1 && i != 6) }
+fn State.can_set(s: State, i: u64) -> bool { s.startup != 2 || (i != 1 && i != 5) }
 /// Its place on the screen: x, y, width and height.
 fn State.panel_at(s: State) -> (f32, f32, f32, f32) {
     let w = std.f32.min(460.0, s.w - 24.0)
     let h = std.f32.min(PANEL_HEAD + ROWS.to_f32() * ROW_H + PANEL_FOOT, s.h - 24.0)
     (std.f32.round((s.w - w) / 2.0), std.f32.round((s.h - h) / 2.0), w, h)
 }
+/// Whether something lies over the canvas and takes every click.
+fn State.covered(s: State) -> bool { s.panel_open() || (if s.vault is .Some(_) { true } else { false }) }
 fn State.panel_open(s: State) -> bool { if s.panel is .Some(p) { !p.closing } else { false } }
 fn State.switched(s: State, i: u64) -> bool {
-    match i { 0 => s.opts.guard, 1 => s.startup == 1, 2 => s.opts.tray, 3 => s.opts.reconnect, 4 => s.opts.notify, 5 => s.opts.motion, _ => s.opts.update }
+    match i { 0 => s.opts.guard, 1 => s.startup == 1, 2 => s.opts.tray, 3 => s.opts.notify, 4 => s.opts.motion, _ => s.opts.update }
 }
 fn State.panel_step(mut s: State, quick: f32, dt: f32) -> bool {
     let .Some(p) = s.panel else { return false }
@@ -393,11 +529,11 @@ fn State.bounds(s: State) -> (f32, f32, f32, f32) {
     let t: f32 = 1_000_000.0
     let r: f32 = -1_000_000.0
     let b: f32 = -1_000_000.0
-    for n in s.g.nodes {
-        l = std.f32.min(l, n.x)
-        t = std.f32.min(t, n.y)
-        r = std.f32.max(r, n.x + graph.W)
-        b = std.f32.max(b, n.y + graph.height(s.g, n))
+    for a in graph.areas(s.g) {
+        l = std.f32.min(l, a.x)
+        t = std.f32.min(t, a.y)
+        r = std.f32.max(r, a.x + a.w)
+        b = std.f32.max(b, a.y + a.h)
     }
     (l, t, r, b)
 }
@@ -437,12 +573,18 @@ fn State.sync(mut s: State) {
     }
     let looks: Vec<Look> = []
     for l in s.looks {
-        if graph.index_of(s.g, l.id) is .Some(_) { looks.push(l.clone()) } else { s.ghosts.push(Ghost { id: l.id, x: l.x, y: l.y, alpha: l.alpha }) }
+        if graph.index_of(s.g, l.id) is .Some(_) { looks.push(l.clone()) } else { s.ghosts.push(Ghost { id: l.id, x: l.x, y: l.y, alpha: l.alpha * (1.0 - l.veil) }) }
     }
     s.looks = move looks
+    s.sync_sheets()
     let chosen: Vec<u64> = []
     for id in s.chosen { if graph.index_of(s.g, id) is .Some(_) { chosen.push(id) } }
     s.chosen = move chosen
+    for k in 0..s.g.groups.len() { // of a folded group, all is selected or nothing
+        if !s.g.groups[k].folded || s.group_is_chosen(k) { continue }
+        let mine = s.g.groups[k].nodes.clone()
+        s.chosen.retain { c => !mine.contains(c) }
+    }
     if !s.chosen.contains(s.selected) { s.selected = 0 }
     let cables: Vec<Cable> = []
     for c in s.cables {
@@ -452,8 +594,9 @@ fn State.sync(mut s: State) {
         let known = false
         for c in cables { if c.wire == w { known = true } }
         if known { continue }
-        let a = s.plug(w.from, true)
-        let b = s.plug(w.to, false)
+        let at = s.ends(w)
+        let a = at.0
+        let b = at.1
         let r = rope.new(a.0, a.1, b.0, b.1)
         if !s.motion { rope.settle(mut r, a.0, a.1, b.0, b.1) }
         cables.push(Cable { wire: w, rope: move r, color: rgb(WIRE) })
@@ -467,13 +610,24 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
     let quick = if s.motion { 1.0 - std.f32.exp(-16.0 * dt) } else { 1.0 }
     let calm = if s.motion { 1.0 - std.f32.exp(-8.0 * dt) } else { 1.0 }
 
-    if std.f32.abs(s.to_x - s.x) + std.f32.abs(s.to_y - s.y) > 0.3 || std.f32.abs(s.to_z - s.z) > 0.0008 {
-        s.x += (s.to_x - s.x) * quick
-        s.y += (s.to_y - s.y) * quick
-        s.z += (s.to_z - s.z) * quick
+    let folding = s.folding()
+    let pace = if folding { CALM } else { BRISK }
+    let down = if folding { CALM_DOWN } else { BRISK }
+    if s.drag is .Pan || !s.motion { s.vx = 0.0; s.vy = 0.0; s.vz = 0.0 } // the canvas is in the hand
+    let far = std.f32.abs(s.to_x - s.x) + std.f32.abs(s.to_y - s.y) > 0.3 || std.f32.abs(s.to_z - s.z) > 0.0008
+    if s.motion && (far || std.f32.abs(s.vx) + std.f32.abs(s.vy) > 4.0 || std.f32.abs(s.vz) > 0.01) {
+        let x = glide(s.x, s.vx, s.to_x, down, dt)
+        let y = glide(s.y, s.vy, s.to_y, down, dt)
+        let z = glide(s.z, s.vz, s.to_z, down, dt)
+        s.x = x.0
+        s.vx = x.1
+        s.y = y.0
+        s.vy = y.1
+        s.z = z.0
+        s.vz = z.1
         if s.drag is .Box { s.box_select() } // the canvas moves under the mouse
         busy = 2
-    } else { s.x = s.to_x; s.y = s.to_y; s.z = s.to_z }
+    } else { s.x = s.to_x; s.y = s.to_y; s.z = s.to_z; s.vx = 0.0; s.vy = 0.0; s.vz = 0.0 }
 
     for i in 0..s.looks.len() {
         let id = s.looks[i].id
@@ -481,18 +635,24 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
         let nx = s.g.nodes[k].x
         let ny = s.g.nodes[k].y
         let far = std.f32.abs(nx - s.looks[i].x) + std.f32.abs(ny - s.looks[i].y)
-        if far > 0.2 {
-            s.looks[i].x = s.looks[i].x + (nx - s.looks[i].x) * quick
-            s.looks[i].y = s.looks[i].y + (ny - s.looks[i].y) * quick
+        if s.motion && (far > 0.2 || std.f32.abs(s.looks[i].vx) + std.f32.abs(s.looks[i].vy) > 4.0) {
+            let x = glide(s.looks[i].x, s.looks[i].vx, nx, pace, dt)
+            let y = glide(s.looks[i].y, s.looks[i].vy, ny, down, dt)
+            s.looks[i].x = x.0
+            s.looks[i].vx = x.1
+            s.looks[i].y = y.0
+            s.looks[i].vy = y.1
             busy = 2
-        } else { s.looks[i].x = nx; s.looks[i].y = ny }
+        } else { s.looks[i].x = nx; s.looks[i].y = ny; s.looks[i].vx = 0.0; s.looks[i].vy = 0.0 }
         if s.looks[i].alpha < 1.0 { s.looks[i].alpha = std.f32.min(s.looks[i].alpha + (if s.motion { dt * 6.0 } else { 1.0 }), 1.0); busy = 2 }
-        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id), .Hop => s.hop_state(id), .Net => s.net_state(id), .Mix => s.profile_state(id) }
+        let engine = match s.g.nodes[k].kind { .Connect => s.connect_state(id), .Apps => s.apps_state(id), .Profile => s.profile_state(id), .Hop => s.hop_state(id), .Net => s.net_state(id), .Dns => s.dns_state(id), .Pool => s.hop_state(id), .Mix => s.profile_state(id) }
         if engine == ERROR && s.g.nodes[k].kind != .Connect { engine = OFF } // only the Connect node shows a failed try
         let plain = if engine == OFF { EDGE } else { mix(EDGE, state_color(engine), 0.55) }
         let want = rgb(if s.chosen.contains(id) { mix(plain, 0xFFFFFF, 0.5) } else { plain })
         if s.looks[i].edge.far(want) { s.looks[i].edge = toward(s.looks[i].edge, want, calm); busy = 2 } else { s.looks[i].edge = want }
     }
+
+    busy = std.num.max(busy, s.move_sheets(pace, down, calm, dt))
 
     for i in 0..s.ghosts.len() { s.ghosts[i].alpha = s.ghosts[i].alpha - (if s.motion { dt * 7.0 } else { 1.0 }); busy = 2 }
     s.ghosts.retain { g => g.alpha > 0.0 }
@@ -510,8 +670,9 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
 
     for i in 0..s.cables.len() {
         let w = s.cables[i].wire
-        let a = s.plug(w.from, true)
-        let b = s.plug(w.to, false)
+        let at = s.ends(w)
+        let a = at.0
+        let b = at.1
         let now = s.wire_state(w)
         let engine = now.0
         let speed = now.1
@@ -520,6 +681,10 @@ fn State.advance(mut s: State, dt: f32) -> u32 {
         let broken = engine == RECONNECTING || has_failed(engine)
         if broken != s.cables[i].rope.broken { s.cables[i].rope.broken = broken; rope.pluck(mut s.cables[i].rope, 3.0) }
         if s.motion {
+            if s.wire_alpha(w) < 0.1 { // out of sight: it begins straight once it shows, and drops into place
+                if s.end_moved(i, a, b) { let r = rope.new(a.0, a.1, b.0, b.1); r.broken = broken; s.cables[i].rope = move r }
+                continue
+            }
             if !rope.resting(s.cables[i].rope) || s.end_moved(i, a, b) {
                 rope.move_on(mut s.cables[i].rope, dt, a.0, a.1, b.0, b.1, true, true)
                 busy = 2

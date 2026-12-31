@@ -1,0 +1,32 @@
+namespace openxnode.win
+
+fn of_hex(s: str) -> Vec<u8> { try { std.enc.hex_decode_vec(s)? } catch { _ => [] } }
+
+test "Windows' fingerprints are the known ones" {
+    provide { Cng } {
+        assert sha256(std.bytes.of_str("abc").view_of()) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert sha256(std.bytes.of_str("").view_of()) == .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+}
+
+test "Windows encrypts as the standard says, and takes nothing back that was changed" {
+    // Test case 16 of the paper that describes GCM: with a head, and an end that fills no whole block.
+    let key = of_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce = of_hex("cafebabefacedbaddecaf888")
+    let head = of_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let plain = of_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let sealed = of_hex("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")
+    let out = Vec.filled<u8>(76, 0)
+    assert at_seal(key.view_of(), nonce.view_of(), head.view_of(), plain.view_of(), mut out) == 76 && out == sealed
+    let back = Vec.filled<u8>(60, 0)
+    assert at_unseal(key.view_of(), nonce.view_of(), head.view_of(), sealed.view_of(), mut back) == 60 && back == plain
+    for at in [0u64, 59, 60, 75] { let bad = sealed.clone(); bad[at] = bad[at] ^ 1; assert at_unseal(key.view_of(), nonce.view_of(), head.view_of(), bad.view_of(), mut back) == 0 }
+    let other = head.clone()
+    other[3] = 0
+    assert at_unseal(key.view_of(), nonce.view_of(), other.view_of(), sealed.view_of(), mut back) == 0
+    // What has the wrong size is refused, and nothing is written past the end.
+    let small = Vec.filled<u8>(59, 7)
+    assert at_unseal(key.view_of(), nonce.view_of(), head.view_of(), sealed.view_of(), mut small) == 0 && small == Vec.filled<u8>(59, 7)
+    assert at_seal(key.view_of(), nonce.view_of(), head.view_of(), plain.view_of(), mut back) == 0 && at_seal(key.view_of()[0..16], nonce.view_of(), head.view_of(), plain.view_of(), mut out) == 0
+    assert at_seal(key.view_of(), nonce.view_of()[0..8], head.view_of(), plain.view_of(), mut out) == 0 && at_unseal(key.view_of(), nonce.view_of(), head.view_of(), sealed.view_of()[0..16], mut back) == 0
+}

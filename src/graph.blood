@@ -6,40 +6,58 @@
 ///
 ///     Profile, Profile --> Hop --> Apps --> Connect
 ///
+/// Or into a Pool node, which runs all of them side by side and gives each connection, or each site, another one.
+///
+///     Profile, Profile --> Pool --> Apps --> Connect
+///
 /// Apps can also use networks of this PC without a VPN, one by itself or several through a Mix node. A profile can take
 /// them as its way out, too.
 ///
 ///     Net, Net --> Mix --> Apps --> Connect
 ///     Net --> Profile --> Apps --> Connect
 ///
-/// This file has the rules, the saved format and the sizes, with nothing that needs a window.
+/// A Dns node goes into a group of apps as well, beside whatever else does. Those apps then ask that server where sites are.
+/// With nothing else wired in, that is all that changes for them.
+///
+///     Profile, Dns --> Apps --> Connect
+///
+/// This file has the rules, the saved format and the sizes, with nothing that needs a window. Groups of nodes, which can be
+/// folded into one card, are in groups.blood.
 namespace openxnode.graph
 
-@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect, Hop, Net, Mix }
+@derive(Eq, Copy, Show) pub enum Kind { Profile, Apps, Connect, Hop, Net, Mix, Dns, Pool }
 /// How a Mix node uses its networks: the fastest way for each connection, each server always over the same one, or only
-/// the first that works.
-@derive(Eq, Copy, Show) pub enum Mode { Speed, Steady, Backup }
+/// the first that works. A Pool node gives each connection the next of its VPNs, or each server always the same one.
+@derive(Eq, Copy, Show) pub enum Mode { Speed, Steady, Backup, Turns }
 
 pub struct Node {
     id: u64
     kind: Kind
     x: f32 = 0.0
     y: f32 = 0.0
-    /// A profile without one shows the name of its file. Connect has none.
+    /// A profile without one shows the name of its file, and a DNS server its address. Connect has none.
     name: str = ""
     /// Apps only.
     apps: Vec<str> = []
     /// Apps only: it stands for the whole PC, and `apps` are the ones that stay off the VPN.
     all: bool = false
-    /// The .ovpn file of a profile, or the name that Windows gives a network.
+    /// The .ovpn file of a profile, the name that Windows gives a network, or the address of a DNS server. That may have a
+    /// second one after a comma, for when the first doesn't answer.
     path: str = ""
-    /// Mix only.
+    /// Mix and Pool only.
     mode: Mode = .Speed
-    /// Connect only: switched on. Never saved, so nothing connects by itself.
+    /// Connect only: it connects by itself when OpenXNode opens.
+    auto: bool = false
+    /// Connect only: switched on. This is never saved.
     on: bool = false
+    /// Connect only: higher than that of every Connect node that was switched on before. An app in several groups that are on
+    /// goes with the last of them.
+    turn: u64 = 0
 }
 @derive(Eq, Copy, Show) pub struct Wire { from: u64, to: u64 }
-pub struct Graph { nodes: Vec<Node> = [], wires: Vec<Wire> = [] }
+/// `kept`: lines about nodes that only a newer version knows. They are saved again as they were, so that nothing is lost if
+/// this version comes after that one.
+pub struct Graph { nodes: Vec<Node> = [], wires: Vec<Wire> = [], kept: Vec<str> = [], groups: Vec<Group> = [] }
 
 // ---- finding ----
 
@@ -50,45 +68,69 @@ pub fn index_of(g: Graph, id: u64) -> Option<u64> {
 pub fn kind_of(g: Graph, id: u64) -> Option<Kind> {
     if index_of(g, id) is .Some(i) { .Some(g.nodes[i].kind) } else { .None }
 }
+/// Every node's number is below this, so that `hop_id` can put three into one.
+const IDS: u64 = 1_000_000
+/// A number for a new node: a higher one than any before, or else the first that is free.
 pub fn next_id(g: Graph) -> u64 {
     let top: u64 = 0
     for n in g.nodes { if n.id > top { top = n.id } }
-    top + 1
+    for k in g.kept { top = std.num.max(top, kept_id(k)) }
+    if top + 1 < IDS { return top + 1 }
+    let id: u64 = 1
+    while index_of(g, id) is .Some(_) || keeps(g, id) { id += 1 }
+    id
 }
+/// The number in a line about a node that is kept, or 0.
+priv fn kept_id(line: str) -> u64 {
+    if !line.starts_with("node=") { return 0 }
+    let rest = line[5..].clone()
+    std.num.parse_u64(rest.split(" ")[0]) ?? 0
+}
+fn keeps(g: Graph, id: u64) -> bool { for k in g.kept { if id != 0 && kept_id(k) == id { return true } }; false }
 /// What a node's wire leads to, or comes from. 0: nothing.
 pub fn after(g: Graph, id: u64) -> u64 {
     for w in g.wires { if w.from == id { return w.to } }
     0
 }
+/// What comes from a DNS server doesn't count here: that is no way out.
 pub fn before(g: Graph, id: u64) -> u64 {
-    for w in g.wires { if w.to == id { return w.from } }
+    for w in g.wires { if w.to == id && kind_of(g, w.from) != .Some(.Dns) { return w.from } }
     0
 }
+/// The DNS server that is wired into a group of apps, whether or not it has an address yet. 0: none.
+pub fn dns_node(g: Graph, apps: u64) -> u64 {
+    for w in g.wires { if w.to == apps && kind_of(g, w.from) == .Some(.Dns) { return w.from } }
+    0
+}
+/// Its address, or nothing.
+pub fn dns_of(g: Graph, apps: u64) -> str { if index_of(g, dns_node(g, apps)) is .Some(i) { g.nodes[i].path.clone() } else { "" } }
 
 // ---- wiring ----
 
 /// The kind of node that a wire grows when it is dropped in the open: from a node's right side, and from its left.
-pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Hop => .Some(.Apps), .Net => .Some(.Apps), .Mix => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
-pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Net => .None, .Mix => .Some(.Net), .Profile => .Some(.Net), .Hop => .Some(.Profile), .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
+pub fn kind_after(k: Kind) -> Option<Kind> { match k { .Profile => .Some(.Apps), .Hop => .Some(.Apps), .Net => .Some(.Apps), .Mix => .Some(.Apps), .Dns => .Some(.Apps), .Pool => .Some(.Apps), .Apps => .Some(.Connect), .Connect => .None } }
+pub fn kind_before(k: Kind) -> Option<Kind> { match k { .Net => .None, .Dns => .None, .Mix => .Some(.Net), .Profile => .Some(.Net), .Hop => .Some(.Profile), .Pool => .Some(.Profile), .Apps => .Some(.Profile), .Connect => .Some(.Apps) } }
 
 pub fn can_join(g: Graph, from: u64, to: u64) -> bool {
     let .Some(a) = kind_of(g, from) else { return false }
     let .Some(b) = kind_of(g, to) else { return false }
-    (a == .Profile && b == .Hop) || (a == .Net && b == .Mix) || (b == .Profile && (a == .Net || a == .Mix)) || kind_after(a) == .Some(b)
+    (a == .Profile && (b == .Hop || b == .Pool)) || (a == .Net && b == .Mix) || (b == .Profile && (a == .Net || a == .Mix)) || kind_after(a) == .Some(b)
 }
 /// The most networks that one Mix node takes.
 pub const MOST_NETS: u64 = 8
+/// The most VPNs in a Pool node. The engine runs 16 at once, and the node itself counts as one.
+pub const MOST_POOL: u64 = 15
 
-/// Plugs `from` into `to`. A group of apps has one way in and one Connect, so an older wire makes way, and so does a
-/// profile's. A Hop node takes any number of profiles, and the last one that came is the last on the way. A Mix node
-/// takes a few networks.
+/// Plugs `from` into `to`. A group of apps has one way in, one DNS server and one Connect, so an older wire makes way, and
+/// so does a profile's. A Hop node takes any number of profiles, and the last one that came is the last on the way. A Mix node
+/// takes a few networks, and a Pool node a few profiles.
 pub fn join(mut g: Graph, from: u64, to: u64) -> bool {
     if !can_join(g, from, to) { return false }
     let into = kind_of(g, to) ?? .Connect
-    if into == .Mix { let there = inputs(g, to); if there.len() >= MOST_NETS && !there.contains(from) { return false } }
+    if into == .Mix || into == .Pool { let there = inputs(g, to); if there.len() >= (if into == .Mix { MOST_NETS } else { MOST_POOL }) && !there.contains(from) { return false } }
     let kept: Vec<Wire> = []
     for w in g.wires {
-        let old = match into { .Connect => w.from == from, .Hop => w.from == from && w.to == to, .Mix => w.from == from && w.to == to, _ => w.to == to }
+        let old = match into { .Connect => w.from == from, .Hop => w.from == from && w.to == to, .Mix => w.from == from && w.to == to, .Pool => w.from == from && w.to == to, .Apps => w.to == to && (kind_of(g, w.from) == .Some(.Dns)) == (kind_of(g, from) == .Some(.Dns)), _ => w.to == to }
         if !old { kept.push(w) }
     }
     kept.push(Wire { from, to })
@@ -123,10 +165,16 @@ pub fn move_up(mut g: Graph, hop: u64, place: u64) {
     }
 }
 /// What a group of apps goes through, from the first to the last: usually one profile. Before that comes a Net or Mix
-/// node, if one is wired in. In a Hop node, only the first profile's network counts: the others go through that VPN.
+/// node, if one is wired in. In a Hop node, only the first profile's network counts: the others go through that VPN. With a
+/// Pool node it is each of its profiles, one of which is used.
 pub fn way(g: Graph, apps: u64) -> Vec<u64> {
     let from = before(g, apps)
     if from == 0 { return [] }
+    if kind_of(g, from) == .Some(.Pool) {
+        let each: Vec<u64> = []
+        for p in inputs(g, from) { let net = before(g, p); if net != 0 && !each.contains(net) { each.push(net) }; each.push(p) }
+        return each
+    }
     let out: Vec<u64> = if kind_of(g, from) == .Some(.Hop) { hops(g, from) } else { [from] }
     if out.is_empty() || kind_of(g, out[0]) != .Some(.Profile) { return out }
     let net = before(g, out[0])
@@ -152,7 +200,7 @@ pub fn net_line(g: Graph, id: u64) -> str {
     "networks=${if names.len() == 1 { "one" } else { how }}|${std.text.join(names, "|")}"
 }
 pub fn is_net_line(path: str) -> bool { path.starts_with("networks=") }
-priv fn mode_word(m: Mode) -> str { match m { .Speed => "speed", .Steady => "steady", .Backup => "backup" } }
+priv fn mode_word(m: Mode) -> str { match m { .Speed => "speed", .Steady => "steady", .Backup => "backup", .Turns => "turns" } }
 /// Whether every profile on that way has a file, and every network a name.
 pub fn way_is_ready(g: Graph, apps: u64) -> bool {
     let all = way(g, apps)
@@ -163,15 +211,21 @@ pub fn way_is_ready(g: Graph, apps: u64) -> bool {
     !all.is_empty()
 }
 
+/// Whether there is something to switch on for a group of apps. Without any way out of its own, a DNS server is enough. One
+/// that has no address yet never holds up a VPN.
+pub fn is_ready(g: Graph, apps: u64) -> bool { if before(g, apps) != 0 { way_is_ready(g, apps) } else { !dns_of(g, apps).is_empty() } }
+
+priv fn first_mode(k: Kind) -> Mode { if k == .Pool { .Turns } else { .Speed } }
 pub fn add(mut g: Graph, kind: Kind, x: f32, y: f32) -> u64 {
     let id = next_id(g)
     let same: u64 = 1
     for n in g.nodes { if n.kind == kind { same += 1 } }
-    let name = match kind { .Apps => "Apps $same", .Hop => if same > 1 { "Multi-hop $same" } else { "Multi-hop" }, .Mix => if same > 1 { "Combine $same" } else { "Combine" }, _ => "" }
-    g.nodes.push(Node { id, kind, x, y, name })
+    let name = match kind { .Apps => "Apps $same", .Hop => if same > 1 { "Multi-hop $same" } else { "Multi-hop" }, .Mix => if same > 1 { "Combine $same" } else { "Combine" }, .Pool => if same > 1 { "Rotate VPNs $same" } else { "Rotate VPNs" }, _ => "" }
+    g.nodes.push(Node { id, kind, x, y, name, mode: first_mode(kind) })
     id
 }
 pub fn remove(mut g: Graph, id: u64) {
+    leave(mut g, [id])
     g.wires.retain { w => w.from != id && w.to != id }
     g.nodes.retain { n => n.id != id }
 }
@@ -211,28 +265,53 @@ pub fn row_of(g: Graph, id: u64) -> Vec<u64> {
     }
     out
 }
-/// Copies nodes, with the wires between them, a little to the side. Gives the new ones.
-pub fn copy_nodes(mut g: Graph, ids: Vec<u64>) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let old: Vec<u64> = []
-    for id in ids {
-        let .Some(i) = index_of(g, id) else { continue }
-        let copy = Node { id: next_id(g), on: false, ..g.nodes[i].clone() }
-        copy.x += 30.0
-        copy.y += 30.0
-        if !copy.name.is_empty() { copy.name.push(" copy") }
-        old.push(id)
-        out.push(copy.id)
-        g.nodes.push(move copy)
-    }
-    for w in g.wires.clone() {
-        let from: u64 = 0
-        let to: u64 = 0
-        for k in 0..old.len() { if old[k] == w.from { from = out[k] }; if old[k] == w.to { to = out[k] } }
-        if from != 0 && to != 0 { let _ = join(mut g, from, to) }
+/// Some nodes with the wires between them, as a canvas of their own. Groups that are among them as a whole stay groups.
+pub fn part(g: Graph, ids: Vec<u64>) -> Graph {
+    let out = Graph {}
+    for n in g.nodes { if ids.contains(n.id) { out.nodes.push(n.clone()) } }
+    for w in g.wires { if ids.contains(w.from) && ids.contains(w.to) { out.wires.push(w) } }
+    for k in g.groups {
+        let whole = true
+        for id in k.nodes { if !ids.contains(id) { whole = false } }
+        if whole { out.groups.push(k.clone()) }
     }
     out
 }
+/// Puts the nodes of another canvas into this one, moved by `dx` and `dy`. Gives their new numbers. None of them is on.
+pub fn put(mut g: Graph, from: Graph, dx: f32, dy: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in from.nodes {
+        let copy = Node { id: next_id(g), on: false, turn: 0, auto: false, ..n.clone() }
+        copy.x += dx
+        copy.y += dy
+        let same = false
+        for o in g.nodes { if o.kind == n.kind && o.name == n.name && !n.name.is_empty() { same = true } }
+        if same { copy.name.push(" copy") }
+        out.push(copy.id)
+        g.nodes.push(move copy)
+    }
+    for w in from.wires {
+        let a: u64 = 0
+        let b: u64 = 0
+        for k in 0..from.nodes.len() { if from.nodes[k].id == w.from { a = out[k] }; if from.nodes[k].id == w.to { b = out[k] } }
+        if a != 0 && b != 0 { let _ = join(mut g, a, b) }
+    }
+    let known = g.groups.len()
+    for k in from.groups {
+        let nodes: Vec<u64> = []
+        for i in 0..from.nodes.len() { if k.nodes.contains(from.nodes[i].id) { nodes.push(out[i]) } }
+        if nodes.is_empty() { continue }
+        let id: u64 = 1
+        while group_index(g, id) is .Some(_) { id += 1 }
+        let same = false
+        for o in g.groups { if o.name == k.name && !k.name.is_empty() { same = true } }
+        g.groups.push(Group { id, name: if same { "${k.name} copy" } else { k.name.clone() }, folded: k.folded, nodes: move nodes })
+    }
+    for k in known..std.num.max(g.groups.len(), known) { make_room(mut g, k) } // beside each other, and not on top
+    out
+}
+/// Copies nodes, with the wires between them, a little to the side. Gives the new ones.
+pub fn copy_nodes(mut g: Graph, ids: Vec<u64>) -> Vec<u64> { let some = part(g, ids); put(mut g, some, 30.0, 30.0) }
 /// Profile, Apps and Connect, already wired. Returns the Apps node.
 pub fn add_row(mut g: Graph, x: f32, y: f32) -> u64 {
     let p = add(mut g, .Profile, x, y)
@@ -261,7 +340,7 @@ pub fn drop_files(mut g: Graph, files: Vec<str>, x: f32, y: f32) -> Dropped {
     let out = Dropped {}
     let empty: u64 = 0
     for n in g.nodes {
-        if n.kind == .Profile && n.path.is_empty() && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(g, n) { empty = n.id }
+        if n.kind == .Profile && n.path.is_empty() && !is_hidden(g, n.id) && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(g, n) { empty = n.id }
     }
     for file in files {
         let there: u64 = 0
@@ -272,9 +351,10 @@ pub fn drop_files(mut g: Graph, files: Vec<str>, x: f32, y: f32) -> Dropped {
         empty = 0
         if id == 0 {
             let left = std.f32.round((x - W / 2.0) / 12.0) * 12.0
-            id = add(mut g, .Profile, left, free_below(g, left, y - 20.0, height(g, Node { id: 0, kind: .Profile })))
+            id = add(mut g, .Profile, left, free_below(g, left, x, y, height(g, Node { id: 0, kind: .Profile })))
         }
         if index_of(g, id) is .Some(i) { g.nodes[i].path = file.clone(); g.nodes[i].name = "" }
+        enter_at(mut g, id, x, y)
         out.added.push(id)
     }
     out
@@ -286,32 +366,45 @@ pub struct DroppedApps { group: u64 = 0, added: Vec<str> = [], is_new: bool = fa
 pub fn drop_apps(mut g: Graph, apps: Vec<str>, x: f32, y: f32) -> DroppedApps {
     let out = DroppedApps {}
     if apps.is_empty() { return out }
-    for n in g.nodes { if n.kind == .Apps && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(g, n) { out.group = n.id } } // later ones are in front
+    for n in g.nodes { if n.kind == .Apps && !is_hidden(g, n.id) && x >= n.x && x < n.x + W && y >= n.y && y < n.y + height(g, n) { out.group = n.id } } // later ones are in front
+    for k in 0..g.groups.len() { // on a folded group: to its apps
+        let a = spot(g, k)
+        if !g.groups[k].folded || x < a.x || x >= a.x + a.w || y < a.y || y >= a.y + a.h { continue }
+        let first: u64 = 0
+        for n in g.nodes { if first == 0 && n.kind == .Apps && g.groups[k].nodes.contains(n.id) { first = n.id } }
+        if first != 0 { out.group = first }
+    }
     if out.group == 0 {
         let left = std.f32.round((x - W / 2.0) / 12.0) * 12.0
         let rows = std.num.min(apps.len(), MOST_DROPPED)
-        out.group = add(mut g, .Apps, left, free_below(g, left, y - 20.0, HEAD + rows.to_f32() * ROW + 46.0))
+        out.group = add(mut g, .Apps, left, free_below(g, left, x, y, HEAD + rows.to_f32() * ROW + 46.0))
         out.is_new = true
     }
     let .Some(i) = index_of(g, out.group) else { return out }
     for exe in apps {
+        if exe.is_empty() || exe == "*" { continue } // "*" is the whole-PC mark, not an app
         if holds(g.nodes[i].apps, exe) { continue }
         if out.added.len() >= MOST_DROPPED { out.too_many = true; break }
         g.nodes[i].apps.push(exe.clone())
         out.added.push(exe.clone())
     }
     if out.is_new && out.added.len() == 1 { g.nodes[i].name = group_name(out.added[0]) }
+    if out.is_new { let id = out.group; enter_at(mut g, id, x, y) }
     out
 }
-/// The first place from `y` down where a new node, `tall` high, covers no other.
-priv fn free_below(g: Graph, x: f32, y: f32, tall: f32) -> f32 {
-    let at = std.f32.round(y / 12.0) * 12.0
+/// The first place where a new node, `tall` high, covers no other, from the point that it was dropped at down. An open group is
+/// no obstacle if that is inside it, and only its nodes are.
+priv fn free_below(g: Graph, left: f32, x: f32, y: f32, tall: f32) -> f32 {
+    let at = std.f32.round((y - 20.0) / 12.0) * 12.0
+    let taken: Vec<Area> = []
+    for n in g.nodes { if !is_hidden(g, n.id) { taken.push(Area { x: n.x, y: n.y, w: W, h: height(g, n) }) } }
+    for k in 0..g.groups.len() { let a = spot(g, k); if g.groups[k].folded || x < a.x || x >= a.x + a.w || y < a.y || y >= a.y + a.h { taken.push(a) } }
     let moved = true
     while moved {
         moved = false
-        for n in g.nodes {
-            if x >= n.x + W || n.x >= x + W || at >= n.y + height(g, n) || n.y >= at + tall { continue }
-            at = std.f32.ceil((n.y + height(g, n) + 20.0) / 12.0) * 12.0
+        for a in taken {
+            if left >= a.x + a.w || a.x >= left + W || at >= a.y + a.h || a.y >= at + tall { continue }
+            at = std.f32.ceil((a.y + a.h + 20.0) / 12.0) * 12.0
             moved = true
         }
     }
@@ -324,26 +417,77 @@ priv fn free_below(g: Graph, x: f32, y: f32, tall: f32) -> f32 {
 /// `net_line` gives.
 /// `whole`: it also has every app that no other VPN has, except those in `out`.
 /// `via`: the VPN that it goes through, or 0. One that others go through may have no apps of its own.
-pub struct Session { id: u64, connect: u64, profile: u64, name: str, path: str, apps: Vec<str>, whole: bool = false, out: Vec<str> = [], via: u64 = 0 }
-pub struct Clash { app: str, used_by: str }
+/// `each`: for a Pool node, the VPNs that take turns.
+pub struct Session { id: u64, connect: u64, profile: u64, name: str, path: str, apps: Vec<str>, whole: bool = false, out: Vec<str> = [], via: u64 = 0, each: Vec<u64> = [] }
+/// An app that is in two groups which are on: the one that has it, and the one that has to do without it, with its Connect node.
+pub struct Clash { app: str, used_by: str, from: str, connect: u64 }
+/// Switches a Connect node on, as the last one of all.
+pub fn switch_on(mut g: Graph, connect: u64) {
+    let top: u64 = 0
+    for n in g.nodes { if n.kind == .Connect { top = std.num.max(top, n.turn) } }
+    if index_of(g, connect) is .Some(i) { g.nodes[i].on = true; g.nodes[i].turn = top + 1 }
+}
+priv fn turn_of(g: Graph, connect: u64) -> u64 { if index_of(g, connect) is .Some(i) { g.nodes[i].turn } else { 0 } }
 
 pub fn session_id(connect: u64, profile: u64) -> u64 { hop_id(connect, 0, profile) }
 /// A VPN that goes through the ones before it in a Hop node. The first one there is an ordinary VPN.
-pub fn hop_id(connect: u64, hop: u64, profile: u64) -> u64 { (connect * 1_000_000 + hop) * 1_000_000 + profile }
-pub fn connect_of(id: u64) -> u64 { id / 1_000_000_000_000 }
-pub fn profile_of(id: u64) -> u64 { id % 1_000_000 }
-/// The VPNs a group of apps goes through, from the first to the last, whether or not they are running. None: it isn't fully wired.
-pub fn sessions_of(g: Graph, apps: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
+pub fn hop_id(connect: u64, hop: u64, profile: u64) -> u64 { (connect * IDS + hop) * IDS + profile }
+pub fn connect_of(id: u64) -> u64 { id / (IDS * IDS) }
+pub fn profile_of(id: u64) -> u64 { id % IDS }
+/// The VPNs a group of apps goes through, from the first to the last, whether or not they are running, and what each of them
+/// goes through itself. None: it isn't fully wired.
+priv fn links(g: Graph, apps: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
     let c = after(g, apps)
     if c == 0 { return out }
+    let from = before(g, apps)
+    if from == 0 && is_ready(g, apps) { return [(session_id(c, dns_node(g, apps)), 0)] }
+    if kind_of(g, from) == .Some(.Pool) { // side by side, and then the node that has the apps
+        for p in inputs(g, from) {
+            let net = before(g, p)
+            let via = if net == 0 { 0 } else { session_id(c, net) }
+            if via != 0 && !out.contains((via, 0)) { out.push((via, 0)) }
+            out.push((session_id(c, p), via))
+        }
+        if !out.is_empty() { out.push((session_id(c, from), 0)) }
+        return out
+    }
     let first = true
+    let via: u64 = 0
     for p in way(g, apps) {
         let vpn = !is_net(g, p)
-        out.push(hop_id(c, if first || !vpn { 0 } else { before(g, apps) }, p))
+        let id = hop_id(c, if first || !vpn { 0 } else { from }, p)
+        out.push((id, via))
+        via = id
         if vpn { first = false }
     }
     out
+}
+pub fn sessions_of(g: Graph, apps: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in links(g, apps) { out.push(l.0) }
+    out
+}
+/// Whether a VPN only runs for a Pool node, which speaks for all of its VPNs. So do the networks that those use.
+pub fn is_pooled(g: Graph, id: u64) -> bool {
+    let yes = false
+    for n in g.nodes {
+        if n.kind != .Apps || after(g, n.id) != connect_of(id) { continue }
+        let all = sessions_of(g, n.id)
+        if !all.contains(id) { continue }
+        if kind_of(g, before(g, n.id)) != .Some(.Pool) || all[all.len() - 1] == id { return false }
+        yes = true
+    }
+    yes
+}
+/// For the engine: "networks=vpns-each|<session>|<session>".
+priv fn pool_line(g: Graph, connect: u64, pool: u64) -> (str, Vec<u64>) {
+    let each: Vec<u64> = []
+    for p in inputs(g, pool) { each.push(session_id(connect, p)) }
+    let out: str = "networks=vpns-each"
+    if index_of(g, pool) is .Some(i) { if g.nodes[i].mode == .Steady { out = "networks=vpns-site" } }
+    for id in each { out.push("|$id") }
+    (move out, move each)
 }
 /// The VPN a group of apps belongs to: the last of those. 0: not fully wired.
 pub fn session_of(g: Graph, apps: u64) -> u64 {
@@ -358,19 +502,29 @@ pub fn holds(apps: Vec<str>, exe: str) -> bool {
     for a in apps { if std.text.eq_ignore_ascii_case(a, exe) { return true } }
     false
 }
-/// The group that an app is opened with: one that is switched on, or else the first that is ready. 0: none is.
+/// The group that an app is opened with: the last one that was switched on, or else the first that is ready. 0: none is.
 pub fn group_for(g: Graph, exe: str) -> u64 {
     let found: u64 = 0
+    let best: u64 = 0 // its turn, plus 1 if it is on
     for n in g.nodes {
         if n.kind != .Apps || !has(n, exe) || !way_is_ready(g, n.id) { continue }
         let .Some(c) = index_of(g, after(g, n.id)) else { continue }
-        if g.nodes[c].on { return n.id }
-        if found == 0 { found = n.id }
+        let turn = if g.nodes[c].on { g.nodes[c].turn + 1 } else { 0 }
+        if found == 0 || turn > best { found = n.id; best = turn }
     }
     found
 }
+/// Whether an app is wired to this profile file already.
+pub fn goes_through(g: Graph, exe: str, file: str) -> bool {
+    for n in g.nodes {
+        if n.kind != .Apps || !has(n, exe) { continue }
+        for p in way(g, n.id) { if index_of(g, p) is .Some(i) { if g.nodes[i].kind == .Profile && std.text.eq_ignore_ascii_case(g.nodes[i].path, file) { return true } } }
+    }
+    false
+}
 /// Wires an app to a profile file and a Connect node, using what is on the canvas already where it fits.
 pub fn set_up(mut g: Graph, exe: str, file: str) {
+    if exe.is_empty() || exe == "*" { return } // "*" means the whole PC to the engine, so it is never an app
     let apps = group_for(g, exe)
     if apps == 0 { for n in g.nodes { if apps == 0 && n.kind == .Apps && has(n, exe) { apps = n.id } } }
     if apps == 0 { apps = room_for(mut g, exe) }
@@ -379,9 +533,10 @@ pub fn set_up(mut g: Graph, exe: str, file: str) {
     let y = g.nodes[a].y
     let profile = before(g, apps)
     let into = apps
+    let known = g.nodes.len()
     let net = if is_net(g, profile) { profile } else { 0 } // it had no VPN until now. This one gets to use its network
     if net != 0 { profile = 0 }
-    if kind_of(g, profile) == .Some(.Hop) { // the first profile there that still needs a file, or a new one
+    if kind_of(g, profile) == .Some(.Hop) || kind_of(g, profile) == .Some(.Pool) { // the first profile there that still needs a file, or a new one
         into = profile
         profile = 0
         for p in hops(g, into) { if index_of(g, p) is .Some(i) { if profile == 0 && g.nodes[i].path.is_empty() { profile = p } } }
@@ -400,9 +555,14 @@ pub fn set_up(mut g: Graph, exe: str, file: str) {
         let connect = add(mut g, .Connect, x + STEP_X, y)
         let _ = join(mut g, apps, connect)
     }
+    if group_of(g, apps) is .Some(k) { // what is new belongs there as well
+        let new: Vec<u64> = []
+        for i in known..g.nodes.len() { new.push(g.nodes[i].id) }
+        enter(mut g, k, new)
+    }
 }
 /// What a group with one app is called: "Opera" for "C:\Opera\opera.exe".
-priv fn group_name(exe: str) -> str {
+fn group_name(exe: str) -> str {
     let name = short_name(exe)
     if name.is_empty() || name.byte(0) >= 128 { name } else { "${std.text.upper(name[0..1].clone())}${name[1..]}" }
 }
@@ -413,10 +573,10 @@ priv fn room_for(mut g: Graph, exe: str) -> u64 {
     let end: f32 = 0.0
     for n in g.nodes {
         if n.x < left { left = n.x }
-        if n.y + height(g, n) + 40.0 > end { end = n.y + height(g, n) + 40.0 }
         if id != 0 || n.kind != .Apps || n.all || !n.apps.is_empty() { continue }
         if index_of(g, before(g, n.id)) is .Some(p) { if g.nodes[p].kind == .Profile && g.nodes[p].path.is_empty() { id = n.id } }
     }
+    for a in areas(g) { end = std.f32.max(end, a.y + a.h + 40.0) }
     if id == 0 { id = add(mut g, .Apps, left + STEP_X, std.f32.ceil(end / 12.0) * 12.0) }
     if index_of(g, id) is .Some(i) {
         g.nodes[i].name = group_name(exe)
@@ -429,20 +589,22 @@ priv fn room_for(mut g: Graph, exe: str) -> u64 {
 priv fn collect(g: Graph) -> Vec<Session> {
     let out: Vec<Session> = []
     for n in g.nodes {
-        if n.kind != .Apps || rows(n) == 0 || !way_is_ready(g, n.id) { continue }
+        if n.kind != .Apps || rows(n) == 0 || !is_ready(g, n.id) { continue }
         let .Some(c) = index_of(g, after(g, n.id)) else { continue }
         if !g.nodes[c].on { continue }
         let at: Option<u64> = .None
-        let via: u64 = 0
-        for id in sessions_of(g, n.id) {
+        for link in links(g, n.id) {
+            let id = link.0
             at = .None
             for i in 0..out.len() { if out[i].id == id { at = .Some(i) } }
             if at is .None {
                 let .Some(p) = index_of(g, profile_of(id)) else { continue }
                 at = .Some(out.len())
-                out.push(Session { id, connect: g.nodes[c].id, profile: g.nodes[p].id, name: n.name.clone(), path: if is_net(g, g.nodes[p].id) { net_line(g, g.nodes[p].id) } else { g.nodes[p].path.clone() }, apps: [], via })
+                let node = g.nodes[p].id
+                let pool: (str, Vec<u64>) = if g.nodes[p].kind == .Pool { pool_line(g, g.nodes[c].id, node) } else { ("", []) }
+                let path = if is_net(g, node) { net_line(g, node) } else if g.nodes[p].kind == .Dns { ONLY_DNS } else if g.nodes[p].kind == .Pool { pool.0.clone() } else { g.nodes[p].path.clone() }
+                out.push(Session { id, connect: g.nodes[c].id, profile: node, name: n.name.clone(), path, apps: [], via: link.1, each: pool.1.clone() })
             }
-            via = id
         }
         let .Some(i) = at else { continue }
         if n.all && out[i].whole { continue }
@@ -459,36 +621,102 @@ pub fn lines(v: Session) -> str {
     if v.whole { all.push("*"); for a in v.out { all.push(a.clone()) } }
     std.text.join(all, "\n")
 }
+/// The "path" of a session that is no VPN and no network: its apps only get another DNS server.
+pub const ONLY_DNS: str = "networks=dns|"
+/// The apps that the engine sends through a VPN or over a network. With only a DNS server they stay where they are.
+pub fn moved(v: Session) -> str { if v.path == ONLY_DNS { "" } else { lines(v) } }
+
+/// Which apps ask which DNS server, for the engine: "1.1.1.1,1.0.0.1", a tab and the app. "*" is every app that has no VPN
+/// or network of its own, and "-" in place of the address is one that stays out of that. `want`: what runs.
+pub fn dns_rules(g: Graph, want: Vec<Session>) -> str {
+    let out: str = ""
+    let known: Vec<str> = []
+    for n in g.nodes {
+        if n.kind != .Apps { continue }
+        let address = dns_of(g, n.id)
+        let id = session_of(g, n.id)
+        if address.is_empty() || id == 0 { continue }
+        for v in want {
+            if v.id != id { continue }
+            if n.all { if v.whole { out.push("$address\t*\n"); for a in n.apps { out.push("-\t$a\n") } }; continue }
+            for a in n.apps { if holds(v.apps, a) && !holds(known, a) { known.push(a.clone()); out.push("$address\t$a\n") } }
+        }
+    }
+    out
+}
+/// Makes sense of a DNS server's address as people type it: one, or two with a comma or space between them.
+pub fn read_servers(typed: str) -> Option<str> {
+    let out: Vec<str> = []
+    for one in typed.replace(",", " ").replace(";", " ").split(" ") {
+        if one.trim().is_empty() { continue }
+        let part = one.trim().split(".")
+        if part.len() != 4 || out.len() == 2 { return .None }
+        let n: Vec<u64> = []
+        for p in part {
+            if p.is_empty() || p.len() > 3 { return .None }
+            for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return .None } }
+            n.push(std.num.parse_u64(p) ?? 999)
+        }
+        if n[0] == 0 || n[0] >= 224 || n[1] > 255 || n[2] > 255 || n[3] > 255 { return .None }
+        let plain = "${n[0]}.${n[1]}.${n[2]}.${n[3]}"
+        if !out.contains(plain) { out.push(plain) }
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, ",")) }
+}
+
+/// The most apps that the engine takes for one VPN: MAX_APPS in match.blood.
+pub const MOST_APPS: u64 = 112
+/// What to tell the user if a VPN has more apps than that, or nothing.
+pub fn too_many(v: Session) -> str { if v.apps.len() > MOST_APPS && v.path != ONLY_DNS { "One VPN takes $MOST_APPS apps at most, and ${v.name} has ${v.apps.len()}." } else { "" } }
 /// Whether those lines have the whole PC.
 pub fn has_whole(lines: str) -> bool { "\n$lines\n".contains("\n*\n") }
 
-/// The VPNs that should be running. An app can only be on one, and the one already running keeps it.
+/// The VPNs that should be running. An app can only be on one. That is the one whose Connect node was switched on last, and if
+/// neither was, the one already running keeps it. One that has nothing left is not among them.
 pub fn sessions(g: Graph, running: Vec<u64>) -> (Vec<Session>, Option<Clash>) {
     let out: Vec<Session> = []
     let clash: Option<Clash> = .None
     let all = collect(g)
-    for turn in 0..2u64 {
-        for s in all {
-            if running.contains(s.id) != (turn == 0) { continue }
-            let mine: Vec<str> = []
-            for a in s.apps {
-                let taken = false
-                for o in out {
-                    for b in o.apps {
-                        if std.text.eq_ignore_ascii_case(a, b) { taken = true; clash = .Some(Clash { app: short_name(a), used_by: o.name.clone() }) }
-                    }
-                }
-                for b in mine { if std.text.eq_ignore_ascii_case(a, b) { taken = true } }
-                if !taken { mine.push(a.clone()) }
-            }
-            let whole = s.whole
-            if whole { for o in out { if o.whole { whole = false; clash = .Some(Clash { app: "The whole PC", used_by: o.name.clone() }) } } }
-            if !mine.is_empty() || whole { out.push(Session { apps: move mine, whole, ..s.clone() }) }
+    let left: Vec<u64> = []
+    for i in 0..all.len() { left.push(i) }
+    while !left.is_empty() {
+        let next: u64 = 0
+        for k in 1..left.len() {
+            let a = all[left[k]]
+            let b = all[left[next]]
+            let ta = turn_of(g, a.connect)
+            let tb = turn_of(g, b.connect)
+            if ta > tb || (ta == tb && running.contains(a.id) && !running.contains(b.id)) { next = k }
         }
+        let s = all[left[next]]
+        let _ = try left.remove(next)
+        let mine: Vec<str> = []
+        for a in s.apps {
+            let taken = false
+            for o in out {
+                for b in o.apps {
+                    if std.text.eq_ignore_ascii_case(a, b) { taken = true; clash = .Some(Clash { app: short_name(a), used_by: o.name.clone(), from: s.name.clone(), connect: s.connect }) }
+                }
+            }
+            for b in mine { if std.text.eq_ignore_ascii_case(a, b) { taken = true } }
+            if !taken { mine.push(a.clone()) }
+        }
+        let whole = s.whole
+        if whole { for o in out { if o.whole { whole = false; clash = .Some(Clash { app: "The whole PC", used_by: o.name.clone(), from: s.name.clone(), connect: s.connect }) } } }
+        if !mine.is_empty() || whole { out.push(Session { apps: move mine, whole, ..s.clone() }) }
     }
     // The VPNs that these go through are needed as well, and come first.
-    let ordered: Vec<Session> = []
+    let needed: Vec<Session> = []
     for s in out {
+        for id in s.each {
+            let own = false // one with apps of its own comes by itself
+            for o in out { if o.id == id { own = true; needed.push(o.clone()) } }
+            for o in all { if o.id == id && !own { needed.push(Session { apps: [], whole: false, out: [], ..o.clone() }) } }
+        }
+        needed.push(s.clone())
+    }
+    let ordered: Vec<Session> = []
+    for s in needed {
         let chain: Vec<Session> = [s.clone()] // from the last to the first
         while chain[chain.len() - 1].via != 0 && chain.len() < 100 {
             let id = chain[chain.len() - 1].via
@@ -507,19 +735,29 @@ pub fn sessions(g: Graph, running: Vec<u64>) -> (Vec<Session>, Option<Clash>) {
     (move ordered, move clash)
 }
 
+/// The group that has an app now, if that is another one than `group`, which is on as well. 0: this group has it itself, or
+/// isn't on. `exe`: "*" for the whole PC.
+pub fn holder(g: Graph, group: u64, exe: str, want: Vec<Session>) -> u64 {
+    let mine = session_of(g, group)
+    let on = false
+    if index_of(g, after(g, group)) is .Some(c) { on = g.nodes[c].on }
+    if !on || mine == 0 { return 0 }
+    for v in want {
+        if !(if exe == "*" { v.whole } else { holds(v.apps, exe) }) { continue }
+        if v.id == mine { return 0 }
+        for n in g.nodes { if n.kind == .Apps && session_of(g, n.id) == v.id && (if exe == "*" { n.all } else { has(n, exe) }) { return n.id } }
+    }
+    0
+}
 /// What the engine was last told about a VPN.
 pub struct Run { id: u64, path: str, apps: str, via: u64 = 0 }
 @derive(Eq, Copy, Show) pub enum Step { Start(u64), Stop(u64), Apps(u64) }
 
 /// How to get from what is running to what should be. `busy` are VPNs the engine still has open. One that has another
-/// file now, or another way out, is started over a running one: that never lets its apps out in between.
+/// file now, or another way out, is started over a running one: that never lets its apps out in between. For the same reason
+/// what ends comes last: an app that moves is in its new group before it leaves the old one.
 pub fn steps(runs: Vec<Run>, want: Vec<Session>, busy: Vec<u64>) -> Vec<Step> {
     let out: Vec<Step> = []
-    for r in runs {
-        let keep = false
-        for w in want { if w.id == r.id { keep = true } }
-        if !keep { out.push(.Stop(r.id)) }
-    }
     for w in want {
         let known = false
         for r in runs {
@@ -528,6 +766,11 @@ pub fn steps(runs: Vec<Run>, want: Vec<Session>, busy: Vec<u64>) -> Vec<Step> {
             if r.path != w.path || r.via != w.via { out.push(.Start(w.id)) } else if r.apps != lines(w) { out.push(.Apps(w.id)) }
         }
         if !known && !busy.contains(w.id) { out.push(.Start(w.id)) }
+    }
+    for r in runs {
+        let keep = false
+        for w in want { if w.id == r.id { keep = true } }
+        if !keep { out.push(.Stop(r.id)) }
     }
     out
 }
@@ -547,28 +790,34 @@ pub fn height(g: Graph, n: Node) -> f32 {
     match n.kind {
         .Profile => 122.0
         .Apps => HEAD + rows(n).to_f32() * ROW + 46.0
-        .Connect => 146.0
+        .Connect => 172.0
         .Net => 122.0
+        .Dns => 122.0
         .Mix => { let k = hops(g, n.id).len(); HEAD + k.to_f32() * ROW + 84.0 }
+        .Pool => { let k = hops(g, n.id).len(); HEAD + k.to_f32() * ROW + 84.0 }
         .Hop => { let k = hops(g, n.id).len(); HEAD + k.to_f32() * ROW + (if k < 2 { 48.0 } else { 30.0 }) }
     }
 }
 
-/// Where the column of a kind of node is. Only kinds that are on the canvas get one, besides the usual three.
+/// Where the column of a kind of node is. Only kinds that are on the canvas get one, besides the usual three. A DNS server
+/// stands with whatever else goes into its apps.
 priv fn column(g: Graph, kind: Kind) -> f32 {
+    if kind == .Dns { return column(g, .Apps) - STEP_X }
     let x: f32 = 0.0
     let vpn = false
     for n in g.nodes { if n.kind == .Profile { vpn = true } }
+    if kind == .Pool { return column(g, .Hop) } // both stand between the profiles and the apps
     for k in [Kind.Net, .Mix, .Profile, .Hop, .Apps, .Connect] {
         if k == kind { return x }
         let there = k == .Profile && (vpn || x == 0.0)
-        for n in g.nodes { if n.kind == k { there = true } }
+        for n in g.nodes { if n.kind == k || (k == .Hop && n.kind == .Pool) { there = true } }
         if there { x += STEP_X }
     }
     x
 }
 /// Lines everything up in rows, one per Connect node.
 pub fn tidy(mut g: Graph) {
+    if !g.groups.is_empty() { tidy_groups(mut g); return }
     let placed: Vec<u64> = []
     let y: f32 = 0.0
     let order: Vec<u64> = []
@@ -582,7 +831,10 @@ pub fn tidy(mut g: Graph) {
             let id = g.nodes[i].id
             g.nodes[i].x = apps_x
             g.nodes[i].y = y
-            let tall = std.f32.max(height(g, g.nodes[i]), place_before(mut g, mut placed, before(g, id), y))
+            let left = place_before(mut g, mut placed, before(g, id), y)
+            let below = place_before(mut g, mut placed, dns_node(g, id), if left > 0.0 { y + left + 20.0 } else { y })
+            if below > 0.0 { left += below + (if left > 0.0 { 20.0 } else { 0.0 }) }
+            let tall = std.f32.max(height(g, g.nodes[i]), left)
             y += tall + 48.0
         }
         if index_of(g, c) is .Some(k) {
@@ -591,7 +843,7 @@ pub fn tidy(mut g: Graph) {
             if y < top + height(g, g.nodes[k]) + 48.0 { y = top + height(g, g.nodes[k]) + 48.0 }
         }
     }
-    for kind in [Kind.Hop, .Profile, .Mix, .Net] { // those that no group uses
+    for kind in [Kind.Hop, .Pool, .Profile, .Mix, .Net, .Dns] { // those that no group uses
         for i in 0..g.nodes.len() {
             if g.nodes[i].kind != kind || placed.contains(g.nodes[i].id) { continue }
             y += place_before(mut g, mut placed, g.nodes[i].id, y) + 48.0
@@ -630,11 +882,13 @@ pub fn short_name(path: str) -> str {
 pub fn wrapped_name(path: str) -> str { short_name(path).replace("_", " ") }
 
 /// What a node is called: the name the user gave it, or else the one of its file.
-pub fn title(n: Node) -> str { if n.kind == .Net { n.path.clone() } else if n.kind == .Profile && n.name.is_empty() { wrapped_name(n.path) } else { n.name.clone() } }
-/// Gives a node a new name. An empty one, or the name of its file, takes a profile back to following its file.
+pub fn title(n: Node) -> str { if n.kind == .Net { n.path.clone() } else if n.kind == .Profile && n.name.is_empty() { wrapped_name(n.path) } else if n.kind == .Dns && n.name.is_empty() { n.path.split(",")[0].clone() } else { n.name.clone() } }
+/// Gives a node a new name. An empty one, or the name of its file, takes a profile back to following its file, and a DNS
+/// server back to its address.
 pub fn rename(mut g: Graph, id: u64, name: str) {
     let .Some(i) = index_of(g, id) else { return }
-    if g.nodes[i].kind == .Profile { g.nodes[i].name = if name == wrapped_name(g.nodes[i].path) { "" } else { name.clone() } }
+    if g.nodes[i].kind == .Dns { g.nodes[i].name = if name == g.nodes[i].path.split(",")[0] { "" } else { name.clone() } }
+    else if g.nodes[i].kind == .Profile { g.nodes[i].name = if name == wrapped_name(g.nodes[i].path) { "" } else { name.clone() } }
     else if g.nodes[i].kind != .Net && !name.is_empty() { g.nodes[i].name = name.clone() }
 }
 
@@ -642,47 +896,66 @@ pub fn rename(mut g: Graph, id: u64, name: str) {
 
 pub fn write(g: Graph) -> str {
     let out: str = "graph=1\n"
+    write_groups(g, mut out)
     for n in g.nodes {
-        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect", .Hop => "hop", .Net => "net", .Mix => "mix" }
+        let kind = match n.kind { .Profile => "profile", .Apps => "apps", .Connect => "connect", .Hop => "hop", .Net => "net", .Mix => "mix", .Dns => "dns", .Pool => "pool" }
         out.push("node=${n.id} $kind ${n.x.to_i64()} ${n.y.to_i64()}\n")
-        if n.kind == .Apps || n.kind == .Hop || n.kind == .Mix { out.push("name=${n.name}\n") }
-        if n.kind == .Mix { out.push("mode=${mode_word(n.mode)}\n") }
+        if n.kind == .Apps || n.kind == .Hop || n.kind == .Mix || n.kind == .Pool { out.push("name=${n.name}\n") }
+        if n.kind == .Mix || n.kind == .Pool { out.push("mode=${mode_word(n.mode)}\n") }
         if n.kind == .Net { out.push("path=${n.path}\n") }
         if n.all { out.push("all=1\n") }
-        if n.kind == .Profile {
+        if n.auto { out.push("auto=1\n") }
+        if n.kind == .Profile || n.kind == .Dns {
             if !n.name.is_empty() { out.push("name=${n.name}\n") }
             out.push("path=${n.path}\n")
         }
         for a in n.apps { out.push("app=$a\n") }
     }
+    for k in g.kept { if !k.starts_with("wire=") { out.push("$k\n") } }
     for w in g.wires { out.push("wire=${w.from} ${w.to}\n") }
+    for k in g.kept { if k.starts_with("wire=") { out.push("$k\n") } }
     out
+}
+priv fn kind_named(word: str) -> Option<Kind> {
+    for it in [("profile", Kind.Profile), ("apps", .Apps), ("connect", .Connect), ("hop", .Hop), ("net", .Net), ("mix", .Mix), ("dns", .Dns), ("pool", .Pool)] { if it.0 == word { return .Some(it.1) } }
+    .None
 }
 
 pub fn read(text: str) -> Graph {
     if !text.starts_with("graph=") { return read_lines(text) }
     let g = Graph {}
+    let unknown = false // the lines are about a node that this version doesn't know
     for raw in text.replace("\r", "").split("\n") {
         let at = raw.find("=") ?? 0
         if at == 0 { continue }
         let key = raw[0..at]
         let value = raw[at + 1..].clone()
         let part = value.split(" ")
+        if key == "group" { if read_group(value) is .Some(k) { g.groups.push(k.clone()) }; continue }
         if key == "node" && part.len() == 4 {
-            let kind: Kind = if part[1] == "profile" { .Profile } else if part[1] == "apps" { .Apps } else if part[1] == "hop" { .Hop } else if part[1] == "net" { .Net } else if part[1] == "mix" { .Mix } else { .Connect }
             let id = std.num.parse_u64(part[0]) ?? 0
-            if id == 0 || id >= 1_000_000 || index_of(g, id) is .Some(_) { continue }
-            g.nodes.push(Node { id, kind, x: (std.num.parse_i64(part[2]) ?? 0).to_f32(), y: (std.num.parse_i64(part[3]) ?? 0).to_f32() })
+            if id == 0 || id >= IDS || index_of(g, id) is .Some(_) || keeps(g, id) { continue }
+            let .Some(kind) = kind_named(part[1]) else { g.kept.push(raw.clone()); unknown = true; continue }
+            unknown = false
+            g.nodes.push(Node { id, kind, x: (std.num.parse_i64(part[2]) ?? 0).to_f32(), y: (std.num.parse_i64(part[3]) ?? 0).to_f32(), mode: first_mode(kind) })
         }
-        if key == "wire" && part.len() == 2 { let _ = join(mut g, std.num.parse_u64(part[0]) ?? 0, std.num.parse_u64(part[1]) ?? 0) }
+        if key == "wire" && part.len() == 2 {
+            let from = std.num.parse_u64(part[0]) ?? 0
+            let to = std.num.parse_u64(part[1]) ?? 0
+            if keeps(g, from) || keeps(g, to) { g.kept.push(raw.clone()) } else { let _ = join(mut g, from, to) }
+            continue
+        }
+        if unknown { g.kept.push(raw.clone()); continue }
         if g.nodes.is_empty() { continue }
         let last = g.nodes.len() - 1
         if key == "name" { g.nodes[last].name = value.clone() }
         if key == "all" && g.nodes[last].kind == .Apps { g.nodes[last].all = true }
+        if key == "auto" && g.nodes[last].kind == .Connect { g.nodes[last].auto = value == "1" }
         if key == "path" { g.nodes[last].path = value.clone() }
-        if key == "mode" { g.nodes[last].mode = if value == "backup" { .Backup } else if value == "steady" { .Steady } else { .Speed } }
-        if key == "app" && !value.is_empty() { g.nodes[last].apps.push(value.clone()) }
+        if key == "mode" { g.nodes[last].mode = if value == "backup" { .Backup } else if value == "steady" { .Steady } else { first_mode(g.nodes[last].kind) } }
+        if key == "app" && !value.is_empty() && value != "*" { g.nodes[last].apps.push(value.clone()) }
     }
+    check_groups(mut g)
     g
 }
 
@@ -700,7 +973,7 @@ priv fn read_lines(text: str) -> Graph {
             if index_of(g, row) is .Some(i) { g.nodes[i].name = if key == "line" { value.clone() } else { "My VPN" } }
         }
         if key == "profile" { if index_of(g, before(g, row)) is .Some(i) { g.nodes[i].path = value.clone() } }
-        if key == "app" && !value.is_empty() { if index_of(g, row) is .Some(i) { g.nodes[i].apps.push(value.clone()) } }
+        if key == "app" && !value.is_empty() && value != "*" { if index_of(g, row) is .Some(i) { g.nodes[i].apps.push(value.clone()) } }
     }
     if row == 0 {
         row = add_row(mut g, 0.0, 0.0)

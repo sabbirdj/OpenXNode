@@ -1,9 +1,9 @@
 namespace openxnode.options
 
 test "every choice survives being saved" {
-    let o = Options { tray: false, reconnect: true, notify: false, motion: false, update: false, told: true, resume: true, on: [3, 12] }
+    let o = Options { tray: false, notify: false, motion: false, update: false, told: true, resume: true, on: [3, 12] }
     let back = read(write(o))
-    assert !back.tray && back.reconnect && !back.notify && !back.motion && !back.update && back.told && back.resume
+    assert !back.tray && !back.reconnect && read("reconnect=1\n").reconnect && !write(read("reconnect=1\n")).contains("reconnect") && !back.notify && !back.motion && !back.update && back.told && back.resume
     assert back.on == [3, 12]
     assert write(back) == write(o)
     assert write(read(write(Options {}))) == write(Options {})

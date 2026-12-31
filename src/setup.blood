@@ -210,7 +210,7 @@ fn Look.draw(u: Look) needs { std.Unsafe, openxnode.Window, openxnode.win.Api } 
                 openxnode.Window.box(left, y + 7.0, 18.0, 18.0, 5.0, if on[i] { mix(LIGHT, 0xFFFFFF, glow) } else { mix(NODE, HOVER, glow) }, if on[i] { LIGHT } else { FAINT }, 1.0)
                 let mark: Vec<f32> = [left + 5.0, y + 16.5, left + 8.0, y + 19.5, left + 13.5, y + 12.5]
                 if on[i] { openxnode.Window.wire(mark.view_of(), BG, 2.0, 0.0, 0.0) }
-                let label = if i == 1 { "Add xnode to PATH, to use it in any terminal" } else if u.removing { "Also delete my canvas and saved VPN sign-ins" } else { "Put a shortcut on the desktop" }
+                let label = if i == 1 { "Add xnode to PATH, to use it in any terminal" } else if u.removing { "Also delete my canvas, profiles and sign-ins" } else { "Put a shortcut on the desktop" }
                 words(left + 28.0, y + 2.0, 300.0, 28.0, label, 13.0, 400, mix(MUTED, TEXT, glow), 0)
             }
         }
@@ -326,7 +326,7 @@ fn ask() -> u8 needs { std.Unsafe, openxnode.Window, openxnode.win.Api, openxnod
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Installer, openxnode.win.Http, openxnode.win.Run, openxnode.win.Desk, openxnode.win.Wall } {
+        provide { openxnode.Window, openxnode.win.Api, openxnode.win.Com, openxnode.win.Installer, openxnode.win.Http, openxnode.win.Run, openxnode.win.Desk, openxnode.win.Wall, openxnode.win.Cng } {
             let _ = openxnode.win.Api.safe_dlls(0x800) // never load a DLL that sits beside a downloaded Setup
             openxnode.win.ready()
             openxnode.win.turn(openxnode.win.DESKTOP_LINK, true)

@@ -15,7 +15,7 @@ test "the VPN's DNS server is found in what the server sends" {
 }
 
 test "an address that another VPN has already isn't used a second time" {
-    provide { std.Unsafe } { provide { Api, Net, Run, Log } {
+    provide { std.Unsafe } { provide { Api, Net, Run, Log, Wall } {
         ready()
         w32(session(3) + S_ADDRESS, 0x0500080A)
         let v = Vpn { slot: 4, dir: "", name: "", config: "" }
@@ -31,6 +31,8 @@ test "a log line counts as bad news only when it is" {
     assert bad_news("2026-12-28 12:00:00 Exiting due to fatal error") == ""
     assert bad_news("TLS handshake ok") == ""
     assert bad_news("Cannot resolve host") == "Cannot resolve host"
+    // Only a date is left out, and never half a letter.
+    assert bad_news("abcd-efghijkl:mnopq\u{e9}rs failed") == "abcd-efghijkl:mnopq\u{e9}rs failed" && bad_news("abcd-efghijkl:mnop\u{e9}rs failed") == "abcd-efghijkl:mnop\u{e9}rs failed"
 }
 
 test "a password reaches OpenVPN exactly, whatever is in it" {
@@ -57,6 +59,128 @@ test "lists of file kinds end with two zeros" {
 test "the settings survive being saved" {
     provide { std.Unsafe, Api } {
         assert asked(" --no-such-flag") == false
-        assert data_file("x.txt").ends_with("\\OpenXNode\\x.txt")
+        // Never the user's own folder: a test that saves would put its canvas in place of theirs.
+        ready()
+        let real = std.text.lower("${folder(APPDATA)}\\OpenXNode")
+        assert data_file("x.txt").ends_with("\\OpenXNode-tests\\x.txt") && !std.text.lower(data_file("x.txt")).starts_with(real)
+        assert data_root_ok() && !std.text.lower(shelf_folder()).starts_with(real)
+        let was = r64(IS_APP)
+        w64(IS_APP, APP_MARK)
+        assert std.text.lower(data_root()) == real // the app itself does get it
+        w64(IS_APP, was)
     }
+}
+
+test "a tool that hangs is ended, and what others print is read" {
+    provide { std.Unsafe, Api, Run } {
+        ready()
+        let at = alloc(1024)
+        let _ = Api.system_folder(at, 500)
+        let system = text_at(at)
+        free(at)
+        let r = run_tool_for("$system\\cmd.exe", "/d /c echo hello& exit 7", 10000)
+        assert r.0 == 7 && r.1.trim() == "hello"
+        let began = Api.tick()
+        assert run_tool_for("$system\\ping.exe", "-n 30 127.0.0.1", 700).0 == 1 && Api.tick() - began < 6000
+        assert run_tool_for("$system\\no such program.exe", "", 700).0 == -1
+    }
+}
+test "a VPN may not put a large part of the internet on its adapter" {
+    for ok in [("10.8.0.2", 24u8), ("10.8.0.2", 8), ("172.16.0.2", 12), ("192.168.1.2", 16), ("100.64.0.2", 10), ("198.18.0.2", 15), ("25.1.0.2", 16), ("5.6.7.8", 32)] { assert !too_wide(parse_ip(ok.0), ok.1) }
+    for bad in [("1.0.0.1", 1u8), ("10.8.0.2", 7), ("172.16.0.2", 11), ("192.168.1.2", 15), ("25.1.0.2", 15), ("10.8.0.2", 0)] { assert too_wide(parse_ip(bad.0), bad.1) }
+}
+test "only a pipe that belongs to administrators is taken for the app's" {
+    provide { std.Unsafe, Api, Pipe, Opener } {
+        let name = wide("\\\\.\\pipe\\OpenXNode.test.${Api.my_pid()}")
+        let door = Pipe.create(name, 3, 14, 1, 8192, 8192, 0, 0)
+        let p = Api.create_file(name, 0x12019B, 0, 0, 3, 0, 0)
+        assert door != INVALID && p != INVALID && !of_administrators(p)
+        let _ = Api.close_handle(p)
+        let _ = Api.close_handle(door)
+    }
+}
+test "a file's size is known, also while another program has it open" {
+    provide { std.Unsafe, Api } {
+        let at = alloc(1024)
+        let _ = Api.system_folder(at, 500)
+        let ping = "${text_at(at)}\\ping.exe"
+        free(at)
+        assert size_of(ping) > 1000 && size_of("$ping.no") == 0
+        let path = "${folder(APPDATA)}\\openxnode-size-${Api.my_pid()}.txt"
+        assert write_all(path, std.bytes.of_str("12345").view_of())
+        let f = Api.create_file(wide(path), 0xC0000000, 0, 0, 3, 0, 0) // for itself alone
+        assert f != INVALID && read_all(path, 100).is_empty() && size_of(path) == 5
+        let _ = Api.close_handle(f)
+        assert delete(path)
+    }
+}
+test "sign-ins for same-named profiles in different folders stay apart" {
+    assert cred_tag("C:\\a", "x.ovpn") != cred_tag("C:\\b", "x.ovpn")
+    assert cred_tag("C:\\a", "x.ovpn") == cred_tag("C:\\A", "X.ovpn") // case does not matter, and it is stable
+}
+
+/// What OpenXNode has just sent, or nothing.
+fn heard_by(sock: u64) -> str needs { std.Unsafe, Api, Net } {
+    if !readable(sock, 100) { return "" }
+    let m = alloc(500)
+    let n = Net.recv(sock, m, 500, 0)
+    let out: Vec<u8> = []
+    for i in 0..std.num.max(n, 0).to_u64() { out.push(r8(m + i)) }
+    free(m)
+    std.text.from_utf8_lossy(out.view_of())
+}
+test "OpenVPN starts on hold, hears one thing at a time, and is let go last" {
+    provide { std.Unsafe } { provide { Api, Net, Run, Log, Wall } {
+        ready()
+        let _ = Net.startup(0x0202, alloc(512))
+        let here = at_free_port(0x0100007F, 2)
+        let there = at_free_port(0x0100007F, 2)
+        let m = alloc(16)
+        w16(m, 2)
+        put_net16(m + 2, there.1)
+        w32(m + 4, 0x0100007F)
+        assert Net.connect(here.0, m, 16) == 0
+        let v = Vpn { slot: 9, dir: "", name: "x", config: "" }
+        let now = Api.tick()
+        v.heard = now
+        v.got_on = now
+        v.on_silence(here.0)
+        assert heard_by(there.0) == "" && !v.stuck // it may still be starting
+        assert v.on_line(here.0, ">INFO:OpenVPN Management Interface Version 7") && heard_by(there.0) == ""
+        assert v.on_line(here.0, ">HOLD:Waiting for hold release:0") && heard_by(there.0) == "state on\n" && heard_by(there.0) == ""
+        assert v.on_line(here.0, "SUCCESS: real-time state notification set to ON") && heard_by(there.0) == "hold off\n"
+        assert v.on_line(here.0, ">STATE:1,CONNECTING,,,,,,") && !v.begun && heard_by(there.0) == ""
+        assert v.on_line(here.0, "SUCCESS: hold flag set to OFF") && heard_by(there.0) == "hold release\n"
+        assert v.on_line(here.0, "SUCCESS: hold release succeeded") && heard_by(there.0) == ""
+        // It says nothing more, although it hasn't begun. Any question gets it going.
+        v.heard = now - 1500
+        v.on_silence(here.0)
+        assert heard_by(there.0) == "pid\n" && !v.stuck
+        v.heard = now - 1500
+        v.on_silence(here.0)
+        assert heard_by(there.0) == "" // one is enough until it answers
+        assert v.on_line(here.0, "SUCCESS: pid=1") && !v.waiting
+        v.got_on = now - 10500
+        v.on_silence(here.0)
+        assert v.stuck && v.problem.contains("stuck")
+        // Once it connects, silence is nothing unusual.
+        v.stuck = false
+        assert v.on_line(here.0, ">STATE:1,WAIT,,,,,,") && v.begun
+        v.heard = now - 60000
+        v.on_silence(here.0)
+        assert !v.stuck && heard_by(there.0) == ""
+        // If the greeting is lost, it goes on without it.
+        let w = Vpn { slot: 9, dir: "", name: "x", config: "", heard: now - 1500, got_on: now }
+        w.on_silence(here.0)
+        assert w.released && heard_by(there.0) == "state on\n"
+        assert w.on_line(here.0, ">HOLD:Waiting for hold release:0") && heard_by(there.0) == "" && w.queue.len() == 2
+        // A reply that never comes doesn't stop the rest for good.
+        w.sent = now - 6000
+        w.on_silence(here.0)
+        assert heard_by(there.0) == "hold off\n" && w.queue.len() == 1
+        say(9, 0, "")
+        let _ = Net.close(here.0)
+        let _ = Net.close(there.0)
+        free(m)
+    } }
 }

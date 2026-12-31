@@ -129,7 +129,7 @@ pub fn at_shelf_save(name: [u8], data: [u8]) -> u32 {
         let file = std.text.from_utf8_lossy(name)
         if !is_shelf_name(file) { return 0 }
         let at = shelf_folder()
-        if !plain_folder(at) { return 0 }
+        if !data_root_ok() || !plain_folder(at) { return 0 }
         let part = file.split("\\")
         for i in 0..part.len() - 1 { at = "$at\\${part[i]}"; if !plain_folder(at) { return 0 } }
         at = "$at\\${part[part.len() - 1]}"
@@ -142,7 +142,11 @@ pub fn at_shelf_save(name: [u8], data: [u8]) -> u32 {
 pub fn at_shelf_remove(name: [u8]) -> u32 {
     provide { std.Unsafe, Api } {
         let file = std.text.from_utf8_lossy(name)
-        if is_shelf_name(file) && delete("${shelf_folder()}\\$file") { 1 } else { 0 }
+        if !is_shelf_name(file) || !data_root_ok() || !plain_folder(shelf_folder()) { return 0 }
+        let at = shelf_folder()
+        let part = file.split("\\")
+        for i in 0..part.len() - 1 { at = "$at\\${part[i]}"; if !plain_folder(at) { return 0 } }
+        if delete("$at\\${part[part.len() - 1]}") { 1 } else { 0 }
     }
 }
 /// What is in a folder: "d<tab>name" for each folder and "f<tab>name" for each .ovpn file. `deep`: only the files,

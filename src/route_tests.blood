@@ -60,12 +60,46 @@ fn fresh() needs { std.Unsafe, Api, Net, Fake } {
     ready()
     let _ = Api.fill(ROUTE, 0, 0x200000)
     let _ = Api.fill(PORTS, 0, 0x180000)
+    let _ = Api.fill(OPENERS, 0, 0x200000)
     let m = alloc(512)
     let _ = Net.startup(0x0202, m)
     free(m)
     w64(DV_SEND, Fake.send().raw())
     w64(DV_SUMS, Fake.sums().raw())
     w64(DRIVER, 1)
+}
+/// The relay's sockets, but its door only opens to this PC itself. A program that opens one to the network makes Windows
+/// Firewall ask the user, and these tests are a new program every time.
+fn open_relay_here() -> bool needs { std.Unsafe, Api, Net } {
+    if !open_sockets() { return false }
+    let _ = Net.close(r64(LISTENER) - 1)
+    let door = at_free_port(HERE, 1)
+    w64(LISTENER, door.0 + 1)
+    w32(RELAY_PORT, door.1.to_u32())
+    no_waiting(door.0) && open_door()
+}
+/// A socket at a free port of ::1, which is this PC itself over IPv6. Windows' lists have it with its owner like any other, and
+/// `tcp_owner` and `tcp_listener` find it there by its port.
+fn at_inner_port() -> (u64, u16) needs { std.Unsafe, Api, Net } {
+    let s = Net.socket(23, 1, 0)
+    let m = alloc(28)
+    w16(m, 23)
+    w8(m + 23, 1)
+    let len: i32 = 28
+    let ok = Net.bind(s, m, 28) == 0 && Net.name(s, m, mut len) == 0
+    let port = if ok { net16(m + 2) } else { 0 }
+    free(m)
+    (s, port)
+}
+/// Connects one of those to another. False if that went wrong.
+fn connect_inner(s: u64, port: u16) -> bool needs { std.Unsafe, Api, Net } {
+    let m = alloc(28)
+    w16(m, 23)
+    put_net16(m + 2, port)
+    w8(m + 23, 1)
+    let ok = Net.connect(s, m, 28) == 0
+    free(m)
+    ok
 }
 /// A socket at a free port of `address`. Gives it with its port.
 fn at_free_port(address: u32, kind: i32) -> (u64, u16) needs { std.Unsafe, Api, Net } {
@@ -220,6 +254,12 @@ test "this PC and its network are near, the internet is not" {
     } }
 }
 
+test "only private ranges count as a home network" {
+    // 10/8, 172.16-31, 192.168 are near; public addresses never are, even the ones next to them.
+    assert is_private4(0x0A000001) && is_private4(0xAC100001) && is_private4(0xAC1F0001) && is_private4(0xC0A80001) && is_private4(0x64400001) && is_private4(0x647FFFFF)
+    assert !is_private4(0x08080808) && !is_private4(0xAC0F0001) && !is_private4(0xAC200001) && !is_private4(0x01020304) && !is_private4(0x643F0001) && !is_private4(0x64800001)
+}
+
 test "everyone else's packets pass untouched" {
     provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
         fresh()
@@ -273,7 +313,7 @@ test "a datagram goes out through the VPN's adapter, and the answer comes back t
         let m = alloc(512)
         w16(m, 2)
         w32(m + 4, 0x08080808)
-        if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) == 0 { // needs a network
+        if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) == 0 {
             let me = r32(m + 204)
             let v = vpn(2)
             w32(v + V_ADDRESS, me)
@@ -319,7 +359,7 @@ test "a datagram goes out through the VPN's adapter, and the answer comes back t
             w64(cache + 8, Api.tick())
             assert on_packet(p, 33, a) == DROP && route_count(2, 2) == 1 // blocked, not leaked
             let _ = Net.close(server.0)
-        }
+        } else { assert false } // this PC has no network
         free(m)
     } }
 }
@@ -327,7 +367,7 @@ test "a datagram goes out through the VPN's adapter, and the answer comes back t
 test "a connection goes through the relay whole, in both directions, and ends with its VPN" {
     provide { std.Unsafe } { provide { Api, Net, Fake, Setup, Run } {
         fresh()
-        assert open_sockets() && open_door()
+        assert open_relay_here()
         let v = vpn(1)
         w32(v + V_ADDRESS, HERE)
         w32(v + V_INDEX, 1)
@@ -353,6 +393,7 @@ test "a connection goes through the relay whole, in both directions, and ends wi
         w32(m + 4, HERE)
         assert Net.connect(app.0, m, 16) == 0
         assert no_waiting(app.0)
+        let len: i32 = 16
 
         let total: u64 = 6_000_000
         let sent: u64 = 0
@@ -402,6 +443,36 @@ test "a connection goes through the relay whole, in both directions, and ends wi
         assert readable(app2.0, 5000) && Net.recv(app2.0, m, 10, 0) == -1 // cut off, not closed politely
         let _ = Net.close(app2.0)
         assert Api.wait(echo2, 5000) == 0
+
+        // A server that never ends its side after the app has: that is given up after a long silence, and not before.
+        w32(v + V_ADDRESS, HERE)
+        let app3 = at_free_port(HERE, 1)
+        let f3 = alloc(FLOW_SIZE)
+        w32(f3 + F_ADDRESS, HERE)
+        w32(f3 + F_STAND_IN, HERE)
+        w16(f3 + F_PORT, app3.1)
+        w16(f3 + F_TO_PORT, server.1)
+        w32(f3 + F_SLOT, 1)
+        w64(f3 + F_SEEN, Api.tick())
+        Api.lock(FLOW_LOCK)
+        w64(flow_list(HERE, app3.1), f3)
+        Api.unlock(FLOW_LOCK)
+        put_net16(m + 2, r32(RELAY_PORT).to_u16())
+        w16(m, 2)
+        w32(m + 4, HERE)
+        assert Net.connect(app3.0, m, 16) == 0
+        let quiet = Net.accept(server.0, m + 32, mut len)
+        assert quiet != INVALID
+        let _ = Net.shutdown(app3.0, 1)
+        assert readable(quiet, 5000) && Net.recv(quiet, m, 10, 0) == 0
+        Api.sleep(1500) // the relay looks once a second
+        assert r64(CONN_COUNT) == 1
+        w64(r64(CONNS) + C_HEARD, 1)
+        wake()
+        for _ in 0..50u64 { if r64(CONN_COUNT) == 0 { break }; Api.sleep(100) }
+        assert r64(CONN_COUNT) == 0
+        let _ = Net.close(quiet)
+        let _ = Net.close(app3.0)
 
         // Nobody that isn't expected gets in.
         let stranger = at_free_port(HERE, 1)
@@ -564,13 +635,10 @@ test "a chosen app's connections from before its VPN are ended, and everyone els
         let len: i32 = 16
         if Net.connect(me, m, 16) == 0 && Net.name(me, m + 16, mut len) == 0 {
             let here = r32(m + 20)
-            let door = at_free_port(here, 1)
+            let door = at_inner_port()
             let _ = Net.listen(door.0, 1)
-            let app = at_free_port(here, 1)
-            w16(m, 2)
-            put_net16(m + 2, door.1)
-            w32(m + 4, here)
-            assert Net.connect(app.0, m, 16) == 0
+            let app = at_inner_port()
+            assert door.1 != 0 && connect_inner(app.0, door.1)
             let p = m + 32
             let a = m + 200
             w32(a + 8, OUTBOUND)
@@ -598,7 +666,7 @@ test "a chosen app's connections from before its VPN are ended, and everyone els
             w64(session(2) + S_ID, 0)
             let _ = Net.close(app.0)
             let _ = Net.close(door.0)
-        }
+        } else { assert false } // this PC has no network
         let _ = Net.close(me)
         free(m)
     } }
@@ -688,6 +756,105 @@ test "a port belongs to whoever has it at that address" {
     }
 }
 
+/// Notes that a program opened a port, and is gone by now.
+fn was_opened(proto: u8, port: u16, slot: i32) needs { std.Unsafe, Api } {
+    let o = opened(proto, port)
+    w32(o, 0x7FFFFFF0)
+    w32(o + 4, slot.to_u32())
+    w64(o + 8, Api.tick())
+}
+test "what a program sent last goes where it belongs, even if the program is gone already" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        call_far(FAR)
+        w32(G_ON, 1)
+        vpn_apps(2, "C:\\somewhere\\app.exe") // its VPN is down, so what belongs to it is stopped
+        let p = alloc(300)
+        let a = p + 200
+        w32(a + 8, OUTBOUND)
+        // Nobody knows whose these are: they pass, as for every program without a VPN.
+        assert on_packet(p, make4(p, 17, LAN, 41001, FAR, 500, 0), a) == PASS && on_packet(p, make4(p, 6, LAN, 41001, FAR, 443, 0x02), a) == PASS
+        was_opened(17, 41002, 2)
+        assert on_packet(p, make4(p, 17, LAN, 41002, FAR, 500, 0), a) == DROP
+        was_opened(6, 41002, 2)
+        assert on_packet(p, make4(p, 6, LAN, 41002, FAR, 443, 0x02), a) == DROP
+        was_opened(17, 41003, NO_VPN) // a program that nobody chose
+        assert on_packet(p, make4(p, 17, LAN, 41003, FAR, 500, 0), a) == PASS
+        // What is known of a port from a moment ago is not true for the next program there.
+        know_udp(LAN, 41004, NO_VPN)
+        assert on_packet(p, make4(p, 17, LAN, 41004, FAR, 500, 0), a) == PASS
+        was_opened(17, 41004, 2)
+        assert on_packet(p, make4(p, 17, LAN, 41004, FAR, 500, 0), a) == DROP
+        // With the whole PC on a VPN, one that is kept out still is.
+        vpn_apps(2, "*")
+        was_opened(17, 41005, NO_VPN)
+        w64(opened(17, 41005) + 8, Api.tick() + 1000)
+        assert on_packet(p, make4(p, 17, LAN, 41005, FAR, 500, 0), a) == PASS && on_packet(p, make4(p, 17, LAN, 41006, FAR, 500, 0), a) == DROP
+        vpn_apps(2, "")
+        w32(G_ON, 0)
+        free(p)
+    } }
+}
+test "a program that makes its own packets doesn't hold up the others" {
+    provide { std.Unsafe, Api } {
+        ready()
+        w64(WAITED_AT, 0)
+        let often: u64 = 0
+        for _ in 0..500u64 { if may_wait() { often += 1 } }
+        assert often >= 30 && often <= 60 // a new second may have begun
+    }
+}
+test "the driver's words about a port are taken apart" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        let a = alloc(80)
+        w8(a + 8, 3)
+        w8(a + 9, 3)
+        w32(a + 32, 4) // Windows itself
+        w16(a + 68, 41010)
+        w8(a + 72, 17)
+        note_opened(a)
+        assert opener(17, 41010).0 == 4 && opener(17, 41010).1 == NO_VPN && opener(17, 41010).2 != 0 && opener(6, 41010).0 == 0
+        w32(a + 32, Api.my_pid()) // this program's own are known in another way
+        note_opened(a)
+        assert opener(17, 41010).0 == 0
+        w8(a + 9, 4) // not about opening
+        w32(a + 32, 4)
+        note_opened(a)
+        assert opener(17, 41010).0 == 0
+        free(a)
+    } }
+}
+
+test "Windows' own lookups go with the whole PC's VPN, even if nobody can tell who asked" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        assert !lookups_watched()
+        vpn_apps(2, "*")
+        assert whole_starts(2)
+        let p = alloc(400)
+        let a = p + 300
+        w32(a + 8, OUTBOUND)
+        let q: Vec<u8> = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1]
+        ip4_head(p, 28 + q.len(), 17, LAN, FAR)
+        put_net16(p + 20, 40777)
+        put_net16(p + 22, 53)
+        put_net16(p + 24, (8 + q.len()).to_u16())
+        for i in 0..q.len() { w8(p + 28 + i, q[i]) }
+        assert on_packet(p, 28 + q.len(), a) == PASS // it is down, and OpenVPN has to find its server
+        w32(vpn(2) + V_ADDRESS, HERE)
+        w32(vpn(2) + V_INDEX, 1)
+        w32(vpn(2) + V_DNS, HERE)
+        assert on_packet(p, 28 + q.len(), a) == DROP
+        let one = r64(ASSOCS)
+        assert one != 0 && r32(one + A_DNS) == 1 && r32(one + A_SLOT) == 2
+        sweep_assocs(true)
+        vpn_apps(2, "")
+        fresh()
+        free(p)
+    } }
+}
+
 test "this program knows its own sockets on the VPNs' adapters by their ports" {
     provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
         fresh()
@@ -734,7 +901,7 @@ test "a program that sends from another VPN's adapter still goes through the VPN
         let m = alloc(700)
         w16(m, 2)
         w32(m + 4, FAR)
-        if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) == 0 { // needs a network
+        if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) == 0 {
             // This PC's own address stands in for that of VPN 2, which has the whole PC. VPN 1 comes before it.
             let me = r32(m + 204)
             let first: u32 = 0x0505070A
@@ -804,7 +971,7 @@ test "a program that sends from another VPN's adapter still goes through the VPN
             sweep_assocs(true)
             sweep_flows(true)
             let _ = Net.close(server.0)
-        }
+        } else { assert false } // this PC has no network
         free(m)
     } }
 }
@@ -820,13 +987,10 @@ test "an app that is kept out of the whole PC's VPN stays off every VPN's adapte
         let len: i32 = 16
         if Net.connect(me, m, 16) == 0 && Net.name(me, m + 16, mut len) == 0 {
             let here = r32(m + 20)
-            let door = at_free_port(here, 1)
+            let door = at_inner_port()
             let _ = Net.listen(door.0, 1)
-            let app = at_free_port(here, 1)
-            w16(m, 2)
-            put_net16(m + 2, door.1)
-            w32(m + 4, here)
-            assert Net.connect(app.0, m, 16) == 0
+            let app = at_inner_port()
+            assert door.1 != 0 && connect_inner(app.0, door.1)
             let p = m + 32
             let a = m + 300
             w32(a + 8, OUTBOUND)
@@ -854,7 +1018,7 @@ test "an app that is kept out of the whole PC's VPN stays off every VPN's adapte
             vpn_pid(7, 0)
             let _ = Net.close(app.0)
             let _ = Net.close(door.0)
-        }
+        } else { assert false } // this PC has no network
         let _ = Net.close(me)
         free(m)
     } }
@@ -871,7 +1035,7 @@ test "a chosen app may answer whoever reaches it through its own VPN" {
         let len: i32 = 16
         if Net.connect(me, m, 16) == 0 && Net.name(me, m + 16, mut len) == 0 {
             let here = r32(m + 20)
-            let door = at_free_port(here, 1)
+            let door = at_inner_port()
             let _ = Net.listen(door.0, 1)
             let p = m + 32
             let a = m + 300
@@ -892,8 +1056,82 @@ test "a chosen app may answer whoever reaches it through its own VPN" {
             vpn_pid(5, 0)
             w64(session(3) + S_ID, 0)
             let _ = Net.close(door.0)
-        }
+        } else { assert false } // this PC has no network
         let _ = Net.close(me)
         free(m)
+    } }
+}
+
+test "a program that has ended keeps the VPN it had" {
+    provide { std.Unsafe } { provide { Api, Net } {
+        ready()
+        let gone: u32 = 0x7FFFFFF0 // no process has that number
+        assert has_ended(gone) && !has_ended(Api.my_pid()) && !has_ended(4)
+        let known = KNOWN + (gone.to_u64() >> 2 & (KNOWN_COUNT - 1)) * 16
+        // Nobody knows it: that only matters while an app belongs to a VPN.
+        assert vpn_of(gone) == NO_VPN
+        vpn_apps(3, "C:\\gone.exe")
+        assert vpn_of(gone) == NOWHERE && r32(vpn(NOWHERE) + V_ADDRESS) == 0
+        w32(vpn(3) + V_KIND, SPEED) // its group only uses networks, which hide nothing
+        assert vpn_of(gone) == NO_VPN
+        w32(vpn(3) + V_KIND, 0)
+        // It was looked at before it ended.
+        for it in [(3i32, 3i32), (NO_VPN, NO_VPN), (KEPT_OUT, NO_VPN)] {
+            w32(known, gone)
+            w32(known + 4, it.0.to_u32())
+            assert vpn_of(gone) == it.1
+        }
+        // Another program had that number before, and Windows still says when this one started.
+        w32(known + 4, NO_VPN.to_u32())
+        w64(known + 8, 1000)
+        assert of_gone(gone, 1000) == NO_VPN && of_gone(gone, 2000) == NOWHERE
+        // The same for the port that it opened last.
+        w32(known + 4, 3)
+        let a = alloc(80)
+        w8(a + 9, 3)
+        w32(a + 32, gone)
+        w16(a + 68, 41011)
+        w8(a + 72, 17)
+        note_opened(a)
+        assert opener(17, 41011).1 == 3 && gone_slot(17, 41011).0 == 3
+        free(a)
+        vpn_apps(3, "")
+        assert vpn_of(gone) == NO_VPN
+    } }
+}
+
+test "a packet with the address of a VPN that is down goes nowhere" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        route_set_vpn(2, 0x0200080A, 7)
+        let p = alloc(400)
+        let a = p + 300
+        w32(a + 8, OUTBOUND)
+        let n = make_question(p, 0x0200080A, 40900, FAR)
+        assert on_packet(p, n, a) != DROP
+        route_set_vpn(2, 0, 0)
+        assert is_gone_address(0x0200080A, 0) && !is_gone_address(LAN, 0) && !is_gone_address(0, 0) && on_packet(p, n, a) == DROP
+        w32(a + 8, 0) // what comes in is another matter
+        assert on_packet(p, n, a) != DROP
+        // The same address again, also for another VPN.
+        w32(a + 8, OUTBOUND)
+        route_set_vpn(5, 0x0200080A, 7)
+        assert !is_gone_address(0x0200080A, 0) && on_packet(p, n, a) != DROP
+        route_set_vpn(5, 0, 0)
+        assert is_gone_address(0x0200080A, 0)
+        route_set_vpn(5, 0x0300080A, 7) // this VPN is up again, with another address
+        assert !is_gone_address(0x0200080A, 0)
+        route_set_vpn(5, 0, 0)
+        // Another adapter really has the address now: here 127.0.0.1, which every Windows has on its adapter 1.
+        let own: u32 = 0x0100007F
+        route_set_vpn(5, own, 7)
+        route_set_vpn(5, 0, 0)
+        assert !is_gone_address(own, 1) && is_gone_address(own, 7)
+        w32(TIES + 20, 2) // but while our own adapter is still being taken away, nothing goes
+        assert is_gone_address(own, 1)
+        w32(TIES + 20, 0)
+        w32(GONE_ADDRESSES + 20, 0)
+        free(p)
+        fresh()
     } }
 }

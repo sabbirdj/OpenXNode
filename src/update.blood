@@ -28,6 +28,7 @@ shareable extern service Http {
     fn receive(req: u64, zero: u64) -> i32 = "WinHttpReceiveResponse"
     fn header(req: u64, what: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
     fn read(req: u64, to: u64, cap: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn option(handle: u64, what: u32, data: u64, size: u32) -> i32 = "WinHttpSetOption"
     fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
     fn version_size(@ptr path: [u16], mut junk: u32) -> u32 = "GetFileVersionInfoSizeW"
     fn version_info(@ptr path: [u16], zero: u32, n: u32, out: u64) -> i32 = "GetFileVersionInfoW"
@@ -146,7 +147,7 @@ fn ask_web(address: str, most: u64, headers: str) -> (u32, Vec<u8>) needs { std.
         let got: u32 = 0
         if Http.read(req, addr_of(chunk.view_of()), 65536, mut got) == 0 { return none }
         if got == 0 { break }
-        if out.len() + got.to_u64() > most { return none }
+        if out.len() + got.to_u64() > most { return (1, []) } // 1: too large. Not 0, so one big file doesn't look like the internet being down
         out.push_bytes(chunk.view_of()[0..got.to_u64()])
     }
     (code, move out)
@@ -175,7 +176,7 @@ fn check_update() -> bool needs { std.Unsafe, Api, Http } {
     Api.unlock(UP_LOCK)
     true
 }
-fn download_update() -> bool needs { std.Unsafe, Api, Http } {
+fn download_update() -> bool needs { std.Unsafe, Api, Http, Cng } {
     let at = home()
     if at.is_empty() { return false } // not installed: the user gets it from the web page
     let version = get_text(UP_NEWEST)
@@ -184,10 +185,7 @@ fn download_update() -> bool needs { std.Unsafe, Api, Http } {
     set_state(UP_DOWNLOADING)
     let data = fetch("$UPDATE_SITE/download/v$version/$SETUP_NAME", MOST_BYTES)
     if data.is_empty() { return failed("The update didn't finish downloading.") }
-    let h = std.crypto.Sha256.new()
-    h.update(data.view_of())
-    let sum = std.enc.hex_32(h.finish())
-    if sum != get_text(UP_SUM) { return failed("The update was not the expected file, so it was not used.") }
+    if sha256(data.view_of()) != .Some(get_text(UP_SUM)) { return failed("The update was not the expected file, so it was not used.") }
     let part = "$path.part"
     if !write_all(part, data.view_of()) { let _ = delete(part); return failed("Couldn't write the update to disk.") }
     if file_version(part) != version_number(version) { let _ = delete(part); return failed("The update was not the expected file, so it was not used.") }
@@ -197,7 +195,7 @@ fn download_update() -> bool needs { std.Unsafe, Api, Http } {
 }
 @c_fn("update_main")
 pub fn update_main(what: u64) -> u32 {
-    provide { std.Unsafe, Api, Http } {
+    provide { std.Unsafe, Api, Http, Cng } {
         let found = if what == 2 { !get_text(UP_NEWEST).is_empty() } else { check_update() }
         if found && what != 0 { let _ = download_update() }
         Api.lock(UP_LOCK)
@@ -257,19 +255,19 @@ fn run_update(then: u32) -> bool needs { std.Unsafe, Api, Http } {
     let more = if then == 2 { " /open /tray" } else if then != 0 { " /open" } else { "" }
     start_program(path, "\"$path\" /S$more")
 }
-/// The release page. Explorer opens it, so that the browser doesn't run as administrator.
-@export("at_update_page")
-pub fn at_update_page() {
-    provide { std.Unsafe, Api } {
-        let at = alloc(1024)
-        let _ = Api.windows_folder(at, 500)
-        let explorer = "${text_at(at)}\\explorer.exe"
-        free(at)
-        let page = wide("\"$UPDATE_SITE/latest\"")
-        let _ = Api.shell_execute(0, wide("open"), wide(explorer), addr_of16(page.view_of()), 0, 1)
-        keep(page)
-    }
+/// Has Explorer open something, so that it doesn't run as administrator.
+fn open_page(what: str) needs { std.Unsafe, Api } {
+    let at = alloc(1024)
+    let _ = Api.windows_folder(at, 500)
+    let explorer = "${text_at(at)}\\explorer.exe"
+    free(at)
+    let page = wide("\"$what\"")
+    let _ = Api.shell_execute(0, wide("open"), wide(explorer), addr_of16(page.view_of()), 0, 1)
+    keep(page)
 }
+/// The release page.
+@export("at_update_page")
+pub fn at_update_page() { provide { std.Unsafe, Api } { open_page("$UPDATE_SITE/latest") } }
 /// 0: not just updated. 1: updated. 2: the update didn't go in.
 @export("at_updated")
 pub fn at_updated() -> u32 { provide { std.Unsafe, Api } { ready(); r32(UP_RESULT) } }

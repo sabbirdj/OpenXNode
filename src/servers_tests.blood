@@ -1,0 +1,119 @@
+namespace openxnode.win
+
+/// A DNS question for example.com from a port at an address to a server, as a packet. Gives its length.
+fn make_question(p: u64, from: u32, port: u16, to: u32) -> u64 needs { std.Unsafe } {
+    let q: Vec<u8> = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1]
+    ip4_head(p, 28 + q.len(), 17, from, to)
+    put_net16(p + 20, port)
+    put_net16(p + 22, 53)
+    put_net16(p + 24, (8 + q.len()).to_u16())
+    for i in 0..q.len() { w8(p + 28 + i, q[i]) }
+    28 + q.len()
+}
+fn no_rules() needs { std.Unsafe, Api } { let _ = set_rules("") }
+
+test "each app gets the DNS server of its group" {
+    provide { std.Unsafe, Api } {
+        ready()
+        let me = Api.my_pid()
+        let mine = my_path()
+        assert set_rules("1.1.1.1,1.0.0.1\tC:\\a.exe\n9.9.9.9\tC:\\b.exe\n1.1.1.1,1.0.0.1\tC:\\c.exe\n")
+        assert r64(RULES_COUNT) == 2 && whole_rule() == NO_RULE && r64(r64(RULES + R_APPS)) == 2
+        assert rule_server(0) == 0x01010101 && rule_server(1) == 0x09090909
+        for it in [("C:\\a.exe", 0i32), ("c:\\B.EXE", 1), ("C:\\c.exe", 0)] { let w = wide(it.0); assert in_set(r64(rule_at(it.1) + R_APPS), addr_of16(w.view_of())); keep(w) }
+        assert dns_rule(me, NO_VPN) == NO_RULE && dns_rule(4, NO_VPN) == NO_RULE && dns_rule(0, NO_VPN) == NO_RULE
+        // For the whole PC: every program, but none that has a VPN of its own.
+        assert set_rules("8.8.8.8\t*\n-\tC:\\out.exe\n") && whole_rule() == 0
+        assert dns_rule(4, whole_slot()) == 0 && dns_rule(0, whole_slot()) == 0 && dns_rule(4, 3) == NO_RULE
+        // OpenVPN's own lookups are left alone.
+        vpn_pid(5, 4)
+        assert dns_rule(4, whole_slot()) == NO_RULE
+        vpn_pid(5, 0)
+        // What makes no sense is left out, and said.
+        assert !set_rules("nonsense\tC:\\a.exe\n") && r64(RULES_COUNT) == 0
+        let many: str = ""
+        for i in 0..MOST_SERVERS + 1 { many.push("10.0.0.${i + 1}\tC:\\$i.exe\n") }
+        assert !set_rules(many) && r64(RULES_COUNT) == MOST_SERVERS
+        no_rules()
+        assert r64(RULES_COUNT) == 0 && dns_rule(me, NO_VPN) == NO_RULE && !mine.is_empty()
+    }
+}
+
+test "the second address of a DNS server helps out for a while, and nobody else does" {
+    provide { std.Unsafe, Api } {
+        ready()
+        assert set_rules("1.1.1.1,1.0.0.1\tC:\\a.exe\n9.9.9.9\tC:\\b.exe\n")
+        for i in 0..2i32 { w32(vpn(direct(i)) + V_DNS_WAITING, 5); w64(vpn(direct(i)) + V_DNS_SINCE, Api.tick() - 5000) }
+        assert rule_server(0) == 0x01000001 && rule_server(0) == 0x01000001 // 1.0.0.1, and it stays there
+        assert rule_server(1) == 0x09090909 // it has no second one, so it is asked again
+        w64(rule_at(0) + R_SECOND_UNTIL, 0)
+        assert rule_server(0) == 0x01010101
+        no_rules()
+    }
+}
+
+test "a lookup goes to the app's DNS server, with a VPN and without one" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        no_rules()
+        let p = alloc(400)
+        let a = p + 300
+        w32(a + 8, OUTBOUND)
+        let n = make_question(p, LAN, 40888, FAR)
+        assert !lookups_watched() && on_packet(p, n, a) == PASS // nobody has a rule
+        // Every program without a VPN: over the network that Windows uses. This PC itself stands in for the server.
+        assert set_rules("127.0.0.1\t*\n")
+        assert on_packet(p, n, a) == DROP
+        let one = r64(ASSOCS)
+        assert one != 0 && r32(one + A_SLOT).to_i32() == direct(0) && r32(one + A_RULE) == 1 && r32(one + A_SERVER) == HERE && r32(vpn(direct(0)) + V_ADDRESS) == HERE
+        assert on_packet(p, n, a) == DROP && r64(ASSOCS) == one // the same socket again
+        sweep_assocs(true)
+        // Names of the home network stay there.
+        for i in 0..11u64 { w8(p + 41 + i, 0) }
+        w8(p + 40, 3)
+        for i in 0..3u64 { w8(p + 41 + i, "nas".byte(i)) }
+        assert on_packet(p, n, a) == PASS && r64(ASSOCS) == 0
+        // With the whole PC on a VPN, the lookup takes that VPN.
+        let _ = make_question(p, LAN, 40888, FAR)
+        vpn_apps(2, "*")
+        assert whole_starts(2) && set_rules("9.9.9.9\t*\n")
+        assert on_packet(p, n, a) == PASS // it is down, and OpenVPN has to find its server
+        w32(vpn(2) + V_ADDRESS, HERE)
+        w32(vpn(2) + V_INDEX, 1)
+        assert on_packet(p, n, a) == DROP
+        let two = r64(ASSOCS)
+        assert two != 0 && r32(two + A_SLOT) == 2 && r32(two + A_SERVER) == 0x09090909 && r32(two + A_RULE) == 1
+        assert r32(vpn(direct(0)) + V_DNS_WAITING) == 1 && r32(vpn(2) + V_DNS_WAITING) == 0
+        sweep_assocs(true)
+        vpn_apps(2, "")
+        no_rules()
+        fresh()
+        free(p)
+    } }
+}
+
+test "who asked for a name also says which DNS server it is for" {
+    provide { std.Unsafe, Api } {
+        ready()
+        let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
+        let at = alloc(256)
+        for i in 0..7u64 { w8(at + i, "a.b.com".byte(i)) }
+        remember(at, NO_VPN, 3)
+        assert who_asked(at) == (NO_VPN, 3)
+        remember(at, 2, NO_RULE)
+        assert who_asked(at) == (2, NO_RULE)
+        remember(at, NO_VPN, 3) // another app asks for the same name. The one on a VPN must not get out with it
+        assert who_asked(at) == (2, NO_RULE)
+        w64(ASKED + 256, Api.tick() - REMEMBER - 1)
+        remember(at, NO_VPN, 3)
+        assert who_asked(at) == (NO_VPN, 3)
+        free(at)
+        let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
+    }
+}
+
+test "there is room for the DNS servers behind the VPNs" {
+    assert VPNS + (DIRECT.to_u64() + MOST_SERVERS) * 64 <= LOCAL_CACHE && RULES + MOST_SERVERS * RULE_ROOM <= UPDATE && RULES_LOCK >= HELD + HELD_MOST * HELD_SIZE
+    assert line_at(MAX_VPNS.to_i32() - 1, MOST_LINES.to_i32() - 1) + 64 <= GIVEN && GIVEN + 2048 * 16 <= CONNS && FLOWS + 4096 * 8 <= NET_LINES
+    assert network_kind(openxnode.graph.ONLY_DNS) == ONLY_DNS && DIRECT > NOWHERE
+}

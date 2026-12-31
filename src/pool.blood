@@ -1,0 +1,105 @@
+/// Several VPNs side by side for the same apps. Each of them is an ordinary VPN with a thread of its own (session.blood) and
+/// no apps. This one has the apps, and its lines are the addresses of those VPNs, the way the lines of a Combine node are
+/// networks. So the router gives each connection one of them: the next one every time, or always the same one for a site.
+namespace openxnode.win
+
+/// What `at_start` was told: "networks=vpns-each|<session>|<session>".
+fn pool_members(config: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for name in network_names(config) { let id = std.num.parse_u64(name) ?? 0; if id != 0 { out.push(id) } }
+    out
+}
+/// Takes over which VPNs are up. Gives how many are, and how many have given up.
+fn pool_look(slot: u64, members: Vec<u64>) -> (u64, u64) needs { std.Unsafe, Api, Net } {
+    let up: u64 = 0
+    let gone: u64 = 0
+    let changed = false
+    for i in 0..MOST_LINES {
+        let m = if i < members.len() { find_session(members[i]) } else { MAX_VPNS }
+        let address: u32 = if m < MAX_VPNS { r32(vpn(m.to_i32()) + V_ADDRESS) } else { 0 }
+        if address != 0 {
+            up += 1
+            if route_set_line(slot, i, address, r32(vpn(m.to_i32()) + V_INDEX), r32(vpn(m.to_i32()) + V_DNS)) { changed = true }
+            continue
+        }
+        if route_set_line(slot, i, 0, 0, 0) { changed = true }
+        if i >= members.len() { continue }
+        let state = if m < MAX_VPNS { r32(session(m) + S_STATE) } else { ST_OFF }
+        if state == ST_BLOCKED || state == ST_LOST || state == ST_ERROR || state == ST_OFF { gone += 1 }
+    }
+    if changed { route_lines_set(slot) }
+    (up, gone)
+}
+/// What the node says, and then each VPN with how it is doing (2: on, 1: on its way, 0: failed) and its bytes a second. `bytes`:
+/// what their adapters had counted `ms` ago.
+fn pool_text(members: Vec<u64>, text: str, mut bytes: Vec<u64>, ms: u64) -> str needs { std.Unsafe, Api, Net } {
+    let out = text.clone()
+    for i in 0..members.len() {
+        let m = find_session(members[i])
+        let state = if m < MAX_VPNS { r32(session(m) + S_STATE) } else { ST_OFF }
+        let now = if state == ST_ON { network_bytes(r32(vpn(m.to_i32()) + V_INDEX)) } else { 0 }
+        let rate = if bytes[i] != 0 && now > bytes[i] { (now - bytes[i]) * 1000 / std.num.max(ms, 1) } else { 0 }
+        bytes[i] = now
+        let how: u32 = if state == ST_ON { 2 } else if state == ST_BLOCKED || state == ST_LOST || state == ST_ERROR || state == ST_OFF { 0 } else { 1 }
+        out.push("\t${members[i]}|$how|$rate")
+    }
+    out
+}
+/// The thread of such a node, for as long as it is switched on.
+fn use_pool(slot: u64) needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    let v = take_profile(slot)
+    let problem = ""
+    let joined = false
+    loop {
+        problem = route_join(slot)
+        joined = problem.is_empty()
+        w32(G_SHUT, if joined { 0 } else { 1 })
+        guard_changed()
+        if joined || !guard_on() { break }
+        say(slot, ST_BLOCKED, "$problem Its apps stay offline until you turn it off.")
+        let _ = stopping(slot, INFINITE)
+        if !swapped(slot) { break }
+        v = take_profile(slot) // another try
+    }
+    for i in 0..MOST_LINES { let l = line_at(slot.to_i32(), i.to_i32()); w32(l + L_OPEN, 0); w32(l + L_DIRECT, 0); w32(l + L_RATE, 0); w64(l + L_HEARD, 0) }
+    route_recheck()
+    let was_on = false
+    let began = Api.tick()
+    while joined {
+        let members = pool_members(v.config)
+        let said: u64 = INVALID
+        let told: u64 = 0
+        let bytes: Vec<u64> = []
+        for _ in members { bytes.push(0) }
+        while !stopping(slot, 200) {
+            let it = pool_look(slot, members)
+            let n = members.len()
+            // Its VPNs are started a moment after it, so at first none of them being there means nothing.
+            let failed = it.0 == 0 && it.1 == n && age(Api.tick(), began) > 3000
+            if it.0 > 0 { was_on = true }
+            let now = it.0 << 1 | (if failed { 1 } else { 0 })
+            let tick = Api.tick()
+            if now == said && (failed || age(tick, told) < 1000) { continue }
+            let ms = age(tick, told)
+            said = now
+            told = tick
+            if it.0 > 0 { say(slot, ST_ON, pool_text(members, "", mut bytes, ms)) }
+            else if !failed { say(slot, if was_on { ST_RECONNECTING } else { ST_CONNECTING }, pool_text(members, if was_on { "All of its VPNs are down. Its apps wait until one is back." } else { "Connecting $n VPNs" }, mut bytes, ms)) }
+            else if guard_on() || was_on { say(slot, if was_on { ST_LOST } else { ST_BLOCKED }, "None of its VPNs could connect. Its apps stay offline until you turn it off.") }
+            else { problem = "None of its VPNs could connect."; break }
+        }
+        if !problem.is_empty() || !swapped(slot) { break }
+        v = take_profile(slot)
+        began = Api.tick()
+        route_recheck()
+    }
+    vpn_apps(slot, "")
+    if joined {
+        for i in 0..MOST_LINES { let _ = route_set_line(slot, i, 0, 0, 0) }
+        route_lines_set(slot)
+        route_leave(slot)
+    }
+    w32(vpn(slot.to_i32()) + V_KIND, 0)
+    forget_table()
+    if stopping(slot, 0) || problem.is_empty() { say(slot, ST_OFF, "") } else { say(slot, ST_ERROR, problem) }
+}

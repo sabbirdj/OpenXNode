@@ -3,6 +3,8 @@ namespace openxnode
 
 const KIND_PROFILE: u32 = 0
 const KIND_APP: u32 = 1
+const KIND_OPEN: u32 = 2 // a canvas
+const KIND_SAVE: u32 = 3
 
 const OFF: u32 = 0
 const CONNECTING: u32 = 1
@@ -42,6 +44,9 @@ const TRAY_DISCONNECT: i32 = 2
 const TRAY_SETTINGS: i32 = 3
 const TRAY_QUIT: i32 = 4
 
+/// Added to the most letters of a text that is being edited: it is a password. SECRET in window.blood is the same.
+const SECRET: u32 = 0x10000
+
 const UP_IDLE: u32 = 0
 const UP_CHECKING: u32 = 1
 const UP_CURRENT: u32 = 2
@@ -53,6 +58,9 @@ const UP_FAILED: u32 = 6
 @repr(C) @derive(Copy)
 pub struct Event { kind: i32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, amount: i32 = 0 }
 
+/// What the engine gets instead of a profile that can't be used, and then why. NO_PROFILE in session.blood is the same.
+const NO_PROFILE: str = "no profile: "
+
 extern service Engine {
     fn boot() -> u32 = "at_boot"
     fn start(id: u64, via: u64, config: [u8], path: [u8], apps: [u8]) -> i32 = "at_start"
@@ -62,10 +70,16 @@ extern service Engine {
     fn leftover() -> u32 = "at_leftover"
     fn release() = "at_release"
     fn set_apps(id: u64, apps: [u8]) = "at_set_apps"
+    fn set_dns(rules: [u8]) -> u32 = "at_set_dns"
     fn state(id: u64) -> u32 = "at_state"
     fn message(id: u64, mut out: [u8]) -> u64 = "at_message"
     fn count(id: u64, which: u32) -> u64 = "at_count"
     fn networks(mut out: [u8]) -> u64 = "at_networks"
+    fn wifi(adapter: [u8], scan: u32, mut out: [u8]) -> u64 = "at_wifi"
+    fn wifi_on(adapter: [u8]) -> u32 = "at_wifi_on"
+    fn wifi_join(adapter: [u8], ssid: [u8], password: [u8]) -> u32 = "at_wifi_join"
+    fn wifi_joined() -> u32 = "at_wifi_joined"
+    fn wifi_page(which: u32) = "at_wifi_page"
     fn fetch(job: u32, address: [u8], json: u32, most: u32) -> u32 = "at_fetch"
     fn fetched(job: u32) -> u32 = "at_fetched"
     fn fetched_size(job: u32) -> u64 = "at_fetched_size"
@@ -80,7 +94,15 @@ extern service Engine {
     fn program(path: [u8], mut out: [u8]) -> u64 = "at_program"
     fn read(path: [u8], mut out: [u8]) -> u64 = "at_read"
     fn load(mut out: [u8]) -> u64 = "at_load"
-    fn save(text: [u8]) = "at_save"
+    fn save(text: [u8]) -> u32 = "at_save"
+    fn keep(text: [u8]) = "at_keep"
+    fn earlier(mut out: [u8]) -> u64 = "at_earlier"
+    fn earlier_read(name: [u8], mut out: [u8]) -> u64 = "at_earlier_read"
+    fn write(path: [u8], data: [u8]) -> u32 = "at_write"
+    fn random(mut out: [u8]) -> u32 = "at_random"
+    fn sha256(data: [u8], mut out: [u8]) -> u64 = "at_sha256"
+    fn seal(key: [u8], nonce: [u8], head: [u8], plain: [u8], mut out: [u8]) -> u64 = "at_seal"
+    fn unseal(key: [u8], nonce: [u8], head: [u8], sealed: [u8], mut out: [u8]) -> u64 = "at_unseal"
     fn load_options(mut out: [u8]) -> u64 = "at_load_options"
     fn save_options(text: [u8]) = "at_save_options"
     fn in_tray() -> u32 = "at_in_tray"
@@ -98,6 +120,8 @@ extern service Engine {
     fn answer(id: u64, text: [u8]) = "at_answer"
     fn is_open(path: [u8]) -> u32 = "at_is_open"
     fn shortcut(path: [u8]) -> u32 = "at_shortcut"
+    fn ask_user(text: [u8]) -> u32 = "at_ask_user"
+    fn told() -> u32 = "at_told"
 }
 
 pub extern service Window {

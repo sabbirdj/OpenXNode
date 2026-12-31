@@ -1,0 +1,227 @@
+namespace openxnode.graph
+
+/// Rows one below the other, the way Tidy leaves them: 1 2 3 (one), 4 5 6 (two) and 7 8 9 (three).
+fn three_rows() -> Graph {
+    let g = Graph {}
+    for i in 0..3u64 { let _ = add_row(mut g, 0.0, i.to_f32() * 240.0) }
+    for i in 0..3u64 { g.nodes[i * 3].path = "C:\\v$i.ovpn"; g.nodes[i * 3 + 1].apps = ["C:\\a\\${["one", "two", "three"][i]}.exe"] }
+    g
+}
+fn places(g: Graph) -> Vec<(f32, f32)> { let out: Vec<(f32, f32)> = []; for n in g.nodes { out.push((n.x, n.y)) }; out }
+fn clear_of_each_other(g: Graph) -> bool {
+    let all: Vec<Area> = []
+    for k in 0..g.groups.len() { all.push(spot(g, k)) }
+    for n in g.nodes { if group_of(g, n.id) is .None { all.push(Area { x: n.x, y: n.y, w: W, h: height(g, n) }) } }
+    for i in 0..all.len() { for j in 0..i { let a = all[i]; let b = all[j]; if a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h { return false } } }
+    true
+}
+
+test "a row folds into one card, and what is below moves up and back again" {
+    let g = three_rows()
+    let id = make_group(mut g, [4, 5, 6])
+    assert id == 1 && g.groups.len() == 1 && !g.groups[0].folded && clear_of_each_other(g)
+    let open = places(g)
+    let a = frame(g, 0)
+    assert a.x == g.nodes[3].x - 18.0 && a.y == g.nodes[3].y - GROUP_H && a.w == STEP_X * 2.0 + W + 36.0 && a.h == 172.0 + GROUP_H + 18.0
+    fold(mut g, id, true)
+    let card = spot(g, 0)
+    assert is_hidden(g, 5) && !is_hidden(g, 1) && card.x == a.x && card.y == a.y && card.w == GROUP_W && card.h == GROUP_H
+    assert g.nodes[0].y == open[0].1 && g.nodes[3].y == open[3].1 && g.nodes[6].y == open[6].1 - (a.h - GROUP_H)
+    assert areas(g).len() == 7 && clear_of_each_other(g)
+    fold(mut g, id, true) // it is already
+    fold(mut g, id, false)
+    assert places(g) == open
+}
+
+test "an open group never lies on what is under it, also if that moved closer" {
+    let g = three_rows()
+    let id = make_group(mut g, [1, 2, 3])
+    fold(mut g, id, true)
+    for i in 3..6 { g.nodes[i].y = spot(g, 0).y + GROUP_H + 4.0 } // dragged up right below the card
+    for i in 6..9 { g.nodes[i].y = g.nodes[3].y + 180.0 }
+    fold(mut g, id, false)
+    assert clear_of_each_other(g) && g.nodes[3].y == g.nodes[5].y && g.nodes[6].y >= g.nodes[3].y + 172.0
+    // What stands beside it stays where it is.
+    let far = add(mut g, .Dns, 4000.0, 100.0)
+    fold(mut g, id, true)
+    fold(mut g, id, false)
+    if index_of(g, far) is .Some(i) { assert g.nodes[i].y == 100.0 } else { assert false }
+}
+
+test "all rows fold into cards below each other, and open again without touching" {
+    let g = three_rows()
+    let lonely = add(mut g, .Dns, 900.0, 900.0)
+    assert can_fold(g)
+    fold_all(mut g, true)
+    assert g.groups.len() == 3 && !can_fold(g) && clear_of_each_other(g) && group_of(g, lonely) is .None
+    for k in 0..3u64 { let a = spot(g, k); assert a.x == 0.0 && a.y == k.to_f32() * (GROUP_H + 20.0) && a.h == GROUP_H }
+    fold_all(mut g, false)
+    assert g.groups.len() == 3 && can_fold(g) && clear_of_each_other(g)
+    for k in 0..3u64 { assert spot(g, k).x == 0.0 && spot(g, k).h > 200.0 }
+    // Tidy keeps their order, also after one was moved to the top.
+    for i in 6..9 { g.nodes[i].y = -5000.0 }
+    tidy(mut g)
+    assert spot(g, 2).y == 0.0 && spot(g, 0).y > spot(g, 2).y && spot(g, 1).y > spot(g, 0).y && clear_of_each_other(g)
+}
+
+test "what two rows use goes with the first of them, and nothing is left over" {
+    let g = three_rows()
+    assert join(mut g, 1, 5) // the first profile for the second row as well. Its own one now leads nowhere
+    let net = add(mut g, .Net, -306.0, 0.0)
+    assert join(mut g, net, 1)
+    let rows = loose_rows(g)
+    assert rows.len() == 4 && rows[0].len() == 4 && rows[0].contains(1) && rows[0].contains(net) && rows[1].len() == 2 && rows[2].len() == 3 && rows[3] == [4]
+    assert loose_row(g, net) == rows[0] && loose_row(g, 5) == rows[1] && loose_row(g, 99).is_empty()
+    fold_all(mut g, true)
+    assert g.groups.len() == 3 && group_of(g, 4) is .None && g.wires.len() == 7 // folding cuts nothing
+    // The order is that on the canvas, and not the one in which the rows were made.
+    let h = three_rows()
+    for i in 0..3 { h.nodes[i].y = 900.0 }
+    assert loose_rows(h)[0].contains(6) && loose_rows(h)[2].contains(3)
+}
+
+test "a group is called after its apps until it gets a name" {
+    let g = three_rows()
+    let id = make_group(mut g, [1, 2, 3])
+    assert group_title(g, 0) == "One" && group_apps(g, 0) == (false, ["C:\\a\\one.exe"])
+    g.nodes[1].apps.push("C:\\b\\Riot.exe")
+    g.nodes[1].apps.push("c:\\A\\ONE.exe") // the same one again
+    assert group_title(g, 0) == "One + 1" && group_apps(g, 0).1.len() == 2
+    g.nodes[1].name = "Games"
+    assert group_title(g, 0) == "Games"
+    rename_group(mut g, id, "Evening")
+    assert group_title(g, 0) == "Evening" && g.groups[0].name == "Evening"
+    rename_group(mut g, id, "Games")
+    assert g.groups[0].name.is_empty()
+    set_all(mut g, 2, true)
+    assert group_title(g, 0) == "Whole PC" && group_apps(g, 0).0
+    let other = make_group(mut g, [4])
+    assert group_index(g, other) is .Some(k) && group_title(g, k) == "v1"
+    for name in ["Apps", "Apps 12", ""] { assert is_numbered(name) }
+    assert !is_numbered("Apps for work") && !is_numbered("Games")
+}
+
+test "groups are saved, and come back only if they make sense" {
+    let g = three_rows()
+    let a = make_group(mut g, [1, 2, 3])
+    let b = make_group(mut g, [4, 5, 6])
+    rename_group(mut g, b, "Work and play")
+    fold(mut g, a, true)
+    let back = read(write(g))
+    assert write(back) == write(g) && back.groups.len() == 2 && back.groups[0].folded && !back.groups[1].folded && back.groups[1].name == "Work and play" && back.groups[0].name.is_empty()
+    assert back.groups[1].nodes == [4, 5, 6] && write(g).starts_with("graph=1\ngroup=1 1 1,2,3 \n")
+    let odd = read("graph=1\ngroup=1 1 1,99 A\ngroup=1 0 2 again\ngroup=2 1 1 taken\ngroup=3 1 77 nobody\ngroup=x\ngroup=0 1 2\ngroup=4 1\nnode=1 apps 0 0\nname=x\nnode=2 connect 306 0\n")
+    assert odd.groups.len() == 1 && odd.groups[0].nodes == [1] && odd.groups[0].name == "A" && odd.nodes.len() == 2 && odd.nodes[0].name == "x"
+    // A node that only a newer version knows stays in its group.
+    let newer = "graph=1\ngroup=1 1 1,9 \nnode=1 apps 0 0\nname=x\nnode=9 magic 306 0\n"
+    assert write(read(newer)) == newer
+}
+
+test "a group lasts as long as it has nodes, and a node is in one at a time" {
+    let g = three_rows()
+    let a = make_group(mut g, [1, 2, 3])
+    let b = make_group(mut g, [3, 4, 5, 6])
+    assert g.groups[0].nodes == [1, 2] && g.groups[1].nodes == [3, 4, 5, 6] && clear_of_each_other(g)
+    remove(mut g, 1)
+    remove(mut g, 2)
+    assert g.groups.len() == 1 && g.groups[0].id == b && group_index(g, a) is .None
+    // The card stays where it is, whatever happens in it.
+    fold(mut g, b, true)
+    let was = spot(g, 0)
+    remove(mut g, 4)
+    remove(mut g, 3)
+    let now = spot(g, 0)
+    assert now.x == was.x && now.y == was.y
+    ungroup(mut g, b)
+    assert g.groups.is_empty() && g.nodes.len() == 5 && !is_hidden(g, 5)
+    assert make_group(mut g, []) == 0 && make_group(mut g, [77]) == 0 && g.groups.is_empty()
+}
+
+test "a copy of a whole group is a group, and one of a few of its nodes isn't" {
+    let g = three_rows()
+    let a = make_group(mut g, [1, 2, 3])
+    rename_group(mut g, a, "Games")
+    fold(mut g, a, true)
+    let new = copy_nodes(mut g, [1, 2, 3, 4])
+    assert new.len() == 4 && g.groups.len() == 2 && g.groups[1].folded && g.groups[1].name == "Games copy" && g.groups[1].nodes == [new[0], new[1], new[2]]
+    let _ = copy_nodes(mut g, [1, 2])
+    assert g.groups.len() == 2
+}
+
+test "what is dropped on a card goes to its apps, and into an open group if it lands there" {
+    let g = three_rows()
+    let a = make_group(mut g, [1, 2, 3])
+    fold(mut g, a, true)
+    let card = spot(g, 0)
+    let d = drop_apps(mut g, ["C:\\new.exe"], card.x + 200.0, card.y + 20.0)
+    assert d.group == 2 && !d.is_new && g.nodes[1].apps.len() == 2
+    // The hidden nodes themselves are not there for a drop, only what has moved up to where they were.
+    let e = drop_apps(mut g, ["C:\\else.exe"], g.nodes[1].x + 100.0, g.nodes[1].y + 60.0)
+    assert e.group == 5
+    fold(mut g, a, false)
+    let inside = frame(g, 0)
+    let f = drop_files(mut g, ["C:\\x.ovpn"], inside.x + 250.0 + W / 2.0, inside.y + GROUP_H + 60.0)
+    assert f.added.len() == 1 && group_of(g, f.added[0]) == .Some(0) && frame(g, 0).h > inside.h && clear_of_each_other(g)
+    let out = drop_files(mut g, ["C:\\y.ovpn"], 5000.0, 0.0)
+    assert group_of(g, out.added[0]) is .None
+}
+
+test "an app in a folded group gets its VPN without the card moving" {
+    let g = three_rows()
+    let id = make_group(mut g, [2, 3])
+    fold(mut g, id, true)
+    cut(mut g, Wire { from: 1, to: 2 })
+    remove(mut g, 1)
+    let was = spot(g, 0)
+    set_up(mut g, "C:\\a\\one.exe", "C:\\new.ovpn")
+    let p = before(g, 2)
+    let now = spot(g, 0)
+    assert p != 0 && group_of(g, p) == .Some(0) && now.x == was.x && now.y == was.y
+    // One for a new app goes below everything that shows, and not below nodes out of sight.
+    set_up(mut g, "C:\\fresh.exe", "C:\\f.ovpn")
+    let row = group_for(g, "C:\\fresh.exe")
+    assert row != 0 && group_of(g, row) is .None && clear_of_each_other(g)
+}
+
+test "folding moves nothing onto what stands beside the group, and opening puts all of it back" {
+    // A tall group on the left, a tall column beside it, and a wide row below both.
+    let g = three_rows()
+    let id = make_group(mut g, [1, 2, 3])
+    for i in 3..9 { g.nodes[i].y = g.nodes[i].y + 2000.0 }
+    let a = frame(g, 0)
+    let beside: Vec<u64> = []
+    for i in 0..3u64 { beside.push(add(mut g, .Dns, a.x + a.w + 40.0, a.y + i.to_f32() * 150.0)) }
+    let wide = [add(mut g, .Profile, a.x, a.y + 440.0), add(mut g, .Apps, a.x + 306.0, a.y + 440.0), add(mut g, .Connect, a.x + a.w + 60.0, a.y + 440.0)]
+    assert join(mut g, wide[0], wide[1]) && join(mut g, wide[1], wide[2])
+    let last = add(mut g, .Dns, a.x + a.w + 60.0, a.y + 640.0) // only below that row, and not below the group
+    make_room(mut g, 0)
+    assert clear_of_each_other(g)
+    let before = places(g)
+    for _ in 0..3u64 {
+        fold(mut g, id, true)
+        assert clear_of_each_other(g) && g.groups[0].held > 0.0
+        for b in beside { if index_of(g, b) is .Some(i) { assert g.nodes[i].y == before[i].1 } }
+        g = read(write(g)) // also after the app was closed in between
+        fold(mut g, id, false)
+        assert places(g) == before && g.groups[0].held == 0.0
+    }
+    if index_of(g, last) is .Some(i) { assert g.nodes[i].y == before[i].1 } else { assert false }
+    // Tidy lines everything up, so nothing is held back any more.
+    fold(mut g, id, true)
+    tidy(mut g)
+    assert g.groups[0].held == 0.0 && clear_of_each_other(g)
+}
+
+test "files dropped above an open group pass it by, and those dropped in it stay in it" {
+    let g = three_rows()
+    for i in 3..9 { g.nodes[i].y = g.nodes[i].y + 2000.0 }
+    let id = make_group(mut g, [1, 2, 3])
+    let a = frame(g, 0)
+    let files: Vec<str> = []
+    for i in 0..5u64 { files.push("C:\\many\\$i.ovpn") }
+    let d = drop_files(mut g, files, a.x + 130.0, a.y - 150.0)
+    assert d.added.len() == 5 && clear_of_each_other(g)
+    for n in d.added { assert group_of(g, n) is .None }
+    let more = drop_apps(mut g, ["C:\\new.exe"], a.x + 130.0, a.y + a.h - 4.0)
+    assert more.is_new && group_of(g, more.group) == .Some(group_index(g, id) ?? 9)
+}

@@ -6,17 +6,20 @@ pub struct Options {
     guard: bool = true
     /// Closing the window leaves the app and its VPNs running.
     tray: bool = true
-    /// Turn on the VPNs that were on last time.
+    /// From before Connect nodes had a check mark for that: turn on what was on last time. It is only read, and then becomes
+    /// those check marks.
     reconnect: bool = false
     notify: bool = true
     motion: bool = true
     update: bool = true
     /// The user has been told once that closing leaves the app in the tray.
     told: bool = false
-    /// Restarting for an update: turn the VPNs back on this once, whatever `reconnect` says.
+    /// Restarting for an update: turn the VPNs that were on back on this once.
     resume: bool = false
     /// The Connect nodes that are on.
     on: Vec<u64> = []
+    /// The file that Ctrl+S saves the canvas to, or nothing.
+    file: str = ""
 }
 
 priv fn line(name: str, v: bool) -> str { if v { "$name=1\n" } else { "$name=0\n" } }
@@ -24,7 +27,7 @@ priv fn line(name: str, v: bool) -> str { if v { "$name=1\n" } else { "$name=0\n
 pub fn write(o: Options) -> str {
     let ids: Vec<str> = []
     for id in o.on { ids.push("$id") }
-    "${line("guard", o.guard)}${line("tray", o.tray)}${line("reconnect", o.reconnect)}${line("notify", o.notify)}${line("motion", o.motion)}${line("update", o.update)}${line("told", o.told)}${line("resume", o.resume)}on=${std.text.join(ids, " ")}\n"
+    "${line("guard", o.guard)}${line("tray", o.tray)}${line("notify", o.notify)}${line("motion", o.motion)}${line("update", o.update)}${line("told", o.told)}${line("resume", o.resume)}on=${std.text.join(ids, " ")}\nfile=${o.file.replace("\n", "")}\n"
 }
 
 /// Anything missing or damaged keeps its usual value.
@@ -42,6 +45,7 @@ pub fn read(text: str) -> Options {
             }
             continue
         }
+        if key == "file" { o.file = value; continue }
         if value != "0" && value != "1" { continue }
         let v = value == "1"
         if key == "guard" { o.guard = v }

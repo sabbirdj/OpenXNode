@@ -32,10 +32,17 @@ const IF_PORT: Guid = Guid { a: 0xC35A604D, b: 0xD22B, c: 0x4E1A, d: [0x91, 0xB4
 const IF_PROTOCOL: Guid = Guid { a: 0x3971EF2B, b: 0x623E, c: 0x4F9A, d: [0x8C, 0xB1, 0x6E, 0x79, 0xB8, 0x06, 0xB9, 0xA7] }
 const IF_FLAGS: Guid = Guid { a: 0x632CE23B, b: 0x5167, c: 0x435C, d: [0x86, 0xD7, 0xE9, 0x03, 0x68, 0x4A, 0xA8, 0x0C] }
 
+// A packet leaves: its own address, and the adapter that it leaves on.
+const LEAVE_4: Guid = Guid { a: 0x1E5C9FAE, b: 0x8A84, c: 0x4135, d: [0xA3, 0x31, 0x95, 0x0B, 0x54, 0x22, 0x9E, 0xCD] }
+const IF_FROM: Guid = Guid { a: 0xD9EE00DE, b: 0xC1EF, c: 0x4617, d: [0xBF, 0xE3, 0xFF, 0xD8, 0xF5, 0xA0, 0x89, 0x57] }
+const IF_ADAPTER: Guid = Guid { a: 0x667FD755, b: 0xD695, c: 0x434A, d: [0x8A, 0xF5, 0xD3, 0x83, 0x5A, 0x12, 0x59, 0xBC] }
+
 /// Our group of rules, and the rules in it by their number. A later run finds them by these.
 const RULE_GROUP: Guid = Guid { a: 0x6B1F3D52, b: 0x0C7E, c: 0x4E0B, d: [0xA1, 0x55, 0x2F, 0x61, 0x90, 0xC4, 0x58, 0x4E] }
 fn rule_key(n: u32) -> Guid { Guid { a: 0x6B200000 + n, b: 0x0C7E, c: 0x4E0B, d: [0xA1, 0x55, 0x2F, 0x61, 0x90, 0xC4, 0x58, 0x4E] } }
-const MOST_RULES: u32 = 400
+/// The most rules that there can be: two for each program that any list has room for, over IPv4 and IPv6, and the general ones.
+/// So no app is ever without one.
+const MOST_RULES: u32 = (10 + 2 * ((MAX_VPNS + 1) * MAX_APPS + MOST_HELPERS)).to_u32()
 
 // What is where in this file's part of the shared memory.
 const GUARD: u64 = MATCH + 0x8000
@@ -51,9 +58,10 @@ const G_LEFT: u64 = GUARD + 0x34 // an earlier run left rules. 1: they still cou
 const G_SHUT: u64 = GUARD + 0x38 // the traffic driver couldn't start, so the rules have to do the blocking
 const G_PROBLEM: u64 = GUARD + 0x3C
 const G_NAME: u64 = GUARD + 0x40
+const G_FULL: u64 = GUARD + 0x80 // more programs go with the chosen apps than HELPERS has room for
 /// Programs that go with a chosen app: the VPN plus 1, and the address of the path.
 const HELPERS: u64 = GUARD + 0x100
-const MOST_HELPERS: u64 = 128
+const MOST_HELPERS: u64 = 384
 
 pub fn guard_on() -> bool needs { std.Unsafe } { r32(G_ON) != 0 }
 /// Has the rules brought up to date, on a thread of their own: Windows takes a few milliseconds for them.
@@ -63,7 +71,7 @@ fn guard_changed() needs { std.Unsafe, Api } { if r64(G_CHANGED) != 0 { let _ = 
 
 /// Remembers a program that goes with a chosen app but has another path. With MATCH_LOCK held.
 fn note_helper(slot: u64, path: u64) needs { std.Unsafe, Api } {
-    if is_net(slot.to_i32()) { return }
+    if is_open(slot.to_i32()) { return }
     let set = SETS + slot * SET_SIZE
     for i in 0..r64(set) { if Api.same_text(r64(set + 8 + i * 8), -1, path, -1, 1) == 2 { return } }
     let place: u64 = 0
@@ -72,8 +80,9 @@ fn note_helper(slot: u64, path: u64) needs { std.Unsafe, Api } {
         if r64(h) == 0 { if place == 0 { place = h }; continue }
         if r64(h) == slot + 1 && Api.same_text(r64(h + 8), -1, path, -1, 1) == 2 { return }
     }
+    if place == 0 { w32(G_FULL, 1); return } // the user gets told
     let n = (wide_len(path) + 1) * 2
-    let copy = if place != 0 { alloc(n) } else { 0 }
+    let copy = alloc(n)
     if copy == 0 { return }
     let _ = Api.copy(copy, path, n)
     w64(place + 8, copy)
@@ -84,7 +93,7 @@ fn note_helper(slot: u64, path: u64) needs { std.Unsafe, Api } {
 fn forget_helpers(slot: u64) needs { std.Unsafe, Api } {
     for i in 0..MOST_HELPERS {
         let h = HELPERS + i * 16
-        if r64(h) == slot + 1 { free(r64(h + 8)); w64(h, 0) }
+        if r64(h) == slot + 1 { free(r64(h + 8)); w64(h, 0); w32(G_FULL, 0) }
     }
 }
 /// A line for each rule: "*" for the whole PC, "+" with an app that is blocked, "-" with one that never is.
@@ -92,10 +101,10 @@ fn wanted_rules() -> str needs { std.Unsafe, Api } {
     let out: str = ""
     Api.lock(MATCH_LOCK)
     // Ethernet and Wi-Fi hide nothing, so apps on them needn't stay offline without this program.
-    let whole = r32(WHOLE_ON) != 0 && !is_net(r32(WHOLE).to_i32() - 1)
+    let whole = r32(WHOLE_ON) != 0 && !is_open(r32(WHOLE).to_i32() - 1)
     if whole { out.push("*\n") }
     for s in 0..MAX_VPNS {
-        if is_net(s.to_i32()) { continue }
+        if is_open(s.to_i32()) { continue }
         let set = SETS + s * SET_SIZE
         for i in 0..r64(set) { out.push("+${text_at(r64(set + 8 + i * 8))}\n") }
     }
@@ -159,7 +168,7 @@ fn if_near(m: u64, v6: bool) needs { std.Unsafe } {
         }
         return
     }
-    for net in [(0x0A000000u32, 0xFF000000u32), (0xAC100000, 0xFFF00000), (0xC0A80000, 0xFFFF0000), (0xA9FE0000, 0xFFFF0000), (0xE0000000, 0xF0000000), (0xFFFFFFFF, 0xFFFFFFFF)] {
+    for net in [(0x0A000000u32, 0xFF000000u32), (0xAC100000, 0xFFF00000), (0xC0A80000, 0xFFFF0000), (0x64400000, 0xFFC00000), (0xA9FE0000, 0xFFFF0000), (0xE0000000, 0xF0000000), (0xFFFFFFFF, 0xFFFFFFFF)] {
         w32(at, net.0)
         w32(at + 4, net.1)
         only_if(m, IF_ADDRESS, 0, A_NET_4, at)
@@ -213,6 +222,60 @@ fn add_rules(e: u64, lines: str) -> (u32, u32) needs { std.Unsafe, Api, Wall } {
         Wall.free(mut id)
     }
     (n, error)
+}
+
+// ---- a VPN's address only on its own adapter ----
+
+/// When a VPN ends, packets may still be on their way that carry its address. The traffic driver sends them on by asking
+/// Windows for the way, and without the VPN's adapter that is the normal connection. These rules stop that, also if OpenVPN
+/// crashes and nobody else has noticed yet. They go away with this process.
+const TIE_ENGINE: u64 = ROUTE + 0xB8
+/// How many of them each VPN has, two for each address that it got.
+const TIES: u64 = DNS + 0x41100
+const MOST_TIES: u32 = 16
+fn tie_key(slot: u64, i: u32) -> Guid { rule_key(0x10000 + slot.to_u32() * MOST_TIES + i) }
+/// Called when a VPN has got its address, as packets have it, and before anything uses it. Gives Windows' error, or 0.
+fn tie_address(slot: u64, address: u32, index: u32) -> u32 needs { std.Unsafe, Api, Wall } {
+    Api.lock(G_LOCK)
+    defer Api.unlock(G_LOCK)
+    let m = alloc(1024)
+    defer free(m)
+    if r64(TIE_ENGINE) == 0 {
+        name_rules()
+        w64(m + 16, G_NAME)
+        w32(m + 32, 1) // what is made with this goes away with it
+        let e: u64 = 0
+        let error = Wall.open(0, 10, 0, m, mut e)
+        if error != 0 { return error }
+        w64(TIE_ENGINE, e)
+    }
+    let e = r64(TIE_ENGINE)
+    if r32(TIES + slot * 4) + 2 > MOST_TIES { untie(e, slot); if r32(TIES + slot * 4) != 0 { return 1 } }
+    let error: u32 = 0
+    for allow in [true, false] {
+        new_rule(m, false, if allow { 14 } else { 13 }, allow)
+        put_guid(m + 64, LEAVE_4)
+        let _ = Api.fill(m + 80, 0, 16) // in Windows' own group, so that it doesn't matter whether ours is there
+        only_if(m, IF_FROM, 0, A_NUMBER, std.u32.swap_bytes(address).to_u64())
+        if allow { only_if(m, IF_ADAPTER, 0, A_NUMBER, index.to_u64()) }
+        let n = r32(TIES + slot * 4)
+        put_guid(m, tie_key(slot, n))
+        error = error | Wall.add_rule(e, m, 0, 0)
+        w32(TIES + slot * 4, n + 1)
+    }
+    error
+}
+/// If Windows refuses, they still count: the next ones get other numbers, and so go before them.
+fn untie(e: u64, slot: u64) needs { std.Unsafe, Wall } {
+    let left = false
+    for i in 0..r32(TIES + slot * 4) { let error = Wall.drop_rule(e, tie_key(slot, i)); if error != 0 && error != 0x80320003 { left = true } } // that one means it is gone already
+    if !left { w32(TIES + slot * 4, 0) }
+}
+/// The VPN's adapter is gone, and so is its address.
+fn untie_address(slot: u64) needs { std.Unsafe, Api, Wall } {
+    Api.lock(G_LOCK)
+    if r64(TIE_ENGINE) != 0 { untie(r64(TIE_ENGINE), slot) }
+    Api.unlock(G_LOCK)
 }
 
 // ---- keeping the rules in step ----
@@ -281,7 +344,9 @@ fn guard_update() needs { std.Unsafe, Api, Wall } {
     let lines: str = if guard_on() { wanted_rules() } else { "" }
     if lines.is_empty() {
         if r64(G_HAVE) != 0 || r32(G_LEFT) != 0 {
-            if open_wall() == 0 { let _ = swap_rules("") }
+            let error = open_wall()
+            if error == 0 { error = swap_rules("") }
+            if error != 0 { w32(G_LEFT, 2); w32(G_PROBLEM, error); return } // the gate stays open, or their apps would be blocked
             close_gate()
             if r64(G_STAYING) != 0 {
                 let _ = Wall.drop_group(r64(G_STAYING), RULE_GROUP)
@@ -307,7 +372,13 @@ fn guard_update() needs { std.Unsafe, Api, Wall } {
 }
 @c_fn("guard_main")
 pub fn guard_main(unused: u64) -> u32 {
-    provide { std.Unsafe, Api, Wall } { while Api.wait(r64(G_CHANGED), INFINITE) == 0 { guard_update() } }
+    provide { std.Unsafe, Api, Wall } {
+        loop { // what Windows refused is tried again, for example because another program was just changing its rules
+            let why = Api.wait(r64(G_CHANGED), if r32(G_PROBLEM) != 0 { 10000 } else { INFINITE })
+            if why != 0 && why != TIMED_OUT { break }
+            guard_update()
+        }
+    }
     0
 }
 /// Windows calls this as the user signs out: whoever signs in next must not find their apps blocked.

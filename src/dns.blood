@@ -9,6 +9,7 @@ namespace openxnode.win
 pub shareable extern service Log {
     fn start(mut session: u64, name: u64, how: u64) -> u32 = "StartTraceW"
     fn control(session: u64, name: u64, how: u64, code: u32) -> u32 = "ControlTraceW"
+    fn wire_name(how: u32, name: u64, n: i32, to: u64, most: i32) -> i32 = "IdnToAscii"
     fn enable(session: u64, provider: Guid, code: u32, level: u8, any: u64, all: u64, ms: u32, only: u64) -> u32 = "EnableTraceEx2"
     fn open(how: u64) -> u64 = "OpenTraceW"
     fn process(readers: u64, count: u32, from: u64, to: u64) -> u32 = "ProcessTrace"
@@ -45,9 +46,9 @@ const MARKER_LOG: u64 = DNS + 0x30
 const READ_THREAD: u64 = DNS + 0x38
 const DECIDE_THREAD: u64 = DNS + 0x40
 const HELD_COUNT: u64 = DNS + 0x50
-const DNS_STATS: u64 = DNS + 0x60
 const SESSION_NAME: u64 = DNS + 0x100
-/// Lookups that were logged: the name, when a chosen app asked (8 bytes) and another app (8), and the VPN.
+/// Lookups that were logged: the name, when a chosen app asked (8 bytes) and another app (8), the VPN and the DNS server that
+/// it was given (4 each).
 const ASKED: u64 = DNS + 0x1000
 const ASKED_COUNT: u64 = 512
 const ASKED_SIZE: u64 = 280
@@ -94,6 +95,29 @@ fn read_name(q: u64, size: u64, out: u64) -> bool needs { std.Unsafe } {
     at + 5 <= size
 }
 
+/// Writes down a name from Windows' log the way packets have it: in small letters, and one with letters beyond English
+/// in the form that goes over the wire (xn--...). Gives its length.
+fn event_name(data: u64, most: u64, name: u64) -> u64 needs { std.Unsafe, Api, Log } {
+    let n: u64 = 0
+    let plain = true
+    while n < most && n < 255 {
+        let c = r16(data + n * 2)
+        if c == 0 { break }
+        if c >= 128 { plain = false }
+        w8(name + n, if c < 128 { small(c.to_u8()) } else { '?' })
+        n += 1
+    }
+    if n > 0 && r8(name + n - 1) == '.' { n -= 1 }
+    let wire = if plain || n == 0 { 0 } else { alloc(512) }
+    if wire != 0 {
+        let k = Log.wire_name(1, data, n.to_i32(), wire, 255)
+        if k > 0 { n = k.to_u64(); for i in 0..n { w8(name + i, small(r16(wire + i * 2).to_u8())) } }
+        free(wire)
+    }
+    w8(name + n, 0)
+    n
+}
+
 /// Names that only mean something on the home network keep using it.
 fn is_home_name(name: u64) -> bool needs { std.Unsafe } {
     if !has_dot(name) { return true }
@@ -109,7 +133,7 @@ fn is_home_name(name: u64) -> bool needs { std.Unsafe } {
 
 // ---- who asked ----
 
-fn remember(name: u64, vpn: i32) needs { std.Unsafe, Api } {
+fn remember(name: u64, vpn: i32, rule: i32) needs { std.Unsafe, Api } {
     let now = Api.tick()
     let len = len8(name) + 1
     let slot = ASKED
@@ -124,13 +148,16 @@ fn remember(name: u64, vpn: i32) needs { std.Unsafe, Api } {
         let _ = Api.fill(slot, 0, ASKED_SIZE)
         let _ = Api.copy(slot, name, len)
     }
-    if vpn != NO_VPN { w64(slot + 256, now); w32(slot + 272, vpn.to_u32()) } else { w64(slot + 264, now) }
+    // If an app on a VPN has asked for the same name, that counts: the other one's question then goes through the VPN too, and
+    // never the other way round.
+    let hidden = vpn == NO_VPN && r64(slot + 256) != 0 && now - r64(slot + 256) < REMEMBER && r32(slot + 272).to_i32() != NO_VPN
+    if !hidden && (vpn != NO_VPN || rule != NO_RULE) { w64(slot + 256, now); w32(slot + 272, vpn.to_u32()); w32(slot + 276, rule.to_u32()) } else { w64(slot + 264, now) }
 }
 
-/// The VPN whose app asked, -1 if only other apps did, or NOBODY.
-fn who_asked(name: u64) -> i32 needs { std.Unsafe, Api } {
+/// The VPN whose app asked, -1 if only other apps did, or NOBODY. And the DNS server that the app was given.
+fn who_asked(name: u64) -> (i32, i32) needs { std.Unsafe, Api } {
     let now = Api.tick()
-    let found = NOBODY
+    let found: (i32, i32) = (NOBODY, NO_RULE)
     let newest: u64 = 0
     for i in 0..ASKED_COUNT {
         let a = ASKED + i * ASKED_SIZE
@@ -142,8 +169,8 @@ fn who_asked(name: u64) -> i32 needs { std.Unsafe, Api } {
         let chosen = r64(a + 256)
         let other = r64(a + 264)
         if chosen != 0 && now - chosen < REMEMBER {
-            if chosen >= newest { newest = chosen; found = r32(a + 272).to_i32() }
-        } else if newest == 0 && other != 0 && now - other < REMEMBER { found = NO_VPN }
+            if chosen >= newest { newest = chosen; found = (r32(a + 272).to_i32(), r32(a + 276).to_i32()) }
+        } else if newest == 0 && other != 0 && now - other < REMEMBER { found = (NO_VPN, NO_RULE) }
     }
     found
 }
@@ -164,7 +191,7 @@ fn is_guid(at: u64, g: Guid) -> bool needs { std.Unsafe } {
 /// Windows calls this for each entry of the log.
 @c_fn("dns_on_event")
 pub fn dns_on_event(e: u64) {
-    provide { std.Unsafe, Api } {
+    provide { std.Unsafe, Api, Log } {
         let pid = r32(e + 12)
         let data = r64(e + 96)
         let size = r16(e + 86).to_u64()
@@ -180,19 +207,13 @@ pub fn dns_on_event(e: u64) {
         let name = alloc(256)
         if name == 0 { return }
         defer free(name)
-        let n: u64 = 0
-        while n < size / 2 && n < 255 {
-            let c = r16(data + n * 2)
-            if c == 0 { break }
-            w8(name + n, if c < 128 { small(c.to_u8()) } else { '?' })
-            n += 1
-        }
-        if n > 0 && r8(name + n - 1) == '.' { n -= 1 }
-        w8(name + n, 0)
+        let n = event_name(data, size / 2, name)
         if n == 0 { return }
         let vpn = vpn_of(pid)
+        if vpn == NOWHERE { vpn = NO_VPN } // or a name that others ask for as well would be blocked for them too
+        let rule = dns_rule(pid, vpn)
         Api.lock(DNS_LOCK)
-        remember(name, vpn)
+        remember(name, vpn, rule)
         Api.unlock(DNS_LOCK)
     }
 }
@@ -223,17 +244,11 @@ pub fn dns_decide_main(unused: u64) -> u32 {
                 let known = r32(MARKER_SEEN) >= r32(h + 12)
                 if !known && now - since <= GIVE_UP { waiting = true; i += 1; continue }
                 let who = who_asked(h + 144)
-                add_stat(0, 1)
-                add_stat(4, now - since)
-                w64(DNS_STATS + 40, std.num.max(r64(DNS_STATS + 40), now - since))
-                if who >= 0 { add_stat(1, 1) }
-                if who == NOBODY { add_stat(2, 1) }
-                if !known { add_stat(3, 1) }
                 let left = r64(HELD_COUNT) - 1
                 w64(HELD_COUNT, left)
                 let _ = Api.copy(HELD + i * HELD_SIZE, HELD + (i + 1) * HELD_SIZE, (left - i) * HELD_SIZE) // keeps their order
                 Api.unlock(DNS_LOCK)
-                lookup_decided(r64(h), r32(h + 8), h + 16, if who == NOBODY { whole_slot() } else { who })
+                if who.0 == NOBODY { lookup_decided(r64(h), r32(h + 8), h + 16, whole_slot(), whole_rule()) } else { lookup_decided(r64(h), r32(h + 8), h + 16, who.0, who.1) }
                 free(r64(h))
                 Api.lock(DNS_LOCK)
             }
@@ -253,7 +268,6 @@ pub fn dns_decide_main(unused: u64) -> u32 {
     } }
     0
 }
-fn add_stat(i: u64, n: u64) needs { std.Unsafe } { w64(DNS_STATS + i * 8, r64(DNS_STATS + i * 8) + n) }
 
 /// Takes a lookup sent by Windows' DNS service, until it is known who asked. False if too many are waiting.
 fn hold_lookup(packet: u64, len: u64, address: u64, address_len: u64, name: u64) -> bool needs { std.Unsafe, Api, Log } {
@@ -332,7 +346,6 @@ fn watch_lookups() -> bool needs { std.Unsafe, Api, Log } {
         }
         if manager != 0 { let _ = Log.close_service(manager) }
         let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
-        let _ = Api.fill(DNS_STATS, 0, 48)
         w32(MARKER_SENT, 0)
         w32(MARKER_SEEN, 0)
         clean_log()

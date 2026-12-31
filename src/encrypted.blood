@@ -1,0 +1,229 @@
+/// Lookups over HTTPS. Many routers and internet providers answer every question on port 53 themselves, whichever server it
+/// was meant for. So the servers in the menu are asked encrypted where no VPN hides the question: nobody on the way can read
+/// it, or answer in their place. They all have certificates for their bare addresses, so none has to be looked up first.
+///
+/// packets.blood leaves a packet with a question here. A few threads ask, and hand the answers back to whoever asked.
+namespace openxnode.win
+
+// What is where in this file's part of the shared memory, which is behind that of servers.blood.
+const E_LOCK: u64 = DNS + 0x41000
+/// Questions that wait, the oldest first, and how many those are.
+const E_JOBS: u64 = DNS + 0x41008
+const E_WAITING: u64 = DNS + 0x41010
+/// How many threads there are, and how many of them have nothing to do.
+const E_THREADS: u64 = DNS + 0x41018
+const E_IDLE: u64 = DNS + 0x4101C
+const E_EVENT: u64 = DNS + 0x41020
+const E_NET: u64 = DNS + 0x41028
+/// The thread's function. packets.blood can't name it, so it is noted here.
+const E_MAIN: u64 = DNS + 0x41030
+const MOST_ASKING: u32 = 6
+const MOST_WAITING: u64 = 64
+
+// A question: the next one, the app's VPN or network and the rule (4 each), the server, the length, the driver's notes about
+// the packet (80 bytes), and the packet.
+const Q_SLOT: u64 = 8
+const Q_RULE: u64 = 12
+const Q_SERVER: u64 = 16
+const Q_LEN: u64 = 20
+const Q_ADDRESS: u64 = 24
+const Q_PACKET: u64 = 104
+
+/// The servers in the menu, as they are in a packet: Cloudflare and its two for families, Google, Quad9, and AdGuard's.
+const OVER_HTTPS: [u32; 12] = [0x01010101, 0x01000001, 0x03010101, 0x03000001, 0x08080808, 0x04040808, 0x09090909, 0x70707095, 0x0E0E8C5E, 0x0F0F8C5E, 0x0F0E8C5E, 0x100F8C5E]
+fn speaks_https(server: u32) -> bool { for s in OVER_HTTPS { if s == server { return true } }; false }
+
+/// Leaves a packet with a question to the threads. False: that isn't possible now.
+fn ask_later(p: u64, len: u64, address: u64, app_slot: i32, rule: i32, server: u32) -> bool needs { std.Unsafe, Api } {
+    if r64(E_EVENT) == 0 || r64(E_MAIN) == 0 { return false }
+    let q = alloc(Q_PACKET + len)
+    if q == 0 { return false }
+    w32(q + Q_SLOT, app_slot.to_u32())
+    w32(q + Q_RULE, rule.to_u32())
+    w32(q + Q_SERVER, server)
+    w32(q + Q_LEN, len.to_u32())
+    let _ = Api.copy(q + Q_ADDRESS, address, 80)
+    let _ = Api.copy(q + Q_PACKET, p, len)
+    Api.lock(E_LOCK)
+    let room = r64(E_WAITING) < MOST_WAITING
+    if room {
+        let link = E_JOBS
+        while r64(link) != 0 { link = r64(link) }
+        w64(link, q)
+        w64(E_WAITING, r64(E_WAITING) + 1)
+        if r32(E_IDLE).to_u64() < r64(E_WAITING) && r32(E_THREADS) < MOST_ASKING {
+            let t = Api.create_thread(0, 0, r64(E_MAIN), 0, 0, 0)
+            if t != 0 { w32(E_THREADS, r32(E_THREADS) + 1); let _ = Api.close_handle(t) }
+        }
+    }
+    Api.unlock(E_LOCK)
+    if room { let _ = Api.signal(r64(E_EVENT)) } else { free(q) }
+    true // too many at once: Windows asks again after a second
+}
+/// The next question, or 0 if there has been none for a minute. Then the last thread closes its connections.
+fn next_question() -> u64 needs { std.Unsafe, Api, Http } {
+    let waited = false
+    loop {
+        Api.lock(E_LOCK)
+        let q = r64(E_JOBS)
+        if q != 0 {
+            w64(E_JOBS, r64(q))
+            w64(E_WAITING, r64(E_WAITING) - 1)
+            let more = r64(E_JOBS) != 0
+            Api.unlock(E_LOCK)
+            if more { let _ = Api.signal(r64(E_EVENT)) } // for another thread
+            return q
+        }
+        if waited {
+            w32(E_THREADS, r32(E_THREADS) - 1)
+            if r32(E_THREADS) == 0 && r64(E_NET) != 0 { let _ = Http.close(r64(E_NET)); w64(E_NET, 0) }
+            Api.unlock(E_LOCK)
+            return 0
+        }
+        w32(E_IDLE, r32(E_IDLE) + 1)
+        Api.unlock(E_LOCK)
+        waited = Api.wait(r64(E_EVENT), 60000) != 0
+        Api.lock(E_LOCK)
+        w32(E_IDLE, r32(E_IDLE) - 1)
+        Api.unlock(E_LOCK)
+    }
+}
+/// What the connections to these servers share, so that each is only made once. No proxy: finding one takes a lookup.
+fn https_net() -> u64 needs { std.Unsafe, Api, Http } {
+    Api.lock(E_LOCK)
+    if r64(E_NET) == 0 {
+        let net = Http.open(wide(""), 1, 0, 0, 0)
+        let m = alloc(4)
+        w32(m, 1)
+        let _ = Http.option(net, 133, m, 4) // HTTP/2, which Quad9 insists on
+        free(m)
+        let _ = Http.timeouts(net, 2000, 2500, 2500, 3000)
+        w64(E_NET, net)
+    }
+    let net = r64(E_NET)
+    Api.unlock(E_LOCK)
+    net
+}
+fn dotted(address: u32) -> str { "${address & 255}.${address >> 8 & 255}.${address >> 16 & 255}.${address >> 24}" }
+/// Asks a server. Gives how long the answer at `out` is, or 0. Windows checks the server's certificate.
+fn ask_https(server: u32, question: u64, len: u64, out: u64, cap: u64) -> u64 needs { std.Unsafe, Api, Http } {
+    let con = Http.connect(https_net(), wide(dotted(server)), 443, 0)
+    if con == 0 { return 0 }
+    let req = Http.request(con, wide("POST"), wide("/dns-query"), 0, 0, 0, 0x800000)
+    let m = alloc(4)
+    w32(m, 7)
+    let _ = Http.option(req, 63, m, 4) // no cookies, other addresses or sign-ins
+    free(m)
+    let headers = "Content-Type: application/dns-message\r\nAccept: application/dns-message"
+    let w = wide(headers)
+    let n: u64 = 0
+    if Http.send(req, addr_of16(w.view_of()), headers.len().to_u32(), question, len.to_u32(), len.to_u32(), 0) != 0 && Http.receive(req, 0) != 0 {
+        let code: u32 = 0
+        let size: u32 = 4
+        if Http.header(req, 0x20000013, 0, mut code, mut size, 0) != 0 && code == 200 {
+            while n < cap {
+                let got: u32 = 0
+                if Http.read(req, out + n, (cap - n).to_u32(), mut got) == 0 { n = 0; break }
+                if got == 0 { break }
+                n += got.to_u64()
+            }
+        }
+    }
+    keep(w)
+    let _ = Http.close(req)
+    let _ = Http.close(con)
+    if n < 12 || r16(out) != r16(question) { 0 } else { n }
+}
+
+/// How long an answer may be: 512 bytes, or what the question says at its end.
+fn answer_room(question: u64, len: u64) -> u64 needs { std.Unsafe } {
+    if len < 12 || net16(question + 4) != 1 || net16(question + 10) != 1 { return 512 }
+    let at: u64 = 12
+    while at < len && r8(question + at) != 0 { at += r8(question + at).to_u64() + 1 }
+    at += 5 // the end of the name, then what is asked
+    if at + 5 > len || r8(question + at) != 0 || net16(question + at + 1) != 41 { return 512 }
+    std.num.min(std.num.max(net16(question + at + 3).to_u64(), 512), 4096)
+}
+/// Cuts an answer that is too long down to its question, and marks it as cut. Gives its new length.
+fn cut_answer(answer: u64, n: u64, most: u64) -> u64 needs { std.Unsafe } {
+    if n <= most { return n }
+    let at: u64 = 12
+    while at < n && r8(answer + at) != 0 { at += r8(answer + at).to_u64() + 1 }
+    w8(answer + 2, r8(answer + 2) | 2)
+    for i in 6..12u64 { w8(answer + i, 0) }
+    std.num.min(at + 5, n)
+}
+/// Makes the packet that goes back to whoever asked: from the server that they meant, to their port. It begins at `out`, and
+/// the answer is there already, behind the heads. Gives its length.
+fn answer_packet(out: u64, q: u64, n: u64) -> u64 needs { std.Unsafe, Api } {
+    let p = q + Q_PACKET
+    let v6 = r8(p) >> 4 == 6
+    let head: u64 = if v6 { IP6 } else { IP4 }
+    let from = p + (if v6 { IP6 } else { (r8(p) & 15).to_u64() * 4 }) // the ports of the question
+    if v6 { ip6_head(out, UDP + n, 17, p + 24, p + 8) } else { ip4_head(out, head + UDP + n, 17, r32(p + 16), r32(p + 12)) }
+    w16(out + head, r16(from + 2))
+    w16(out + head + 2, r16(from))
+    put_net16(out + head + 4, (UDP + n).to_u16())
+    w16(out + head + 6, 0)
+    head + UDP + n
+}
+@c_fn("encrypted_main")
+pub fn encrypted_main(unused: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, Net, Divert, Http } {
+        let out = alloc(65600)
+        loop {
+            let q = next_question()
+            if q == 0 { break }
+            let p = q + Q_PACKET
+            let v6 = r8(p) >> 4 == 6
+            let head = (if v6 { IP6 } else { (r8(p) & 15).to_u64() * 4 }) + UDP
+            let len = r32(q + Q_LEN).to_u64()
+            let slot = r32(q + Q_SLOT).to_i32()
+            let rule = r32(q + Q_RULE).to_i32()
+            let at = out + (if v6 { IP6 } else { IP4 }) + UDP
+            let n = ask_https(r32(q + Q_SERVER), p + head, len - head, at, 65000)
+            if n > 0 {
+                w32(vpn(direct(rule)) + V_DNS_WAITING, 0)
+                if r8(at + 2) & 2 != 0 || n > answer_room(p + head, len - head) { cut_short(NO_VPN, rule + 1) }
+                n = cut_answer(at, n, answer_room(p + head, len - head))
+                if r64(DRIVER) != 0 { deliver(out, answer_packet(out, q, n).to_u32(), r32(q + Q_ADDRESS + 16), r32(q + Q_ADDRESS + 20), v6) }
+            } else if is_open(slot) && r64(DRIVER) != 0 {
+                // Apps that use chosen networks: Windows' own choice, over which this goes, may be the one that has failed.
+                dns_plain(p, len, q + Q_ADDRESS, slot, rule, r32(q + Q_SERVER))
+            }
+            free(q)
+        }
+        free(out)
+    } }
+    0
+}
+
+// ---- does anyone else answer? ----
+
+/// Whether this network answers questions on port 53 itself, whomever they are for. Asks an address that nobody has, which
+/// takes a second and a half if all is well.
+fn is_answered_here() -> bool needs { std.Unsafe, Api, Net } {
+    let s = Net.socket(2, 2, 17)
+    if s == INVALID { return false }
+    let m = alloc(700) // where to, what to wait for, the question, and an answer
+    w16(m, 2)
+    let yes = false
+    if Net.bind(s, m, 16) == 0 && no_waiting(s) {
+        Api.lock(FLOW_LOCK)
+        let port = claim(s, OWN_UDP) // it is this program's own, whatever VPN is on
+        Api.unlock(FLOW_LOCK)
+        let q = std.bytes.of_str("\x4f\x58\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01")
+        let _ = Api.copy(m + 40, addr_of(q.view_of()), q.len())
+        let _ = send_from(s, m + 40, q.len(), 0x357100CB, 0x3500) // 203.0.113.53
+        w64(m + 16, s)
+        w16(m + 24, POLL_IN.to_u16())
+        if Net.poll(m + 16, 1, 1500) > 0 { let len: i32 = 16; yes = Net.recv_from(s, m + 100, 512, 0, m, mut len) >= 12 && r16(m + 100) == r16(m + 40) }
+        keep(q)
+        Api.lock(FLOW_LOCK)
+        if port != 0 { w64(OWN_UDP + port.to_u64() * 8, 0) }
+        Api.unlock(FLOW_LOCK)
+    }
+    let _ = Net.close(s)
+    free(m)
+    yes
+}

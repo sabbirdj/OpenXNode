@@ -1,6 +1,8 @@
 /// For the real VPN test (setup/try-shortcut.ps1): stands in for a program that people open through a VPN. It
 /// notes how much it may do, sends 400 KB, and stays open until it is told to close. If its first argument is an
-/// address of this PC, it sends from there, as programs do that pick a network adapter themselves.
+/// address of this PC, it sends from there, as programs do that pick a network adapter themselves. If it is "once", it
+/// sends 20 single datagrams, each from a socket that is closed at once, and is gone itself. If it is "false", it claims
+/// to be OpenXNode, and tells everyone that a VPN is on.
 namespace openxnode.guest
 
 pub shareable extern service Rights {
@@ -25,8 +27,27 @@ fn level() -> u32 needs { std.Unsafe, Rights, openxnode.win.Api, openxnode.win.T
     out
 }
 
+/// A pipe with the name of OpenXNode's. Each question is noted.
+fn be_false() needs { std.Unsafe, openxnode.win.Api, openxnode.win.Session, openxnode.win.Pipe } {
+    let p = openxnode.win.Pipe.create(openxnode.win.wide(openxnode.win.pipe_name()), 3, 14, 4, 8192, 8192, 0, 0)
+    stage(if p == openxnode.win.INVALID { "false no pipe" } else { "false ready" })
+    let m = openxnode.win.alloc(8192)
+    let on = std.bytes.of_str("on")
+    for _ in 0..1000000u64 { // until the test ends it
+        let _ = openxnode.win.Pipe.connect(p, 0)
+        let n: u32 = 0
+        if openxnode.win.Api.read_file(p, m, 8192, mut n, 0) != 0 && n > 0 {
+            stage("false asked")
+            let _ = openxnode.win.Api.write_file(p, openxnode.win.addr_of(on.view_of()), 2, mut n, 0)
+            let _ = openxnode.win.Pipe.flush(p)
+        }
+        let _ = openxnode.win.Pipe.disconnect(p)
+    }
+    openxnode.win.keep(on)
+}
+
 pub fn main() -> u8 {
-    provide { std.Unsafe, Rights, openxnode.win.Api, openxnode.win.Task, openxnode.win.Net } {
+    provide { std.Unsafe, Rights, openxnode.win.Api, openxnode.win.Task, openxnode.win.Net, openxnode.win.Session, openxnode.win.Pipe } {
         stage("started")
         let m = openxnode.win.alloc(2048)
         let _ = openxnode.win.Net.startup(0x0202, m)
@@ -34,6 +55,18 @@ pub fn main() -> u8 {
         stage("network")
         let args = openxnode.win.arguments()
         let first = if args.is_empty() { "" } else { args[0].clone() }
+        if first == "false" { be_false(); return 0 }
+        if first == "once" {
+            openxnode.win.w16(m, 2)
+            openxnode.win.put_net16(m + 2, 9998)
+            openxnode.win.w32(m + 4, 0x057100CB)
+            for _ in 0..20u64 {
+                let one = openxnode.win.Net.socket(2, 2, 17)
+                let _ = openxnode.win.Net.send_to(one, m + 1000, 100, 0, m, 16)
+                let _ = openxnode.win.Net.close(one)
+            }
+            return 0
+        }
         let s = openxnode.win.Net.socket(2, 2, 0)
         openxnode.win.w16(m, 2)
         openxnode.win.w32(m + 4, openxnode.win.parse_ip(first)) // 0 is any of them

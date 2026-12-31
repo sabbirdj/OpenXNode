@@ -15,6 +15,8 @@ test "links to GitHub, to a file and to a folder here are understood" {
     assert w.kind == .File && w.text == "vpn.example.com/get/paris.OVPN" && place(w) == "vpn.example.com"
     let .Some(h) = read_link("\"C:\\VPN\\all profiles\\\"") else { assert false; return }
     assert h.kind == .Here && h.text == "C:\\VPN\\all profiles" && title(h) == "all profiles"
+    let .Some(d) = read_link("D:\\") else { assert false; return }
+    assert d.kind == .Here && title(d) == "D:\\"
     for bad in ["", "hello", "https://github.com", "github.com/a", "github.com/a/b/issues", "github.com/a/b/blob/main/readme.md", "github.com/../b", "example.com/list.txt", "C:", "github.com/a/b c", "ftp://x/y.ovpn z"] { assert read_link(bad) is .None }
 }
 test "what GitHub's page says is read" {
@@ -64,4 +66,20 @@ test "a list is kept for when there is no internet, and searched" {
     sort(mut here)
     assert here.entries[0].folder
     assert matches("US New York 12.ovpn", "york us") && matches("x", "") && !matches("US New York", "paris")
+}
+
+test "a too-large file has its own message, apart from a dead connection" {
+    assert trouble(1).contains("too large")
+    assert trouble(0) != trouble(1)
+}
+
+test "a page or an answer may break off anywhere" {
+    let l = Link { kind: .GitHub, text: "", rest: "dev/d", owner: "o", repo: "r" }
+    let page = "{\"payload\":{\"a\":1,\"codeViewTreeRoute\":{\"tree\":{\"items\":[{\"name\":\"x\\u00e9\\ud83d\\ude00.ovpn\",\"path\":\"d/x.ovpn\",\"contentType\":\"file\"},{\"name\":\"\u{e9}t\u{e9}\",\"path\":\"d/t\",\"contentType\":\"directory\"}],\"totalCount\":2},\"refInfo\":{\"currentOid\":\"abc\"}}}}"
+    let api = "[{\"name\":\"x.ovpn\",\"path\":\"d/x.ovpn\",\"type\":\"file\"},{\"name\":\"d2\",\"path\":\"d/d2\",\"type\":\"dir\"}]"
+    assert read_page(page, l) is .Some(x) && x.entries.len() == 2 && x.total == 2
+    assert read_api(api, l) is .Some(x) && x.entries.len() == 2
+    let whole = std.bytes.of_str(page)
+    for n in 0..whole.len() { if read_page(std.text.from_utf8_lossy(whole.view_of()[0..n]), l) is .Some(x) { assert x.entries.len() <= 2 } }
+    for n in 0..api.len() { if read_api(api[0..n].clone(), l) is .Some(x) { assert x.entries.len() <= 2 } }
 }

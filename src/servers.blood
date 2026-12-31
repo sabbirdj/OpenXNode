@@ -1,0 +1,229 @@
+/// The DNS servers that groups of apps were given. An app keeps its way out, a VPN or none, and only its lookups go to
+/// another server: through that VPN if there is one, or else over the network that Windows uses.
+///
+/// dns.blood finds out who asks, packets.blood hands the lookup over, and this file says to whom it goes.
+namespace openxnode.win
+
+shareable extern service Flush {
+    @c_symbol("flush_main") fn flush_main() -> std.ffi.CFn<u64>
+    @c_symbol("encrypted_main") fn encrypted_main() -> std.ffi.CFn<u64>
+}
+
+/// An app that has no DNS server of its own.
+const NO_RULE: i32 = -1
+const MOST_SERVERS: u64 = 32
+
+// What is where in this file's part of the shared memory, which is at the end of dns.blood's.
+const RULES_LOCK: u64 = DNS + 0x40000
+const RULES_COUNT: u64 = DNS + 0x40008
+/// The one that every app without a VPN of its own has, plus 1.
+const RULES_WHOLE: u64 = DNS + 0x40010
+/// The apps that stay out of that one, as a set like those in match.blood.
+const RULES_OUT: u64 = DNS + 0x40018
+/// For each: its address and a second one or 0 (4 each), its apps, and until when the second one is used (8 each).
+const RULES: u64 = DNS + 0x40100
+const RULE_ROOM: u64 = 32
+const R_SECOND: u64 = 4
+const R_APPS: u64 = 8
+const R_SECOND_UNTIL: u64 = 16
+
+/// Behind the VPNs' places are some for servers that are asked without a VPN: the address and the adapter to ask from,
+/// and how many lookups have no answer yet.
+const DIRECT: i32 = 17
+
+fn rule_at(rule: i32) -> u64 { RULES + rule.to_u64() * RULE_ROOM }
+fn direct(rule: i32) -> i32 { DIRECT + rule }
+
+// ---- called by the app ----
+
+/// Frees a set of apps.
+fn drop_apps(set: u64) needs { std.Unsafe, Api } {
+    if set == 0 { return }
+    for i in 0..r64(set) { free(r64(set + 8 + i * 8)) }
+    free(set)
+}
+/// Makes a set of apps, or 0 if there are none.
+fn apps_set(apps: Vec<str>) -> u64 needs { std.Unsafe, Api } {
+    if apps.is_empty() { return 0 }
+    let set = alloc(8 + apps.len() * 8)
+    if set == 0 { return 0 }
+    let n: u64 = 0
+    for a in apps {
+        let w = wide(a)
+        let copy = alloc(w.len() * 2)
+        if copy != 0 { let _ = Api.copy(copy, addr_of16(w.view_of()), w.len() * 2); w64(set + 8 + n * 8, copy); n += 1 }
+        keep(w)
+    }
+    w64(set, n)
+    set
+}
+/// Which app asks which server: "1.1.1.1,1.0.0.1", a tab and the app on each line. "*" is every app without a VPN of its
+/// own, and "-" in place of the address is one that stays out of that. Returns 0 if those are too many servers.
+@export("at_set_dns")
+pub fn at_set_dns(text: [u8]) -> u32 {
+    provide { std.Unsafe, Api, Run, Flush } {
+        ready()
+        if r64(E_EVENT) == 0 { w64(E_MAIN, Flush.encrypted_main().raw()); w64(E_EVENT, Run.new_event(0, 0, 0, 0)) }
+        let all = set_rules(std.text.from_utf8_lossy(text))
+        forget_askers()
+        let t = Api.create_thread(0, 0, Flush.flush_main().raw(), 0, 0, 0) // Windows keeps answers from before
+        if t != 0 { let _ = Api.close_handle(t) }
+        if all { 1 } else { 0 }
+    }
+}
+@c_fn("flush_main")
+pub fn flush_main(unused: u64) -> u32 { provide { std.Unsafe, Api, Run } { forget_lookups() }; 0 }
+
+fn set_rules(text: str) -> bool needs { std.Unsafe, Api } {
+    let servers: Vec<str> = []
+    let apps: Vec<Vec<str>> = []
+    let out: Vec<str> = []
+    let whole: u64 = 0
+    let all = true
+    for line in text.split("\n") {
+        let part = line.split("\t")
+        if part.len() != 2 { continue }
+        if part[0] == "-" { out.push(part[1].clone()); continue }
+        let k = servers.len()
+        for i in 0..servers.len() { if servers[i] == part[0] { k = i } }
+        if k == servers.len() {
+            if k >= MOST_SERVERS || parse_ip(part[0].split(",")[0].clone()) == 0 { all = false; continue }
+            servers.push(part[0].clone())
+            apps.push([])
+        }
+        if part[1] == "*" { whole = k + 1 } else { apps[k].push(part[1].clone()) }
+    }
+    let sets: Vec<u64> = []
+    for a in apps { sets.push(apps_set(a)) }
+    let kept = apps_set(out)
+    Api.lock(RULES_LOCK)
+    for i in 0..r64(RULES_COUNT) { drop_apps(r64(RULES + i * RULE_ROOM + R_APPS)) }
+    drop_apps(r64(RULES_OUT))
+    let _ = Api.fill(RULES, 0, MOST_SERVERS * RULE_ROOM)
+    for i in 0..servers.len() {
+        let r = RULES + i * RULE_ROOM
+        let two = servers[i].split(",")
+        w32(r, parse_ip(two[0].clone()))
+        w32(r + R_SECOND, if two.len() > 1 { parse_ip(two[1].clone()) } else { 0 })
+        w64(r + R_APPS, sets[i])
+        w32(vpn(direct(i.to_i32())) + V_DNS_WAITING, 0)
+    }
+    w64(RULES_OUT, kept)
+    w64(RULES_WHOLE, whole)
+    w64(RULES_COUNT, servers.len())
+    Api.unlock(RULES_LOCK)
+    all
+}
+
+// ---- who gets which ----
+
+/// The one for the whole PC, or NO_RULE.
+fn whole_rule() -> i32 needs { std.Unsafe } { r64(RULES_WHOLE).to_i32() - 1 }
+fn in_set(set: u64, path: u64) -> bool needs { std.Unsafe, Api } {
+    if set == 0 { return false }
+    for i in 0..r64(set) { let app = r64(set + 8 + i * 8); if same_path(app, wide_len(app), path, false) { return true } }
+    false
+}
+/// The DNS server of a process, whose VPN is `slot`. NO_RULE: whatever it would be otherwise.
+fn dns_rule(pid: u32, slot: i32) -> i32 needs { std.Unsafe, Api } {
+    if r64(RULES_COUNT) == 0 { return NO_RULE }
+    for s in 0..MAX_VPNS { if pid != 0 && r32(VPN_PID + s * 4) == pid { return NO_RULE } } // OpenVPN has to find its own server
+    // One for the whole PC is not for apps that have a VPN of their own, or that are kept out of the one for all others.
+    let rest = if slot == whole_slot() { whole_rule() } else { NO_RULE }
+    if pid == Api.my_pid() { return NO_RULE } // or asking a server over HTTPS might have to wait for that very server
+    if pid <= 4 { return rest }
+    let path = alloc(2048)
+    defer free(path)
+    let born = process(pid, path, 1024)
+    if born == 0 { return rest }
+    Api.lock_shared(RULES_LOCK)
+    defer Api.unlock_shared(RULES_LOCK)
+    let n = r64(RULES_COUNT)
+    for i in 0..n { if in_set(r64(RULES + i * RULE_ROOM + R_APPS), path) { return i.to_i32() } }
+    if in_set(r64(RULES_OUT), path) { return NO_RULE }
+    for i in 0..n { let set = r64(RULES + i * RULE_ROOM + R_APPS); if set != 0 { if is_helper(set, pid, born, path) { return i.to_i32() } } }
+    if r64(RULES_OUT) != 0 { if is_helper(r64(RULES_OUT), pid, born, path) { return NO_RULE } }
+    rest
+}
+/// Where to send a lookup: the first address, or the second one for half a minute if the first doesn't answer. Never to
+/// anyone else, because people choose a server for what it blocks or who runs it.
+fn rule_server(rule: i32) -> u32 needs { std.Unsafe, Api } {
+    let r = rule_at(rule)
+    let v = vpn(direct(rule))
+    let now = Api.tick()
+    if r32(r + R_SECOND) == 0 { return r32(r) }
+    if now < r64(r + R_SECOND_UNTIL) { return r32(r + R_SECOND) }
+    if r32(v + V_DNS_WAITING) < 3 || age(now, r64(v + V_DNS_SINCE)) <= 2500 { return r32(r) }
+    w64(r + R_SECOND_UNTIL, now + 30000)
+    w32(v + V_DNS_WAITING, 0)
+    r32(r + R_SECOND)
+}
+
+// ---- the way there ----
+
+/// From which address and adapter Windows would reach a server, and whether that is on this PC or its own network.
+fn way_to(server: u32) -> (u32, u32, bool) needs { std.Unsafe, Api, Net } {
+    let m = alloc(256) // where to (28), the route (104) and the address it would use (28)
+    defer free(m)
+    w16(m, 2)
+    w32(m + 4, server)
+    if Net.best_route(0, 0, 0, m, 0, m + 64, m + 200) != 0 { return (0, 0, false) }
+    let index = r32(m + 72)
+    let h = std.u32.swap_bytes(server)
+    let near = h >> 24 == 127 || (is_private4(h) && r32(m + 112) == 0 && r8(m + 104) >= 8)
+    for s in 0..MAX_VPNS { let v = vpn(s.to_i32()); if r32(v + V_ADDRESS) != 0 && r32(v + V_INDEX) == index && !is_net(s.to_i32()) { near = false } }
+    (r32(m + 204), index, near)
+}
+/// The place that a lookup goes out from: the app's VPN or network, or one for this server if it has none. A server on this
+/// PC or its own network can only be reached from here, whatever the app uses. -1: there is no way now.
+fn place_for(slot: i32, rule: i32, server: u32) -> i32 needs { std.Unsafe, Api, Net } {
+    let way = way_to(server)
+    if slot != NO_VPN && !way.2 { return slot }
+    if way.0 == 0 { return -1 }
+    let v = vpn(direct(rule))
+    if r32(v + V_ADDRESS) != way.0 || r32(v + V_INDEX) != way.1 {
+        w32(v + V_ADDRESS, 0)
+        w32(v + V_INDEX, way.1)
+        let _ = add32(v + V_EPOCH, 1) // sockets from before lead to where it was
+        w32(v + V_ADDRESS, way.0)
+        let _ = add32(CHANGES, 1)
+    }
+    direct(rule)
+}
+
+// ---- a group of apps that only has a DNS server ----
+
+/// The first server that is asked over port 53 and not in this PC's own network, or nothing.
+fn plain_server() -> str needs { std.Unsafe, Api } {
+    Api.lock_shared(RULES_LOCK)
+    let out: str = ""
+    for i in 0..r64(RULES_COUNT) { let a = r32(RULES + i * RULE_ROOM); let h = std.u32.swap_bytes(a); if out.is_empty() && !speaks_https(a) && !is_private4(h) && h >> 24 != 127 { out = dotted(a) } }
+    Api.unlock_shared(RULES_LOCK)
+    out
+}
+/// The thread of such a group. Its apps go wherever they went, so all that it does is to keep the driver at work, and to
+/// see whether the server can be reached at all.
+fn use_dns(slot: u64) needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
+    let _ = take_profile(slot)
+    let problem = route_join(slot)
+    if problem.is_empty() {
+        let said: str = "nothing yet"
+        let looked: u64 = 0
+        let faked = false
+        loop {
+            let plain = plain_server()
+            if said == "nothing yet" { say(slot, ST_ON, "") }
+            if !plain.is_empty() && (looked == 0 || age(Api.tick(), looked) > 300000) { faked = is_answered_here(); looked = Api.tick() }
+            let text = if !lookups_watched() { "Windows doesn't say now which app asks for what, so lookups go where they always do" }
+                else if faked && !plain.is_empty() { "This network answers for every DNS server itself, so $plain isn't really asked. Choose one from the list, or use it with a VPN" } else { "" }
+            if text != said { say(slot, ST_ON, text); said = text }
+            if !stopping(slot, 2000) { continue }
+            if !swapped(slot) { break }
+            let _ = take_profile(slot)
+        }
+        route_leave(slot)
+    }
+    w32(vpn(slot.to_i32()) + V_KIND, 0)
+    forget_table()
+    if problem.is_empty() { say(slot, ST_OFF, "") } else { say(slot, ST_ERROR, problem) }
+}

@@ -71,6 +71,53 @@ test "an app stays on the VPN that already has it" {
     assert c.app == "one" && c.used_by == "Web"
 }
 
+test "the group that is connected last gets the app, and gives it back" {
+    let g = two()
+    g.nodes[4].apps = ["c:\\G\\ONE.exe"] // the second group has only that one, and the first has more
+    let first = session_id(3, 1)
+    let second = session_id(6, 4)
+    switch_on(mut g, 3)
+    let was = sessions(g, none()).0
+    assert was.len() == 1 && was[0].id == first && was[0].apps.len() == g.nodes[1].apps.len()
+    let runs: Vec<Run> = [Run { id: first, path: was[0].path.clone(), apps: lines(was[0]) }]
+    // The second one is connected: it takes the app over, also while the first one runs.
+    switch_on(mut g, 6)
+    let r = sessions(g, [first])
+    assert r.0.len() == 2 && r.0[0].id == second && r.0[0].apps.len() == 1 && r.0[1].id == first && r.0[1].apps.len() == g.nodes[1].apps.len() - 1
+    let .Some(c) = r.1 else { fail std.NotFound {} }
+    assert c.app == "one" && c.used_by == "Web" && holder(g, 2, "C:\\g\\one.exe", r.0) == 5 && holder(g, 5, "C:\\g\\one.exe", r.0) == 0
+    // First into the new group, and only then out of the old one.
+    assert steps(runs, r.0, [first]) == [.Start(second), .Apps(first)] && group_for(g, "C:\\g\\one.exe") == 5
+    // The second one is switched off: the app is back in the first group before its VPN goes.
+    runs = [Run { id: second, path: r.0[0].path.clone(), apps: lines(r.0[0]) }, Run { id: first, path: r.0[1].path.clone(), apps: lines(r.0[1]) }]
+    g.nodes[5].on = false
+    let back = sessions(g, [first, second]).0
+    assert back.len() == 1 && back[0].apps.len() == g.nodes[1].apps.len() && steps(runs, back, [first, second]) == [.Apps(first), .Stop(second)]
+    assert holder(g, 2, "C:\\g\\one.exe", back) == 0 && holder(g, 5, "C:\\g\\one.exe", back) == 0 && group_for(g, "C:\\g\\one.exe") == 2
+}
+
+test "connecting one of two groups with the same app ends the other one" {
+    let g = two()
+    g.nodes[1].apps = ["C:\\g\\one.exe"]
+    g.nodes[4].apps = ["C:\\g\\one.exe"]
+    let first = session_id(3, 1)
+    let second = session_id(6, 4)
+    switch_on(mut g, 3)
+    let runs: Vec<Run> = [Run { id: first, path: g.nodes[0].path.clone(), apps: "C:\\g\\one.exe" }]
+    switch_on(mut g, 6)
+    let r = sessions(g, [first])
+    let .Some(c) = r.1 else { fail std.NotFound {} }
+    assert r.0.len() == 1 && r.0[0].id == second && c.connect == 3 && c.used_by == "Web" && steps(runs, r.0, [first]) == [.Start(second), .Stop(first)]
+    switch_on(mut g, 3) // and back
+    r = sessions(g, [second])
+    assert r.0.len() == 1 && r.0[0].id == first
+    // The same with the whole PC.
+    g.nodes[1].all = true
+    g.nodes[4].all = true
+    r = sessions(g, [])
+    assert r.0.len() == 1 && r.0[0].connect == 3 && r.0[0].whole
+}
+
 test "changes to the graph become the fewest steps" {
     let g = two()
     let runs: Vec<Run> = []
@@ -86,7 +133,7 @@ test "changes to the graph become the fewest steps" {
     let apps: Vec<Step> = [.Apps(a)]
     assert steps(runs, sessions(g, busy).0, busy) == apps
     let _ = join(mut g, 4, 2) // replug the group into the other profile
-    let swap: Vec<Step> = [.Stop(a), .Start(session_id(3, 4))]
+    let swap: Vec<Step> = [.Start(session_id(3, 4)), .Stop(a)] // so that its apps are never between two VPNs
     assert steps(runs, sessions(g, busy).0, busy) == swap
     g.nodes[2].on = false
     let stop: Vec<Step> = [.Stop(a)]
@@ -454,7 +501,7 @@ test "a row with a multi-hop node, and tidying it" {
             assert a.x != b.x || a.y >= b.y + height(g, b) || b.y >= a.y + height(g, a)
         }
     }
-    if index_of(g, 3) is .Some(h) { assert g.nodes[h].x == STEP_X && g.nodes[3].x == STEP_X * 2.0 && g.nodes[4].x == STEP_X * 3.0 }
+    if index_of(g, 3) is .Some(h) { assert g.nodes[h].x == STEP_X && g.nodes[3].x == STEP_X * 2.0 && g.nodes[4].x == STEP_X * 3.0 } else { assert false }
 }
 
 test "a shortcut fills in what a multi-hop still needs" {
@@ -564,4 +611,215 @@ test "giving an app a VPN keeps the network it had" {
     assert w.len() == 1 // it is ready without a VPN, but this one was asked for
         || (w.len() == 2 && w[0] == 3)
     assert w.len() == 2 && kind_of(g, w[1]) == .Some(.Profile)
+}
+
+test "a profile is new for an app until they are wired" {
+    let g = Graph {}
+    assert !goes_through(g, "C:\\a.exe", "C:\\v\\p.ovpn")
+    set_up(mut g, "C:\\a.exe", "C:\\v\\p.ovpn")
+    assert goes_through(g, "c:\\A.exe", "C:\\V\\P.ovpn")
+    assert !goes_through(g, "C:\\a.exe", "C:\\v\\other.ovpn") && !goes_through(g, "C:\\b.exe", "C:\\v\\p.ovpn")
+}
+
+/// 1 profile, 2 apps, 3 connect, and a DNS server that goes into the apps.
+fn with_dns() -> (Graph, u64) {
+    let g = Graph {}
+    let _ = add_row(mut g, 0.0, 0.0)
+    g.nodes[0].path = "C:\\a.ovpn"
+    g.nodes[1].apps = ["C:\\a.exe", "C:\\b.exe"]
+    let d = add(mut g, .Dns, 0.0, 200.0)
+    assert join(mut g, d, 2)
+    if index_of(g, d) is .Some(i) { g.nodes[i].path = "9.9.9.9,149.112.112.112" }
+    (move g, d)
+}
+test "a DNS server goes into a group of apps beside its VPN" {
+    let it = with_dns()
+    let g = it.0.clone()
+    assert g.wires.len() == 3 && before(g, 2) == 1 && dns_node(g, 2) == it.1 && way(g, 2) == [1]
+    for to in [1u64, 3] { assert !can_join(g, it.1, to) } // nowhere else
+    assert !can_join(g, 2, it.1)
+    // Another profile takes the place of the profile, and another server that of the server.
+    let p = add(mut g, .Profile, 0.0, 400.0)
+    let d = add(mut g, .Dns, 0.0, 600.0)
+    assert join(mut g, p, 2) && join(mut g, d, 2)
+    assert before(g, 2) == p && dns_node(g, 2) == d && g.wires.len() == 3
+    assert read(write(g)).nodes.len() == g.nodes.len()
+    let again = read(write(it.0))
+    assert dns_of(again, 2) == "9.9.9.9,149.112.112.112" && before(again, 2) == 1
+}
+test "the engine hears which apps ask which server, and only of what runs" {
+    let it = with_dns()
+    let g = it.0
+    assert dns_rules(g, sessions(g, []).0) == ""
+    g.nodes[2].on = true
+    let v = sessions(g, []).0
+    assert v.len() == 1 && v[0].path == "C:\\a.ovpn" && moved(v[0]) == "C:\\a.exe\nC:\\b.exe"
+    assert dns_rules(g, v) == "9.9.9.9,149.112.112.112\tC:\\a.exe\n9.9.9.9,149.112.112.112\tC:\\b.exe\n"
+    // A server without an address changes nothing, and never holds up the VPN.
+    if index_of(g, it.1) is .Some(i) { g.nodes[i].path = "" }
+    assert sessions(g, []).0.len() == 1 && dns_rules(g, sessions(g, []).0) == ""
+}
+test "without a VPN, a DNS server is enough, and its apps stay where they are" {
+    let it = with_dns()
+    let g = it.0
+    cut(mut g, Wire { from: 1, to: 2 })
+    assert !way_is_ready(g, 2) && is_ready(g, 2) && way(g, 2).is_empty()
+    g.nodes[2].on = true
+    let v = sessions(g, []).0
+    assert v.len() == 1 && v[0].path == ONLY_DNS && moved(v[0]) == "" && profile_of(v[0].id) == it.1 && session_of(g, 2) == v[0].id
+    assert dns_rules(g, v).split("\n").len() == 3
+    // A profile that has no file yet is not the same as none: its apps must wait for it.
+    assert join(mut g, 1, 2)
+    g.nodes[0].path = ""
+    assert !is_ready(g, 2) && sessions(g, []).0.is_empty()
+    // For the whole PC, with an app that stays out of it.
+    cut(mut g, Wire { from: 1, to: 2 })
+    set_all(mut g, 2, true)
+    g.nodes[1].apps = ["C:\\out.exe"]
+    assert dns_rules(g, sessions(g, []).0) == "9.9.9.9,149.112.112.112\t*\n-\tC:\\out.exe\n"
+    // A shortcut promises a VPN, so this is none for it.
+    set_all(mut g, 2, false)
+    g.nodes[1].apps = ["C:\\a.exe"]
+    assert group_for(g, "C:\\a.exe") == 0
+}
+test "an app is told to ask only one server" {
+    let it = with_dns()
+    let g = it.0
+    g.nodes[2].on = true
+    let _ = add_row(mut g, 0.0, 400.0)
+    let last = g.nodes.len() - 1
+    g.nodes[last - 2].path = "C:\\b.ovpn"
+    g.nodes[last - 1].apps = ["C:\\A.exe", "C:\\c.exe"]
+    g.nodes[last].on = true
+    let d = add(mut g, .Dns, 0.0, 700.0)
+    let group = g.nodes[last - 1].id
+    if index_of(g, d) is .Some(i) { g.nodes[i].path = "8.8.8.8" }
+    assert join(mut g, d, group)
+    let rules = dns_rules(g, sessions(g, []).0)
+    assert rules.contains("9.9.9.9,149.112.112.112\tC:\\a.exe\n") && !rules.contains("8.8.8.8\tC:\\A.exe") && rules.contains("8.8.8.8\tC:\\c.exe\n")
+}
+test "addresses of DNS servers are read the way people type them" {
+    for (typed, got) in [("1.1.1.1", "1.1.1.1"), (" 1.1.1.1, 1.0.0.1 ", "1.1.1.1,1.0.0.1"), ("9.9.9.9 9.9.9.9", "9.9.9.9"), ("192.168.001.010", "192.168.1.10"), ("127.0.0.1", "127.0.0.1")] { assert read_servers(typed) == .Some(got.clone()) }
+    for bad in ["", "dns.google", "1.1.1", "1.1.1.256", "0.0.0.0", "255.255.255.255", "224.0.0.1", "2606:4700::1111", "1.1.1.1,1.0.0.1,8.8.8.8", "1.1.1.1:53", "1.1.1.-1"] { assert read_servers(bad) is .None }
+}
+test "tidying puts a DNS server under what else goes into its apps" {
+    let it = with_dns()
+    let g = it.0
+    tidy(mut g)
+    let .Some(d) = index_of(g, it.1) else { assert false; return }
+    assert g.nodes[d].x == g.nodes[0].x && g.nodes[d].y >= g.nodes[0].y + height(g, g.nodes[0]) && g.nodes[1].x == g.nodes[0].x + STEP_X
+    assert row_of(g, 2).contains(it.1) && title(g.nodes[d]) == "9.9.9.9"
+    rename(mut g, it.1, "Quad9")
+    assert title(g.nodes[d]) == "Quad9"
+    rename(mut g, it.1, "")
+    assert title(g.nodes[d]) == "9.9.9.9"
+}
+
+test "more apps than a VPN takes are never passed over in silence" {
+    let v = Session { id: 1, connect: 3, profile: 1, name: "Games", path: "a.ovpn", apps: [] }
+    for i in 0..MOST_APPS { v.apps.push("C:\\$i.exe") }
+    assert too_many(v) == ""
+    v.apps.push("C:\\one more.exe")
+    assert too_many(v) == "One VPN takes 112 apps at most, and Games has 113."
+}
+
+test "the whole-PC mark is never taken as an app" {
+    let g = Graph {}
+    let d = drop_apps(mut g, ["*", "C:\\a\\x.exe"], 0.0, 0.0)
+    assert d.added.len() == 1 && d.added[0] == "C:\\a\\x.exe"
+    set_up(mut g, "*", "C:\\v\\p.ovpn") // adds no app and no node
+    for n in g.nodes { assert !holds(n.apps, "*") }
+    let r = read("graph=1\nnode=1 apps 0 0\napp=*\napp=C:\\a\\y.exe\n")
+    assert r.nodes[0].apps.len() == 1 && r.nodes[0].apps[0] == "C:\\a\\y.exe"
+}
+
+/// Three profiles that take turns for one app.
+fn with_pool() -> Graph {
+    let g = Graph {}
+    for name in ["a", "b", "c"] { let p = add(mut g, .Profile, 0.0, 0.0); if index_of(g, p) is .Some(i) { g.nodes[i].path = "C:\\$name.ovpn" } } // 1, 2 and 3
+    let _ = add(mut g, .Pool, 0.0, 0.0)
+    let _ = add(mut g, .Apps, 0.0, 0.0)
+    let _ = add(mut g, .Connect, 0.0, 0.0)
+    g.nodes[4].apps = ["C:\\x.exe"]
+    g.nodes[5].on = true
+    for w in [(1u64, 4u64), (2, 4), (3, 4), (4, 5), (5, 6)] { assert join(mut g, w.0, w.1) }
+    g
+}
+
+test "profiles that take turns run side by side, and only their node has the apps" {
+    let g = with_pool()
+    assert is_ready(g, 5) && way(g, 5) == [1, 2, 3] && sessions_of(g, 5) == [session_id(6, 1), session_id(6, 2), session_id(6, 3), session_id(6, 4)]
+    let all = sessions(g, []).0
+    assert all.len() == 4 && all[0].path == "C:\\a.ovpn" && all[0].apps.is_empty() && all[2].via == 0
+    assert all[3].apps == ["C:\\x.exe"] && all[3].path == "networks=vpns-each|${session_id(6, 1)}|${session_id(6, 2)}|${session_id(6, 3)}"
+    assert is_pooled(g, session_id(6, 1)) && !is_pooled(g, session_id(6, 4)) && !is_pooled(g, session_id(7, 1))
+    // A network under one of them is started before it.
+    let net = add(mut g, .Net, 0.0, 0.0)
+    if index_of(g, net) is .Some(i) { g.nodes[i].path = "Ethernet" }
+    assert join(mut g, net, 2)
+    all = sessions(g, []).0
+    assert all.len() == 5 && all[1].path == "networks=one|Ethernet" && all[2].via == all[1].id && is_pooled(g, all[1].id)
+    // One that also has a group of its own, on the same Connect node, runs once and keeps that group's apps.
+    let more = add(mut g, .Apps, 0.0, 0.0)
+    if index_of(g, more) is .Some(i) { g.nodes[i].apps = ["C:\\y.exe"] }
+    assert join(mut g, 1, more) && join(mut g, more, 6) && inputs(g, 4).len() == 3
+    all = sessions(g, []).0
+    let seen: u64 = 0
+    for s in all { if s.id == session_id(6, 1) { seen += 1; assert s.apps == ["C:\\y.exe"] } }
+    assert seen == 1 && !is_pooled(g, session_id(6, 1))
+}
+
+test "changing which profiles take turns leaves the others running" {
+    let g = with_pool()
+    let was = sessions(g, []).0
+    let runs: Vec<Run> = []
+    for s in was { runs.push(Run { id: s.id, path: s.path.clone(), apps: lines(s), via: s.via }) }
+    assert steps(runs, was, []).is_empty()
+    cut(mut g, Wire { from: 2, to: 4 })
+    let now = steps(runs, sessions(g, []).0, [])
+    assert now == [.Start(session_id(6, 4)), .Stop(session_id(6, 2))]
+    // The way they take turns is only the node's business as well.
+    g = with_pool()
+    g.nodes[3].mode = .Steady
+    assert steps(runs, sessions(g, []).0, []) == [.Start(session_id(6, 4))]
+}
+
+test "a node that rotates VPNs is saved, and takes 15 at most" {
+    let g = with_pool()
+    assert g.nodes[3].mode == .Turns && write(read(write(g))) == write(g)
+    g.nodes[3].mode = .Steady
+    let back = read(write(g))
+    assert back.nodes[3].kind == .Pool && back.nodes[3].mode == .Steady && back.nodes[3].name == "Rotate VPNs" && inputs(back, 4) == [1, 2, 3]
+    let last: u64 = 0
+    for i in 0..13u64 { last = add(mut g, .Profile, 0.0, 0.0); assert join(mut g, last, 4) == (i < 12) }
+    assert inputs(g, 4).len() == MOST_POOL && !can_join(g, 4, 6) && !can_join(g, 6, 4) && can_join(g, 4, 5)
+    tidy(mut g)
+    assert g.nodes[3].x == STEP_X && g.nodes[4].x == STEP_X * 2.0 && g.nodes[1].y > g.nodes[0].y
+}
+
+test "nodes from a newer version are kept, and never turned into something else" {
+    let newer = "graph=1\nnode=1 profile 0 0\npath=C:\\a.ovpn\nnode=2 apps 306 0\nname=Apps 1\nnode=3 connect 612 0\nnode=9 magic 306 200\nname=Later\nspell=x y z\nwire=2 3\nwire=1 9\nwire=9 2\n"
+    let g = read(newer)
+    assert g.nodes.len() == 3 && g.wires.len() == 1 && g.kept.len() == 5 && write(g) == newer
+    assert next_id(g) == 10 // a new node never gets its number
+    // It is still all there after a change.
+    remove(mut g, 1)
+    let _ = add(mut g, .Dns, 0.0, 0.0)
+    let again = read(write(g))
+    assert again.kept == g.kept && again.nodes.len() == 3 && again.nodes[2].id == 10
+    assert read(write(with_pool())).kept.is_empty()
+}
+
+test "after a node with the highest number, new ones still get numbers that can be saved" {
+    let g = read("graph=1\nnode=1 profile 0 0\nnode=2 future 0 0\nnode=999999 connect 0 0\nnode=1000000 dns 0 0\n")
+    assert g.nodes.len() == 2 && next_id(g) == 3
+    let a = add(mut g, .Dns, 0.0, 0.0)
+    let b = add_row(mut g, 0.0, 300.0)
+    assert a == 3 && b > 3
+    let again = read(write(g))
+    assert again.nodes.len() == g.nodes.len() && again.wires == g.wires && again.kept == g.kept
+    let copies = put(mut g, part(g, [999999, a]), 10.0, 10.0)
+    assert copies.len() == 2 && read(write(g)).nodes.len() == g.nodes.len()
+    assert next_id(read("graph=1\nnode=999998 dns 0 0\n")) == 999999 && next_id(Graph {}) == 1
+    assert connect_of(hop_id(999999, 7, 12)) == 999999 && profile_of(hop_id(999999, 7, 12)) == 12
 }

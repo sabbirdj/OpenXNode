@@ -82,8 +82,8 @@ test "the settings panel opens, comes to rest and closes" {
     s.panel = .Some(Panel {})
     assert run(mut s, 0.05) == 2
     assert run(mut s, 2.0) == 0
-    assert s.knobs == [1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0]
-    s.opts.reconnect = true
+    assert s.knobs == [1.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+    s.opts.notify = false
     assert run(mut s, 0.05) == 2
     assert run(mut s, 2.0) == 0
     s.close_settings()
@@ -107,8 +107,41 @@ test "an open panel covers the canvas and the bar" {
 test "a copy that Setup did not install can't start with Windows or update itself" {
     let s = sample()
     s.panel = .Some(Panel { shown: 1.0 })
-    for h in s.panel_hits() { assert h.act != .Set(1) && h.act != .Set(6) }
+    for h in s.panel_hits() { assert h.act != .Set(1) && h.act != .Set(5) }
     assert s.can_set(0) // the kill switch is for every copy
+}
+
+fn all_on(s: State) -> Vec<u64> { let out: Vec<u64> = []; for n in s.g.nodes { if n.on { out.push(n.id) } }; out }
+test "only the Connect nodes with a check mark come on by themselves" {
+    let g = graph.Graph {}
+    for i in 0..3u64 { let _ = graph.add_row(mut g, 0.0, i.to_f32() * 300.0) } // 3, 6 and 9 are the Connect nodes
+    g.nodes[5].auto = true
+    assert graph.write(g).contains("auto=1\n") && graph.read(graph.write(g)).nodes[5].auto && !graph.read(graph.write(g)).nodes[2].auto
+    let s = State { g: g.clone() }
+    s.opts.on = [3, 9] // what was on when the app was closed doesn't matter
+    s.switch_on_first()
+    assert all_on(s) == [6]
+    // Opened by a desktop shortcut, for one app.
+    s = State { g: g.clone() }
+    s.once = true
+    s.switch_on_first()
+    assert all_on(s).is_empty()
+    // After an update or a crash everything is as it was, the check marks included.
+    for crash in [false, true] {
+        s = State { g: g.clone() }
+        s.opts.on = [9, 3]
+        if crash { s.left = true } else { s.opts.resume = true }
+        s.switch_on_first()
+        assert all_on(s) == [3, 9] && s.g.nodes[2].turn > s.g.nodes[8].turn
+    }
+    // The mark is where it is drawn, and a copy of the node doesn't have it.
+    s.motion = false
+    s.sync()
+    let at: Option<Hit> = .None
+    for h in s.node_hits(s.g.nodes[5]) { if h.act == .Auto(6) { at = .Some(h) } }
+    let .Some(h) = at else { assert false; return }
+    assert h.y > s.g.nodes[5].y + 95.0 && h.y + h.h <= s.g.nodes[5].y + graph.height(s.g, s.g.nodes[5]) - 41.0
+    assert graph.copy_nodes(mut s.g, [6]) == [10] && !s.g.nodes[9].auto
 }
 
 test "in the smallest window every setting can still be reached" {
@@ -130,14 +163,14 @@ test "deleting a row asks first, and a double-click doesn't answer" {
     let _ = run(mut s, 3.0)
     s.node_menu(3, 300.0, 100.0)
     let last: u64 = 0
-    if s.menu is .Some(m) { last = m.items.len() - 1; assert m.items[last].pick == .AskRow }
+    if s.menu is .Some(m) { last = m.items.len() - 1; assert m.items[last].pick == .AskRow } else { assert false }
     let x: f32 = 0.0
     let y: f32 = 0.0
     if s.menu is .Some(m) { x = m.x + 40.0; y = m.y + 6.0 + (last.to_f32() + 0.5) * MENU_ROW }
     assert s.act_at(x, y) == .Some(.Item(last)) && !s.on_question(x, y)
     s.ask_row()
     assert s.on_question(x, y) && !s.on_question(x, y - MENU_ROW)
-    if s.menu is .Some(m) { assert !m.closing && m.items[last].label == "Click again to delete 3 nodes" }
+    if s.menu is .Some(m) { assert !m.closing && m.items[last].label == "Click again to delete 3 nodes" } else { assert false }
     assert s.g.nodes.len() == 6 && s.note == "This deletes Apps 1."
     s.g.nodes[0].path = "C:\\v\\tokyo.ovpn"
     s.close_menu()
@@ -148,7 +181,7 @@ test "deleting a row asks first, and a double-click doesn't answer" {
     s.close_menu()
     assert !s.on_question(x, y) && s.note == ""
     s.node_menu(3, 300.0, 100.0)
-    if s.menu is .Some(m) { assert m.items[last].pick == .AskRow }
+    if s.menu is .Some(m) { assert m.items[last].pick == .AskRow } else { assert false }
 }
 
 test "a node on its own has no row to delete" {
@@ -156,7 +189,7 @@ test "a node on its own has no row to delete" {
     let id = graph.add(mut s.g, .Connect, 0.0, 0.0)
     s.sync()
     s.node_menu(id, 100.0, 100.0)
-    if s.menu is .Some(m) { for i in m.items { assert i.pick != .AskRow } }
+    if s.menu is .Some(m) { for i in m.items { assert i.pick != .AskRow } } else { assert false }
 }
 
 test "the bar says that the whole PC is on a VPN, and which apps are not" {
@@ -199,7 +232,7 @@ test "the whole PC's row turns it back into a group, and the others are apps" {
     for i in 0..2u64 { assert hit_at(s.node_hits(s.g.nodes[1]), x, s.g.nodes[1].y + graph.HEAD + (i.to_f32() + 0.5) * graph.ROW) == .Some(.RemoveApp(2, i)) }
     assert s.keeps_out(2) && !s.keeps_out(5) && !s.keeps_out(99)
     s.node_menu(2, 100.0, 100.0)
-    if s.menu is .Some(m) { for i in m.items { assert !i.label.starts_with("Desktop") } }
+    if s.menu is .Some(m) { for i in m.items { assert !i.label.starts_with("Desktop") } } else { assert false }
 }
 
 /// 1 and 2 Profile - 3 Hop - 4 Apps - 5 Connect
@@ -290,12 +323,12 @@ test "nodes that are selected together move together, and leave the selection wh
     s.sync()
     assert s.chosen.len() == 5 && s.selected == 0
     s.node_menu(3, 100.0, 100.0)
-    if s.menu is .Some(m) { assert m.items.len() == 3 && m.items[2].label == "Delete 5 nodes" && m.items[0].pick == .CopyAll }
+    if s.menu is .Some(m) { assert m.items.len() == 4 && m.items[3].label == "Delete 5 nodes" && m.items[0].pick == .GroupThese && m.items[1].pick == .CopyAll } else { assert false }
     s.menu = .None
     s.pick(4)
     s.node_menu(3, 100.0, 100.0) // one that isn't selected is on its own
     assert same_ids(s.chosen, [3])
-    if s.menu is .Some(m) { assert m.items.len() > 3 }
+    if s.menu is .Some(m) { assert m.items.len() > 3 } else { assert false }
 }
 
 test "a right click finds the node under any part of it" {
@@ -305,9 +338,9 @@ test "a right click finds the node under any part of it" {
     assert s.node_at(n.x + 1.0, n.y + 1.0) == .Some(2) && s.node_at(n.x + graph.W - 2.0, n.y + graph.height(s.g, n) - 2.0) == .Some(2)
     assert s.node_at(n.x - 2.0, n.y + 5.0) is .None
     s.right_click(s.x + (n.x + 20.0) * s.z, s.y + (n.y + graph.height(s.g, n) - 20.0) * s.z) // on its button
-    if s.menu is .Some(m) { assert m.node == 2 }
+    if s.menu is .Some(m) { assert m.node == 2 } else { assert false }
     s.right_click(3.0, 3.0)
-    if s.menu is .Some(m) { assert m.node == 0 && m.items[0].pick == .NewRow && m.items[1].pick == .Library && m.items[3].label == "Multi-hop" }
+    if s.menu is .Some(m) { assert m.node == 0 && m.items[0].pick == .Caption && m.items[1].pick == .NewRow && m.items[2].pick == .NewWholeRow } else { assert false }
 }
 
 test "the timer counts from when the VPN came up" {
@@ -388,8 +421,8 @@ test "what the engine says about networks is taken apart" {
     assert it.0 == "Two share a router" && it.1.len() == 2 && it.1[0].name == "Ethernet" && it.1[0].how == 2 && it.1[0].rate == 5242880 && it.1[1].how == 0
     assert read_lines("VPN address 10.8.0.2").0 == "VPN address 10.8.0.2" && read_lines("").1.is_empty()
     assert working(it.1) == ["Ethernet"] && and_list(["A"]) == "A" && and_list(["A", "B", "C"]) == "A, B and C"
-    let nets = read_networks("Ethernet\tcable\t1\t1000000000\nWi-Fi\twifi\t0\t0\nbroken\n")
-    assert nets.len() == 2 && nets[0].up && !nets[1].up && nets[1].what == "wifi"
+    let nets = read_networks("Ethernet\tcable\t1\t1000000000\t0\nWi-Fi\twifi\t0\t0\t1\nbroken\n")
+    assert nets.len() == 2 && nets[0].up && !nets[1].up && nets[1].what == "wifi" && nets[1].off == 1 && nets[0].off == 0
     assert bits_text(1_000_000_000) == "1 Gbit/s" && bits_text(2_500_000_000) == "2.5 Gbit/s" && bits_text(866_700_000) == "866 Mbit/s"
 }
 test "a network node shows how its own network does" {
@@ -420,6 +453,96 @@ test "a network node shows how its own network does" {
     assert s.status().0 == "Your chosen apps use Ethernet. The rest is as usual."
     s.live.push(Live { id: graph.session_id(9, 8), engine: ON })
     assert s.status().0 == "1 VPN is on. Some other apps use Ethernet without a VPN."
+    s.runs = [graph.Run { id: s.live[0].id, path: "", apps: "" }] // it only carries the VPN
+    assert s.status().0 == "1 VPN is on. All other apps use your normal internet."
+}
+
+test "a Wi-Fi node offers to turn Wi-Fi on, or to find a network" {
+    let g = graph.Graph {}
+    let _ = graph.add(mut g, .Net, 0.0, 0.0)
+    g.nodes[0].path = "Wi-Fi"
+    let s = State { g: move g }
+    s.nets = read_networks("Ethernet\tcable\t1\t1000000000\t0\nWi-Fi\twifi\t0\t0\t1\n")
+    assert s.wifi_help(s.g.nodes[0]) == "Turn on" && s.net_about(1).0 == "Wi-Fi is off" && s.wifi_adapter(1) == "Wi-Fi"
+    s.nets[1].off = 0
+    assert s.wifi_help(s.g.nodes[0]) == "Find Wi-Fi" && s.net_about(1).0 == "Not connected"
+    s.nets[1].up = true
+    assert s.wifi_help(s.g.nodes[0]).is_empty()
+    s.nets[1].up = false
+    s.nets[1].off = 2 // no program can turn that on
+    assert s.wifi_help(s.g.nodes[0]).is_empty() && s.net_about(1).0 == "Switched off on this PC"
+    s.g.nodes[0].path = "Ethernet"
+    assert s.wifi_help(s.g.nodes[0]).is_empty() && s.wifi_adapter(1) == "Wi-Fi"
+    s.wifi = Wifi { node: 1, name: "Home", joining: true }
+    assert s.net_about(1).0 == "Connecting to Home..."
+}
+
+test "the list of Wi-Fi networks doesn't move under the mouse" {
+    let items = wifi_items("ok\n01\tHome\t40\tpassword\tconnected\n02\tCafe\t90\topen\t\n03\tOffice\t70\tother\t\n", [])
+    assert items.len() == 4 && items[0].pick == .Caption && items[1].label == "Home" && items[1].hint == "connected" && items[2].hint == "open" && items[3].hint == "in Windows"
+    // One is gone, one is new and strong, and the rest changes places in what Windows says.
+    let next = wifi_items("ok\n04\tNew\t99\tpassword\t\n03\tOffice\t95\tother\t\n01\tHome\t10\tpassword\tsaved\n", items)
+    assert next.len() == 4 && next[1].label == "Home" && next[1].hint == "saved" && next[2].label == "Office" && next[3].label == "New"
+    assert wifi_items("ok\n", [])[0].label == "Looking for Wi-Fi..." && wifi_items("off\n", [])[1].pick == .WifiOn
+    let denied = wifi_items("denied\n", [])
+    assert denied.len() == 3 && denied[1].pick == .WifiPage(0) && wifi_items("none\n", []).len() == 1 && wifi_items("", []).len() == 1
+}
+
+/// Three profiles that take turns for one app: 1, 2 and 3 go into 4, then 5 and 6.
+fn pooled() -> State {
+    let g = graph.Graph {}
+    for kind in [graph.Kind.Profile, .Profile, .Profile, .Pool, .Apps, .Connect] { let _ = graph.add(mut g, kind, 0.0, 0.0) }
+    for i in 0..3u64 { g.nodes[i].path = "C:\\v$i.ovpn" }
+    g.nodes[4].apps = ["C:\\x.exe"]
+    for w in [(1u64, 4u64), (2, 4), (3, 4), (4, 5), (5, 6)] { let _ = graph.join(mut g, w.0, w.1) }
+    let s = State { g: move g }
+    s.runs = [graph.Run { id: graph.session_id(6, 4), path: "networks=vpns-each|", apps: "C:\\x.exe" }]
+    s
+}
+test "VPNs that take turns are fine as long as one of them is up" {
+    let s = pooled()
+    let id: [u64; 4] = [graph.session_id(6, 1), graph.session_id(6, 2), graph.session_id(6, 3), graph.session_id(6, 4)]
+    let bad = "The server is gone. Its apps stay offline until you turn it off."
+    s.live = [Live { id: id[0], engine: ON }, Live { id: id[1], engine: BLOCKED, message: bad }, Live { id: id[2], engine: CONNECTING, message: "Signing in" }]
+    s.live.push(Live { id: id[3], engine: ON, conns: 4, vpns: [NetLine { name: "${id[0]}", how: 2, rate: 700 }] })
+    assert s.connect_state(6) == ON && s.apps_state(5) == ON && s.hop_state(4) == ON && s.trouble(6).is_empty()
+    assert s.wire_state(graph.Wire { from: 1, to: 4 }) == (ON, 700.0) && s.wire_state(graph.Wire { from: 2, to: 4 }).0 == BLOCKED
+    assert s.connect_detail(6, ON) == "0 KB/s, 0 KB in all\n4 connections"
+    assert s.status().0 == "v1 isn't used: The server is gone." && s.status().1 == AMBER
+    // The node offers to try that one again, and none of the others.
+    s.sync()
+    let again: u64 = 0
+    for h in s.node_hits(s.g.nodes[3]) { if h.act is .Retry(p) { assert p == 2; again += 1 } }
+    assert again == 1
+    s.live[1].engine = ON
+    s.live[1].message = "VPN address 10.8.0.4"
+    assert s.status().0 == "2 VPNs are on. All other apps use your normal internet."
+    s.live[3].message = ". The kill switch only works while OpenXNode is open (error 5)"
+    assert s.status().0 == "The kill switch only works while OpenXNode is open (error 5)."
+    // None is left: now it shows.
+    for i in 0..3u64 { s.live[i].engine = BLOCKED }
+    s.live[3].engine = LOST
+    s.live[3].message = "None of its VPNs could connect."
+    assert s.connect_state(6) == LOST && s.trouble(6) == "None of its VPNs could connect."
+}
+
+test "selected profiles can be made to take turns in one go" {
+    provide { Engine } {
+        let g = graph.Graph {}
+        for kind in [graph.Kind.Profile, .Profile, .Apps, .Connect] { let _ = graph.add(mut g, kind, 0.0, 0.0) }
+        g.nodes[2].x = graph.STEP_X
+        g.nodes[3].x = graph.STEP_X * 2.0
+        for w in [(1u64, 3u64), (3, 4)] { let _ = graph.join(mut g, w.0, w.1) }
+        let s = State { g: move g }
+        s.chosen = [1, 2]
+        s.node_menu(1, 100.0, 100.0)
+        if s.menu is .Some(m) { assert m.items[0].pick == .PoolAll && m.items[0].label == "Rotate these 2 VPNs" } else { assert false }
+        s.pool_chosen()
+        assert graph.inputs(s.g, 5) == [1, 2] && graph.before(s.g, 3) == 5 && s.g.nodes[2].x == graph.STEP_X * 2.0 && s.g.nodes[3].x == graph.STEP_X * 3.0
+        s.chosen = [1, 3]
+        s.node_menu(1, 100.0, 100.0)
+        if s.menu is .Some(m) { assert m.items[0].pick == .GroupThese } else { assert false }
+    }
 }
 
 /// A panel that shows a folder on GitHub with a folder and three profiles in it.
@@ -492,10 +615,103 @@ test "everything that isn't here is downloaded once" {
     s.shelf.at = 0
     assert s.missing() == (0, 0) && !s.from_web()
 }
+test "downloads that end early keep what was saved, and wait only for those still running" {
+    let s = shelved()
+    s.shelf.marks = [Mark.Here, .New, .New, .New]
+    s.get_all(false)
+    assert s.shelf.queue.len() == 3
+    s.shelf.queue[0].url = "" // Oslo 1 came and was saved
+    s.shelf.marks[1] = .Here
+    s.shelf.queue[1].job = 4 // Paris 1 is on its way, and Paris 2 waits
+    s.stop_getting()
+    assert s.shelf.stale == [4] && s.shelf.queue.is_empty()
+    assert s.shelf.marks[1] == .Here && s.shelf.marks[2] == .New && s.shelf.marks[3] == .New
+}
+test "a list that comes while a row is in the hand doesn't put another one there" {
+    provide { Engine, Window } {
+        let s = shelved()
+        s.drag = .Take(3) // Paris 2
+        let list = s.shelf.list
+        let next = library.Listing { entries: [list.entries[0].clone(), list.entries[3].clone(), list.entries[1].clone()] }
+        next.entries[1].url = "https://raw/newer/Paris 2.ovpn" // another version of the same file
+        s.follow(next)
+        assert s.drag is .Take(k) && k == 1
+        s.drag = .Take(2) // Paris 1 is not in the new one
+        s.follow(next)
+        assert s.drag is .None
+        // A menu about one of the rows closes, or it would remove another file.
+        s.shelf_act(.Get(1), 100.0, 100.0)
+        assert s.menu is .Some(m) && m.items[0].pick is .RemoveFile(_)
+        s.follow(next)
+        assert s.menu is .Some(m) && m.closing
+    }
+}
+test "a whole drive can be a folder of the library" {
+    let s = shelved()
+    let .Some(l) = library.read_link("e:\\") else { assert false; return }
+    s.shelf.links = [l]
+    s.shelf.at = 1
+    s.shelf.list = library.read_folder("f\tTokyo.ovpn\nd\tmore\n")
+    assert s.list_folder() == "e:" && s.shelf_file(0) == "e:\\Tokyo.ovpn"
+    s.shelf.trail = [s.shelf.list.entries[1].clone()]
+    assert s.list_folder() == "e:\\more"
+}
+test "an address that can't be asked is no reason to wait for ever" {
+    provide { Engine } {
+        let s = shelved()
+        s.shelf.marks = [Mark.Here, .New, .New, .Here]
+        for i in 1..3u64 { let long: str = "https://raw.invalid/"; for _ in 0..2100u64 { long.push("a") }; s.shelf.list.entries[i].url = long }
+        s.get_all(false)
+        assert s.shelf.queue.len() == 2 && s.shelf_poll()
+        assert s.shelf.queue.is_empty() && !s.shelf_busy() && s.shelf.marks[1] == .Bad && s.shelf.marks[2] == .Bad && s.all_label() == "Try again"
+        assert s.shelf_status().0.contains("2 can't be used")
+    }
+}
+test "the window and the engine mean the same by a profile that can't be used" { assert NO_PROFILE == openxnode.win.NO_PROFILE }
+test "the question about a profile names both, and says what it means" {
+    let t = wish_text("C:\\Apps\\Opera.exe", "D:\\vpn\\tokyo.ovpn")
+    assert t.starts_with("Should Opera use this VPN profile?") && t.contains("C:\\Apps\\Opera.exe") && t.contains("D:\\vpn\\tokyo.ovpn")
+}
+test "the same wish twice is one question, and an app that has the profile needs none" {
+    provide { Engine } {
+        let s = sample()
+        s.wish = .Some(Wish { exe: "C:\\a.exe", file: "C:\\v\\p.ovpn", last: 1.0 })
+        assert s.run_for("c:\\A.exe", "C:\\v\\p.ovpn", 2.0) == "wait\nWaiting for your OK" && s.g.nodes.len() == 6
+        assert s.run_for("C:\\a.exe", "C:\\no such file.ovpn", 2.0) == "profile" // nothing to ask about
+        assert s.run_for("*", "C:\\v\\p.ovpn", 2.0).starts_with("error")
+    }
+}
 test "a long menu fits a low window" {
     let s = sample()
     s.w = 460.0
     s.h = 340.0
     s.add_menu(100.0, 300.0)
-    if s.menu is .Some(m) { assert m.y >= 8.0 && m.y + m.height() <= s.h && m.items.len() == 12 }
+    if s.menu is .Some(m) { assert m.y >= 8.0 && m.y + m.height() <= s.h && m.items[m.items.len() - 1].pick == .MoreNodes } else { assert false }
+    // A title in the menu is no item, and what is under it still gets its own clicks.
+    s.w = 980.0
+    s.h = 620.0
+    s.add_menu(100.0, 40.0)
+    if s.menu is .Some(m) {
+        assert m.row_at(3.0) is .None && m.row_at(10.0) is .None && m.row_at(6.0 + MENU_CAPTION + 1.0) == .Some(1)
+        for i in 0..m.items.len() { let mid = 6.0 + (m.top_of(i) + m.top_of(i + 1)) / 2.0; assert m.row_at(mid) == (if m.items[i].pick == .Caption { .None } else { .Some(i) }) }
+        assert m.row_at(m.height() + 1.0) is .None
+    } else { assert false }
+}
+
+test "an app that is opened again right after it closed keeps the VPN that is connecting for it" {
+    provide { Engine } {
+        let s = sample()
+        let exe = "C:\\no such folder\\again.exe"
+        s.g.nodes[1].apps = [exe.clone()]
+        s.g.nodes[2].on = true
+        let id = s.g.nodes[2].id
+        s.lent = [id]
+        s.guests = [Guest { connect: id, exe: exe.clone(), opened: true, seen: true, last: 10.0 }] // it closed at 10
+        for t in [12.0f64, 14.5, 17.0, 19.5] { let _ = s.look_for(exe, t); s.see_off(t) } // and is on its way again, while its VPN connects
+        assert s.g.nodes[2].on && s.guests.len() == 1
+        s.see_off(22.0)
+        assert s.g.nodes[2].on
+        s.see_off(24.0) // whoever asked is gone, and so is the app
+        assert !s.g.nodes[2].on && s.guests.is_empty() && s.lent.is_empty()
+    }
 }

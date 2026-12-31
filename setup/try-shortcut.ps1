@@ -1,5 +1,6 @@
 # Part of try-setup.ps1: opens a program with xnode.exe through a real VPN, whose server runs on this PC. Then it puts the
-# whole PC on that VPN, lets VPNs and OpenXNode itself fail, runs two VPNs side by side, and sends one through another.
+# whole PC on that VPN, lets VPNs and OpenXNode itself fail, runs two VPNs side by side, sends one through another, gives
+# programs a DNS server of their own, and has two VPNs take turns.
 $ErrorActionPreference = 'Stop'
 if (-not $env:CI) { throw 'This is meant for a throwaway machine.' }
 $app = "$env:ProgramFiles\OpenXNode"
@@ -63,7 +64,25 @@ function Get-Leaked($pattern = '> 203\.0\.113\.', $adapter = (Get-NetAdapter -Ph
     # Each packet has a line of its own that begins with "[", and then what is in it.
     @((Get-Content watch.txt -Raw) -split '(?m)^(?=\[)' | Where-Object { $_ -match $pattern -and $_ -match $adapter.MacAddress }).Count
 }
-function Watch-Leaks { pktmon filter remove 2>&1 | Out-Null; pktmon filter add -i 203.0.113.0/24 2>&1 | Out-Null; pktmon filter add -p 53 2>&1 | Out-Null; pktmon start --capture --pkt-size 128 --file-name watch.etl 2>&1 | Out-Null }
+function Watch-Leaks { pktmon filter remove 2>&1 | Out-Null; pktmon filter add -i 203.0.113.0/24 2>&1 | Out-Null; pktmon filter add -i 198.51.100.0/24 2>&1 | Out-Null; pktmon filter add -p 53 2>&1 | Out-Null; pktmon start --capture --pkt-size 128 --file-name watch.etl 2>&1 | Out-Null }
+# Answers the question that OpenXNode asks before an app gets a profile that it didn't have. True if it asked.
+Add-Type -Namespace Try -Name Box -MemberDefinition @'
+[DllImport("user32", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string kind, string title);
+[DllImport("user32")] public static extern bool PostMessage(System.IntPtr w, uint what, System.IntPtr a, System.IntPtr b);
+'@
+function Answer-Question($yes) {
+    if (-not (Wait-For 60 { [Try.Box]::FindWindow('#32770', 'OpenXNode') -ne 0 })) { return $false }
+    Start-Sleep -Milliseconds 300
+    $null = [Try.Box]::PostMessage([Try.Box]::FindWindow('#32770', 'OpenXNode'), 0x111, $(if ($yes) { 6 } else { 7 }), 0)
+    $true
+}
+# xnode shows a small window if something goes wrong. Closes it, and gives xnode's exit code.
+function Close-Failed($p) {
+    $null = Wait-For 60 { $p.Refresh(); $p.HasExited -or $p.MainWindowHandle -ne 0 }
+    Start-Sleep -Milliseconds 500
+    if (-not $p.HasExited) { $null = $p.CloseMainWindow() }
+    if ($p.WaitForExit(20000)) { $p.ExitCode } else { $p.Kill(); 'it did not close' }
+}
 function Get-Guest { @(Get-ChildItem notes-*.txt | Sort-Object Name | ForEach-Object { Get-Content $_ -ErrorAction Ignore }) }
 
 # Otherwise a newer release would take the place of the copy that is being tested.
@@ -73,9 +92,16 @@ Set-Content "$env:APPDATA\OpenXNode\options.txt" 'update=0'
 try {
     Assert 'the test VPN server is ready' (Wait-For 20 { Find-Lines server.log 'Initialization Sequence Completed' })
 
+    # Any program can ask OpenXNode for this, so nothing happens without the user's yes.
+    $p = Start-Process $xnode "`"$dir\guest.exe`" /s /profile `"$dir\test.ovpn`"" -PassThru; $null = $p.Handle
+    Assert 'OpenXNode asks before an app gets a new profile' (Answer-Question $false)
+    $code = Close-Failed $p
+    Assert "and a No is a no ($code)" ($code -eq 1 -and -not (Get-Guest) -and -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore))
+
     # The first time, with permission: the app opens, sets the VPN up and makes its task.
     Watch-Leaks
     $p = Start-Process $xnode "`"$dir\guest.exe`" /s /profile `"$dir\test.ovpn`" -- `"first time`"" -PassThru; $null = $p.Handle
+    Assert 'it asks again the next time' (Answer-Question $true)
     Assert 'xnode opens the program the first time' ($p.WaitForExit(90000) -and $p.ExitCode -eq 0)
     Assert 'the program got its arguments' (Wait-For 10 { @(Get-Guest)[-1] -like '*args 2 first time' })
     $a = Get-Settled
@@ -203,6 +229,50 @@ try {
     $leaked = Get-Leaked
     Assert "also after OpenXNode was killed ($leaked packets)" ($leaked -eq 0)
 
+    # The same if its file is gone or no profile at all: OpenXNode can't even try, and the program still waits.
+    Set-Content nonsense.ovpn 'this is no profile'
+    foreach ($file in 'gone.ovpn', 'nonsense.ovpn') {
+        Open-Canvas 3 (@('node=1 profile 0 0', "path=$dir\$file", 'node=2 apps 306 0') + $group + @('node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+        Assert "a VPN with $file says that it can't connect" (Wait-For 60 { (Get-Status) -match "Couldn't connect: other through" })
+        Watch-Leaks
+        Start-Process .\other.exe -Wait
+        $leaked = Get-Leaked
+        Assert "and its program stays offline ($leaked packets)" ($leaked -eq 0)
+    }
+
+    # A server that wants half of the internet on its adapter, and with it what other programs send there.
+    Set-Content wide.conf ((Get-Content server.conf) -replace '51999', '51996' -replace 'server\.status', 'wide.status' -replace 'ifconfig 10\.77\.0\.2 255\.255\.255\.0', 'ifconfig 200.1.0.2 128.0.0.0')
+    Set-Content wide.ovpn ($client -replace ' 51999', ' 51996')
+    $wide = Start-Process $ovpn '--config wide.conf --log wide.log' -WindowStyle Hidden -PassThru
+    Open-Canvas 3 (@('node=1 profile 0 0', "path=$dir\wide.ovpn", 'node=2 apps 306 0') + $group + @('node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+    Assert 'a VPN whose network is too wide is not used' (Wait-For 60 { (Get-Status) -match "Couldn't connect: other through wide" })
+    Assert 'and has no adapter any more' (Wait-For 20 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+    Stop-Process -Id $wide.Id -Force
+
+    # Programs that send one thing and close at once: Windows can't say any more whose it was. Each round is a new program.
+    Open-Canvas 3 (@('node=1 profile 0 0', "path=$dir\fails.ovpn", 'node=2 apps 306 0') + $group + @('node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+    Assert 'its VPN is down' (Wait-For 60 { (Get-Status) -match "Couldn't connect: other through fails" })
+    Watch-Leaks
+    1..15 | ForEach-Object { Start-Process .\other.exe once -Wait }
+    $leaked = Get-Leaked
+    Assert "a program that is gone at once doesn't get out either ($leaked packets of 300)" ($leaked -eq 0)
+    Watch-Leaks
+    1..5 | ForEach-Object { Start-Process .\other-out.exe once -Wait }
+    $normal = Get-Leaked
+    Assert "while others do ($normal packets of 100)" ($normal -gt 90)
+
+    # A program without administrator rights says that it is OpenXNode, and that a VPN is on. xnode must not believe it.
+    Get-Process OpenXNode -ErrorAction Ignore | Stop-Process -Force
+    Start-Sleep 1
+    Remove-Item stage-*false* -ErrorAction Ignore
+    Start-Process .\lower.exe "`"\`"$dir\other.exe\`" false`""
+    Assert 'a false OpenXNode is there' (Wait-For 30 { Test-Path '*false ready*' })
+    $before = @(Get-Guest).Count
+    $p = Start-Process $xnode "`"$dir\guest.exe`" /s" -PassThru; $null = $p.Handle
+    $code = Close-Failed $p
+    Assert "xnode doesn't believe it ($code)" ($code -eq 1 -and @(Get-Guest).Count -eq $before -and -not (Test-Path '*false asked*'))
+    Get-Process other -ErrorAction Ignore | Stop-Process -Force
+
     # Two VPNs side by side: the second one has the whole PC. Some programs, such as those for torrents, send from every
     # adapter that they find, also a VPN's. That must not decide which VPN their traffic goes through.
     $second = Start-Process $ovpn '--config second.conf --log second.log' -WindowStyle Hidden -PassThru
@@ -240,6 +310,53 @@ try {
     }
     & $xnode /off
     Assert 'and both go off as well' (Wait-For 40 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+
+    # A program in two groups that are both on goes with the one that was connected last, and goes back when that is turned off,
+    # if the first group is still on for another program. First between two VPNs. It keeps sending, and nothing may get out.
+    $more = 'node=5 apps 306 200', 'name=Now and then', "app=$dir\other.exe", 'node=6 connect 612 200', 'wire=1 2', 'wire=2 3', 'wire=4 5', 'wire=5 6'
+    Open-Canvas '3 6' (@('node=1 profile 0 0', "path=$dir\test.ovpn", 'node=2 apps 306 0') + $group + @("app=$dir\other-pc.exe", 'node=3 connect 612 0', 'node=4 profile 0 200', "path=$dir\second.ovpn") + $more)
+    Assert 'the group that was connected last gets the program' (Wait-For 90 { (Get-Status) -match 'Connected: other through second' })
+    $first, $last, $leaked = Send-From .\other.exe
+    Assert "its traffic goes there ($last KB, $first KB elsewhere, $leaked packets outside)" ($last -gt 400 -and $first -lt 40 -and $leaked -eq 0)
+    $a = (Get-Settled) + (Get-Settled second.status)
+    Watch-Leaks
+    $busy = Start-Process (Get-Process -Id $PID).Path "-NoProfile -Command `"Set-Location '$dir'; 1..40 | ForEach-Object { & .\other.exe once | Out-Null; Start-Sleep -Milliseconds 200 }`"" -WindowStyle Hidden -PassThru
+    Start-Sleep 1
+    & $xnode /off "$dir\other.exe"
+    Assert 'when that is turned off, it goes back to the first group' (Wait-For 60 { (Get-Status) -match 'Connected: other, other-pc through test' -and (Get-Status) -match 'Off: other through second' })
+    $null = $busy.WaitForExit(60000)
+    $leaked = Get-Leaked
+    $b = (Get-Settled) + (Get-Settled second.status) - $a
+    Assert "nothing got out in between ($leaked packets), while the VPNs got $([int]($b / 1KB)) KB of it" ($leaked -eq 0 -and $b -gt 20KB)
+    $first, $last, $leaked = Send-From .\other.exe
+    Assert "and its traffic is there again ($first KB, $last KB elsewhere, $leaked packets outside)" ($first -gt 400 -and $last -lt 40 -and $leaked -eq 0)
+    # The first VPN's OpenVPN crashes while the program sends all the time. Its adapter is gone at once, and what is on its way
+    # with the VPN's address must not take the normal connection.
+    $loop = "-NoProfile -Command `"Set-Location '$dir'; 1..16 | ForEach-Object { & .\other.exe | Out-Null }`""
+    Watch-Leaks
+    $busy = Start-Process (Get-Process -Id $PID).Path $loop -WindowStyle Hidden -PassThru
+    Start-Sleep 2
+    $mine = (Get-Process OpenXNode).Id
+    Get-CimInstance Win32_Process -Filter "Name='openvpn.exe'" | Where-Object ParentProcessId -eq $mine | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    $null = $busy.WaitForExit(60000)
+    $leaked = Get-Leaked
+    Assert "nothing gets out when OpenVPN crashes ($leaked packets)" ($leaked -eq 0)
+    Assert 'and that is noticed' ((Get-Status) -match 'VPN lost: other, other-pc through test')
+    # And from a network without a VPN to a VPN. That group has nothing else, so connecting the second one ends it.
+    $name = (Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1).Name
+    Open-Canvas '3 6' (@('node=1 net 0 0', "path=$name", 'node=2 apps 306 0') + $group + @('node=3 connect 612 0', 'node=4 profile 0 200', "path=$dir\second.ovpn") + $more)
+    Assert 'the same with a group that has no VPN' (Wait-For 90 { (Get-Status) -match 'Connected: other through second' })
+    $first, $last, $leaked = Send-From .\other.exe
+    Assert "the program uses the VPN ($last KB, $leaked packets outside)" ($last -gt 400 -and $leaked -eq 0)
+    Assert 'and the first group is disconnected' ((Get-Status) -match "Off: other through $name")
+    & $xnode /off "$dir\other.exe"
+    Assert 'both are off then' (Wait-For 60 { -not (Get-Status).Contains('Connected') -and -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+    Watch-Leaks
+    Start-Process .\other.exe -Wait
+    $normal = Get-Leaked
+    Assert "and the program is back on the normal connection ($normal packets)" ($normal -gt 300)
+    & $xnode /off
+    Assert 'and all of it goes off' (Wait-For 40 { -not (Get-Status).Contains('Connected') })
     Stop-Process -Id $second.Id -Force
 
     # Two servers that both give this PC the same address at first. Whichever comes second has to ask for another one.
@@ -256,6 +373,30 @@ try {
     Assert 'and they go off' (Wait-For 40 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
     $pools | Stop-Process -Force
 
+    # A VPN with a username and a password, again and again. OpenVPN asks for them just as OpenXNode begins to talk to it, and
+    # if one of the two misses something there, the VPN never starts.
+    Set-Content sign-in.ovpn ($client + 'auth-user-pass')
+    [uint32]$sum = 2166136261 # under this name OpenXNode keeps a sign-in (cred_tag in session.blood)
+    foreach ($b in [Text.Encoding]::UTF8.GetBytes("$dir|sign-in.ovpn".ToLower())) { $sum = [uint32](([uint64]($sum -bxor $b) * 16777619) -band 0xFFFFFFFFL) }
+    $saved = "OpenXNode/sign-in.ovpn#$($sum.ToString('x8'))"
+    cmdkey "/generic:$saved" /user:someone "/pass:$([guid]::NewGuid())" | Out-Null
+    Open-Canvas 0 (@('node=1 profile 0 0', "path=$dir\sign-in.ovpn", 'node=2 apps 306 0', 'name=Tests', "app=$dir\guest.exe", 'node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+    $null = Wait-For 30 { (Get-Status) -match 'guest through sign-in' }
+    $slow = 0
+    $longest = 1..12 | ForEach-Object {
+        Remove-Item close -ErrorAction Ignore
+        $took = [Diagnostics.Stopwatch]::StartNew()
+        $p = Start-Process $xnode "`"$dir\guest.exe`" /s" -PassThru; $null = $p.Handle
+        if (-not $p.WaitForExit(9000)) { $slow++; $p.Kill() }
+        $took.Elapsed.TotalSeconds
+        Set-Content close ''
+        & $xnode /off
+        $null = Wait-For 20 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) }
+    } | Measure-Object -Maximum | ForEach-Object Maximum
+    cmdkey "/delete:$saved" | Out-Null
+    Remove-Item close
+    Assert "a VPN with a password starts every time ($slow of 12 got stuck, the longest took $([math]::Round($longest, 1)) s)" ($slow -eq 0)
+
     # A VPN through a VPN. The second one's server must only ever hear from the first.
     Open-Canvas 5 (@('node=1 profile 0 0', "path=$dir\test.ovpn", 'node=2 profile 0 150', "path=$dir\far.ovpn", 'node=3 hop 306 0', 'name=Multi-hop', 'node=4 apps 612 0') + $group + @('node=5 connect 918 0', 'wire=1 3', 'wire=2 3', 'wire=3 4', 'wire=4 5'))
     Watch-Leaks
@@ -270,9 +411,124 @@ try {
     Assert "but through the first VPN ($inside packets, $askedInside lookups)" ($inside -gt 0 -and $askedInside -gt 0)
     & $xnode /off
     Assert 'and both go off' (Wait-For 40 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+
+    # DNS servers of their own. Nobody has these addresses, so what counts is where the questions go.
+    Copy-Item "$env:SystemRoot\System32\curl.exe" asks.exe
+    Copy-Item asks.exe asks-too.exe
+    $dns = 'path=203.0.113.53,203.0.113.54'
+    $main = Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1
+    # Has a program look a new name up. Gives how often the first server was asked for it, the second, and any other.
+    function Get-Asked($program, $name, $adapter = $main, $seconds = 2) {
+        ipconfig /flushdns | Out-Null
+        Watch-Leaks
+        Start-Process $program "-s -m $seconds http://$name.xnode-dns.example.com" -Wait -WindowStyle Hidden
+        $all = Get-Leaked "$name\.xnode-dns" $adapter
+        $first = Get-Leaked "> 203\.0\.113\.53\.53: [\s\S]*$name\.xnode-dns" $adapter
+        $spare = Get-Leaked "> 203\.0\.113\.54\.53: [\s\S]*$name\.xnode-dns" $adapter
+        $first, $spare, ($all - $first - $spare)
+    }
+    Open-Canvas 3 (@('node=1 dns 0 0', $dns, 'node=2 apps 306 0', 'name=Lookups', "app=$dir\asks.exe", 'node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+    Assert 'a DNS server works without a VPN' (Wait-For 30 { (Get-Status) -match 'Connected: asks asks 203.0.113.53 where sites are' })
+    $first, $spare, $other = Get-Asked .\asks.exe one
+    Assert "a program's lookups go to its own DNS server ($first there, $other elsewhere)" ($first -gt 0 -and $other -eq 0)
+    # Some networks answer for every address on port 53, also for this one. So Windows keeps the questions to it back.
+    $null = New-NetFirewallRule -DisplayName 'Test' -Direction Outbound -RemoteAddress 203.0.113.53 -Action Block
+    $null = Get-Asked .\asks.exe two $main 8
+    $first, $spare, $other = Get-Asked .\asks.exe three
+    Remove-NetFirewallRule -DisplayName 'Test'
+    Assert "and to its second address when the first doesn't answer ($spare there, $other elsewhere)" ($spare -gt 0 -and $other -eq 0)
+    $first, $spare, $other = Get-Asked .\asks-too.exe four
+    Assert "another program's lookups do not ($other elsewhere, $($first + $spare) there)" ($other -gt 0 -and $first + $spare -eq 0)
+    Watch-Leaks
+    Start-Process .\asks.exe '-s -m 2 http://203.0.113.6' -Wait -WindowStyle Hidden
+    $normal = Get-Leaked '> 203\.0\.113\.6\.80'
+    Assert "and what it sends stays on the normal connection ($normal packets)" ($normal -gt 0)
+
+    Open-Canvas 3 (@('node=1 dns 0 0', $dns, 'node=2 apps 306 0', 'name=Whole PC', 'all=1', "app=$dir\asks-too.exe") + @($out | ForEach-Object { "app=$_" }) + @('node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+    Assert 'the whole PC can have one' (Wait-For 30 { (Get-Status) -match 'Connected: the whole PC except .* asks 203.0.113.53 where sites are' })
+    $first, $spare, $other = Get-Asked .\asks.exe five
+    Assert "then every program asks it ($($first + $spare) there, $other elsewhere)" ($first + $spare -gt 0 -and $other -eq 0)
+    $first, $spare, $other = Get-Asked .\asks-too.exe six
+    Assert "except for one that is kept out ($other elsewhere, $($first + $spare) there)" ($other -gt 0 -and $first + $spare -eq 0)
+
+    # The servers in the menu are asked encrypted, so that nobody on the way answers in their place. This one blocks ads.
+    $https = & "$env:SystemRoot\System32\curl.exe" -s -m 10 -o NUL -w '%{http_code}' 'https://94.140.14.14/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE'
+    if ($https -eq '200') {
+        Open-Canvas 3 (@('node=1 dns 0 0', 'name=AdGuard', 'path=94.140.14.14,94.140.15.15', 'node=2 apps 306 0', 'name=Lookups', "app=$dir\asks.exe", 'node=3 connect 612 0', 'wire=1 2', 'wire=2 3'))
+        Assert 'a DNS server from the menu works' (Wait-For 30 { (Get-Status) -match 'Connected: asks asks AdGuard where sites are' })
+        $first, $spare, $other = Get-Asked .\asks.exe ten
+        Assert "nobody can read what it is asked ($($first + $spare + $other) open lookups)" ($first + $spare + $other -eq 0)
+        ipconfig /flushdns | Out-Null
+        $code = & .\asks.exe -s -m 10 -o NUL -w '%{http_code}' http://example.com
+        Assert "sites open with it ($code)" ($code -eq '200')
+        # The other program first: a name that both ask for within 15 seconds counts as the first one's.
+        ipconfig /flushdns | Out-Null
+        $normal = & .\asks-too.exe -s -v -m 5 http://doubleclick.net 2>&1 | Out-String
+        ipconfig /flushdns | Out-Null
+        $blocked = & .\asks.exe -s -v -m 5 http://doubleclick.net 2>&1 | Out-String
+        Assert 'it blocks ads for its program, and for no other' ($blocked -match 'Could not resolve|\b0\.0\.0\.0\b' -and $normal -match 'Trying [1-9]')
+    } else { Note 'left out: AdGuard over HTTPS, which this network does not let through' }
+
+    Open-Canvas 3 (@('node=1 profile 0 0', "path=$dir\test.ovpn", 'node=2 apps 306 0', 'name=Lookups', "app=$dir\asks.exe", 'node=3 connect 612 0', 'node=4 dns 0 200', $dns, 'wire=1 2', 'wire=4 2', 'wire=2 3'))
+    Assert 'a VPN and a DNS server go together' (Wait-For 60 { (Get-Status) -match 'Connected: asks through test, and asks 203.0.113.53 where sites are' })
+    $first, $spare, $other = Get-Asked .\asks.exe seven
+    Assert "then nobody outside hears of its lookups ($($first + $spare + $other))" ($first + $spare + $other -eq 0)
+    $first, $spare, $other = Get-Asked .\asks.exe eight (Get-NetAdapter -Name 'OpenXNode *')
+    Assert "because they go through the VPN to that server ($($first + $spare) there, $other elsewhere)" ($first + $spare -gt 0 -and $other -eq 0)
+    & $xnode /off
+    Assert 'and it all goes off' (Wait-For 40 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
+    $first, $spare, $other = Get-Asked .\asks.exe nine
+    Assert "after that it asks like every other program ($other elsewhere, $($first + $spare) there)" ($other -gt 0 -and $first + $spare -eq 0)
+
+    # Two VPNs that take turns. Each connection has a port of its own, so ports are what is counted.
+    $second = Start-Process $ovpn '--config second.conf --log second.log' -WindowStyle Hidden -PassThru
+    function Open-Pool($mode) {
+        Open-Canvas 5 (@('node=1 profile 0 0', "path=$dir\test.ovpn", 'node=2 profile 0 150', "path=$dir\second.ovpn", 'node=3 pool 306 0', 'name=Rotate VPNs', "mode=$mode", 'node=4 apps 612 0', 'name=Turns', "app=$dir\asks.exe", "app=$dir\other.exe", 'node=5 connect 918 0', 'wire=1 3', 'wire=2 3', 'wire=3 4', 'wire=4 5'))
+        Wait-For 90 { (Get-Status) -match 'Connected: asks, other through test or second' -and @(Get-NetIPAddress -IPAddress 10.77.0.2, 10.78.0.2 -AddressFamily IPv4 -ErrorAction Ignore | Where-Object AddressState -eq 'Preferred').Count -eq 2 }
+    }
+    # Connects to an address this many times. Gives how many of the connections left on the first VPN, the second, and outside.
+    function Get-Turns($address, $times) {
+        Watch-Leaks
+        1..$times | ForEach-Object { Start-Process .\asks.exe "-s -m 0.8 http://$address" -Wait -WindowStyle Hidden }
+        $null = Get-Leaked
+        $text = Get-Content watch.txt -Raw
+        foreach ($from in '10\.77\.0\.2', '10\.78\.0\.2', $main_address) { @([regex]::Matches($text, "$from\.(\d+) > $([regex]::Escape($address))\.80") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique).Count }
+    }
+    $main_address = [regex]::Escape((Get-NetIPAddress -InterfaceIndex $main.ifIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress)
+    Assert 'two VPNs run for one group' (Open-Pool turns)
+    Start-Sleep 4 # the second one may still be connecting
+    $one, $two, $outside = Get-Turns 203.0.113.6 10
+    Assert "each new connection takes the other VPN ($one and $two of 10, $outside outside)" ($one -eq 5 -and $two -eq 5 -and $outside -eq 0)
+    $first, $last, $leaked = Send-From .\other.exe
+    Assert "a program's datagrams from one port stay together ($first and $last KB, $leaked packets outside)" ([Math]::Max($first, $last) -gt 400 -and [Math]::Min($first, $last) -lt 40 -and $leaked -eq 0)
+    Assert 'now one VPN for each site' (Open-Pool steady)
+    Start-Sleep 4
+    $a = Get-Turns 203.0.113.6 6
+    $b = Get-Turns 198.51.100.6 6
+    $c = Get-Turns 203.0.113.6 4
+    Assert "each site keeps its own ($a, then $b, then $c)" ((($a[0] -eq 6 -and $b[1] -eq 6 -and $c[0] -eq 4) -or ($a[1] -eq 6 -and $b[0] -eq 6 -and $c[1] -eq 4)) -and $a[2] + $b[2] + $c[2] -eq 0)
+    Assert 'and back to taking turns' (Open-Pool turns)
+    Start-Sleep 4
+    Stop-Process -Id $second.Id -Force
+    Start-Sleep 14 # a VPN counts as lost once its server hasn't answered for 8 seconds
+    Assert 'its group stays connected' ((Get-Status) -match 'Connected: asks, other through')
+    $one, $two, $outside = Get-Turns 203.0.113.6 6
+    Assert "the other one takes all of it ($one and $two of 6, $outside outside)" ($one -eq 6 -and $two -eq 0 -and $outside -eq 0)
+    Stop-Process -Id $server.Id -Force
+    Assert 'without any of them, its programs wait' (Wait-For 60 { (Get-Status) -match 'Reconnecting: asks, other through' })
+    $one, $two, $outside = Get-Turns 203.0.113.6 4
+    Assert "and nothing gets out ($one and $two of 4, $outside outside)" ($one + $two + $outside -eq 0)
+    Stop-Process -Name OpenXNode -Force
+    $one, $two, $outside = Get-Turns 203.0.113.6 4
+    Assert "also after OpenXNode was killed ($outside outside)" ($outside -eq 0)
+    $server = Start-Process $ovpn '--config server.conf --log server3.log' -WindowStyle Hidden -PassThru
+    Start-Process "$app\OpenXNode.exe" --tray
+    Assert 'the next start goes on with the one that is there' (Wait-For 90 { (Get-Status) -match 'Connected: asks, other through' })
+    & $xnode /off
+    Assert 'and everything goes off' (Wait-For 60 { -not (Get-NetAdapter -Name 'OpenXNode *' -ErrorAction Ignore) })
     $rules = Get-Rules
     Assert "with no rules left ($rules)" ($rules -eq 0)
-    "::notice title=Programs, the whole PC, failures, two VPNs and a multi-hop through a real VPN::$passed"
+    "::notice title=Programs, the whole PC, failures, two VPNs, a multi-hop, DNS servers and VPNs that take turns::$passed"
 } finally {
     Stop-Process -Id $server.Id -Force -ErrorAction Ignore
     if ($second) { Stop-Process -Id $second.Id -Force -ErrorAction Ignore }

@@ -1,5 +1,11 @@
 namespace openxnode.win
 
+test "the canvas and the engine agree on how many apps a VPN takes, and there is room for them" {
+    assert MAX_APPS == openxnode.graph.MOST_APPS
+    assert SETS + (MAX_VPNS + 1) * SET_SIZE <= KNOWN
+    assert HELPERS + MOST_HELPERS * 16 <= DNS
+}
+
 fn same(a: str, b: str) -> bool needs { std.Unsafe, Api } {
     let x = wide(a)
     let y = wide(b)

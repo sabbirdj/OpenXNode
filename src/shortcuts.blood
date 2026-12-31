@@ -2,7 +2,8 @@
 ///
 /// xnode.exe asks and this answers, once for every question:
 ///
-///     run, exe, profile   switch on the VPN that this app is wired to. "profile": it has none, so ask the user for one
+///     run, exe, profile   switch on the VPN that this app is wired to. "profile": it has none, so ask the user for one.
+///                         With a profile that the app didn't have, this asks the user first: any program can say "run"
 ///     look, exe           "wait", "on" or "error", with a text
 ///     opened, exe         xnode.exe has started the app: its VPN stays on until the app closes
 ///     cancel, exe         it won't
@@ -12,6 +13,9 @@ namespace openxnode
 
 /// An app that a shortcut opened, or is about to.
 struct Guest { connect: u64, exe: str, opened: bool = false, seen: bool = false, last: f64 }
+
+/// An app that wants to use a profile, while the user is asked about it.
+struct Wish { exe: str, file: str, last: f64 }
 
 fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
 
@@ -31,21 +35,35 @@ fn State.serve(mut s: State) needs { Engine, Window } {
             "run" => s.run_for(exe, file, now)
             "look" => s.look_for(exe, now)
             "opened" => {
-                for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) { s.guests[i].opened = true; s.guests[i].last = now } }
+                for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) { s.guests[i].opened = true; s.guests[i].seen = false; s.guests[i].last = now } } // it may take a while to show up
                 "ok"
             }
-            "cancel" => { s.guests.retain { g => !same(g.exe, exe) }; "ok" }
+            "cancel" => { if s.wish is .Some(w) { if same(w.exe, exe) { s.wish = .None } }; s.guests.retain { g => !same(g.exe, exe) || g.opened }; "ok" } // an earlier one that is open keeps its VPN
             "status" => s.status_text()
             "off" => s.off_for(exe)
             _ => "error\nThis version of OpenXNode doesn't know that."
         }
         Engine.answer(std.num.parse_u64(part[0]) ?? 99, reply)
     }
+    if s.wish is .Some(w) { if now - w.last > 12.0 { s.wish = .None } } // whoever asked is gone
     if now - s.checked >= 1.0 { s.checked = now; s.see_off(now) }
 }
 
 fn State.run_for(mut s: State, exe: str, file: str, now: f64) -> str needs { Engine } {
-    if exe.is_empty() { return "error\nNo program was named." }
+    if exe.is_empty() || exe == "*" { return "error\nNo program was named." } // "*" is the engine's mark for the whole PC, never an app
+    if file.is_empty() || graph.goes_through(s.g, exe, file) { return s.run_now(exe, file, now) }
+    if s.wish is .Some(w) { if same(w.exe, exe) && same(w.file, file) { return "wait\nWaiting for your OK" } } // it didn't hear the first answer
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    if Engine.read(file, mut buf) == 0 { return "profile" }
+    if Engine.ask_user(wish_text(exe, file)) == 0 { return "error\nOpenXNode is asking about another app. Answer that first." }
+    s.wish = .Some(Wish { exe: exe.clone(), file: file.clone(), last: now })
+    "wait\nWaiting for your OK"
+}
+fn wish_text(exe: str, file: str) -> str {
+    let name = graph.short_name(exe)
+    "Should $name use this VPN profile?\n\nProgram: $exe\nProfile: $file\n\nAll that $name does on the internet would go to the server in that profile. If you didn't just ask for this, choose No."
+}
+fn State.run_now(mut s: State, exe: str, file: str, now: f64) -> str needs { Engine } {
     if !file.is_empty() {
         s.mark()
         graph.set_up(mut s.g, exe, file)
@@ -67,19 +85,28 @@ fn State.run_for(mut s: State, exe: str, file: str, now: f64) -> str needs { Eng
     if !s.g.nodes[c].on || engine == ERROR {
         if !s.g.nodes[c].on && !s.lent.contains(id) { s.lent.push(id) }
         s.runs.retain { r => graph.connect_of(r.id) != id } // forget failed tries
-        s.g.nodes[c].on = true
+        graph.switch_on(mut s.g, id)
         s.note = ""
-    } else if has_failed(engine) { s.try_again(id) }
-    s.guests.retain { g => !same(g.exe, exe) || g.opened }
-    if !s.is_guest(exe) { s.guests.push(Guest { connect: id, exe: exe.clone(), last: now }) }
+    } else if has_failed(engine) { s.try_again(id, 0) }
+    if s.is_guest(exe) { for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) { s.guests[i].connect = id; s.guests[i].last = now } } }
+    else { s.guests.push(Guest { connect: id, exe: exe.clone(), last: now }) }
     "wait\nStarting"
 }
 fn State.is_guest(s: State, exe: str) -> bool {
     for g in s.guests { if same(g.exe, exe) { return true } }
     false
 }
-fn State.look_for(mut s: State, exe: str, now: f64) -> str {
-    for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) && !s.guests[i].opened { s.guests[i].last = now } }
+fn State.look_for(mut s: State, exe: str, now: f64) -> str needs { Engine } {
+    if s.wish is .Some(w) {
+        if same(w.exe, exe) {
+            match Engine.told() {
+                1 => { s.wish = .Some(Wish { last: now, ..w.clone() }); return "wait\nWaiting for your OK" }
+                2 => { let file = w.file.clone(); s.wish = .None; return s.run_now(exe, file, now) }
+                _ => { s.wish = .None; return "error\nYou didn't allow this profile." }
+            }
+        }
+    }
+    for i in 0..s.guests.len() { if same(s.guests[i].exe, exe) { s.guests[i].last = now } } // also if it was open before: it is about to be again
     let apps = graph.group_for(s.g, exe)
     let .Some(c) = graph.index_of(s.g, graph.after(s.g, apps)) else { return "error\nIts VPN was removed from the canvas." }
     if !s.g.nodes[c].on { return "error\n${if s.note.is_empty() { "Its VPN was switched off." } else { s.note }}" }
@@ -93,6 +120,7 @@ fn State.look_for(mut s: State, exe: str, now: f64) -> str {
     let doing = l
     for one in graph.sessions_of(s.g, apps) { // any of the VPNs on the way can fail, and the first that isn't up is the one that is waited for
         let .Some(i) = s.live_of(one) else { continue }
+        if graph.is_pooled(s.g, one) && !has_failed(l.engine) && l.engine != ERROR { continue } // the others may still make it
         if s.live[i].engine == ERROR || has_failed(s.live[i].engine) { return "error\n${s.live[i].message}" }
         if doing.id == id && s.live[i].engine != ON { doing = s.live[i] }
     }
@@ -110,13 +138,15 @@ fn State.status_text(s: State) -> str {
     let out: str = ""
     for n in s.g.nodes {
         if n.kind != .Apps || graph.rows(n) == 0 { continue }
-        if graph.after(s.g, n.id) == 0 || !graph.way_is_ready(s.g, n.id) { continue }
+        if graph.after(s.g, n.id) == 0 || !graph.is_ready(s.g, n.id) { continue }
         let way: Vec<str> = []
         for id in graph.way(s.g, n.id) { if graph.index_of(s.g, id) is .Some(p) { way.push(graph.title(s.g.nodes[p])) } }
         let names: Vec<str> = []
         for a in n.apps { names.push(graph.short_name(a)) }
         let who = if !n.all { std.text.join(names, ", ") } else if names.is_empty() { "the whole PC" } else { "the whole PC except ${std.text.join(names, ", ")}" }
-        out.push("${state_name(s.apps_state(n.id))}: $who through ${std.text.join(way, ", then ")}\n")
+        let dns: str = if graph.dns_of(s.g, n.id).is_empty() { "" } else if graph.index_of(s.g, graph.dns_node(s.g, n.id)) is .Some(p) { graph.title(s.g.nodes[p]) } else { "" }
+        let through = if way.is_empty() { " asks $dns where sites are" } else { " through ${std.text.join(way, if graph.kind_of(s.g, graph.before(s.g, n.id)) == .Some(.Pool) { " or " } else { ", then " })}${if dns.is_empty() { "" } else { ", and asks $dns where sites are" }}" }
+        out.push("${state_name(s.apps_state(n.id))}: $who$through\n")
     }
     if out.is_empty() { "No app has a VPN yet.\n" } else { out }
 }
@@ -136,7 +166,7 @@ fn State.see_off(mut s: State, now: f64) needs { Engine } {
         if needed { left.push(id) } else { s.g.nodes[i].on = false }
     }
     s.lent = move left
-    if s.once && s.guests.is_empty() && s.lent.is_empty() && s.vpns_on() == 0 && now - s.asked > 6.0 { s.leave = 1 }
+    if s.once && s.wish is .None && s.guests.is_empty() && s.lent.is_empty() && s.vpns_on() == 0 && now - s.asked > 6.0 { s.leave = 1 }
 }
 /// How many seconds an app may be missing. Some programs close and open again as they start.
 fn patience(g: Guest) -> f64 { if !g.opened { 12.0 } else if g.seen { 4.0 } else { 40.0 } }

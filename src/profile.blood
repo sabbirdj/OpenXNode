@@ -4,8 +4,10 @@
 /// (`redirect-gateway`, `route`, ...). Only options on the lists below get through.
 namespace openxnode.profile
 
-const SAFE: str = " client dev dev-type proto proto-force remote remote-random remote-random-hostname resolv-retry nobind bind local port lport rport float persist-key persist-tun persist-remote-ip pull tls-client ca cert key pkcs12 extra-certs crl-verify tls-auth tls-crypt tls-crypt-v2 secret key-direction auth-user-pass auth-nocache auth cipher data-ciphers ncp-ciphers data-ciphers-fallback remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name x509-username-field verify-hash peer-fingerprint tls-version-min tls-version-max tls-cipher tls-ciphersuites tls-groups tls-cert-profile tls-timeout hand-window tran-window reneg-sec reneg-bytes reneg-pkts replay-window mute-replay-warnings comp-lzo compress allow-compression topology ifconfig tun-mtu tun-mtu-extra mssfix fragment link-mtu sndbuf rcvbuf ping ping-restart ping-exit ping-timer-rem keepalive inactive connect-retry connect-retry-max connect-timeout server-poll-timeout explicit-exit-notify http-proxy http-proxy-option socks-proxy push-peer-info ignore-unknown-option disable-dco "
+const SAFE: str = " client dev dev-type proto proto-force remote remote-random remote-random-hostname resolv-retry nobind bind local port lport rport float persist-key persist-tun persist-remote-ip pull tls-client ca cert key pkcs12 extra-certs crl-verify tls-auth tls-crypt tls-crypt-v2 secret key-direction auth-user-pass auth-nocache auth cipher data-ciphers ncp-ciphers data-ciphers-fallback remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name x509-username-field verify-hash peer-fingerprint tls-version-min tls-version-max tls-cipher tls-ciphersuites tls-groups tls-cert-profile tls-timeout hand-window tran-window reneg-sec reneg-bytes reneg-pkts replay-window mute-replay-warnings comp-lzo compress allow-compression topology ifconfig tun-mtu tun-mtu-extra mssfix fragment link-mtu sndbuf rcvbuf ping ping-restart ping-exit ping-timer-rem keepalive inactive connect-retry connect-retry-max connect-timeout server-poll-timeout explicit-exit-notify http-proxy http-proxy-option socks-proxy ignore-unknown-option disable-dco "
 const SAFE_BLOCKS: str = " ca cert key pkcs12 extra-certs crl-verify tls-auth tls-crypt tls-crypt-v2 secret auth-user-pass http-proxy-user-pass peer-fingerprint verify-hash "
+/// Options whose argument is a file on the PC. In a profile from the web these belong inside the file as blocks.
+const FILE_ONE: str = " ca cert key pkcs12 extra-certs crl-verify tls-auth tls-crypt tls-crypt-v2 secret "
 /// Left out on purpose and not worth mentioning: this app sets its own routes, DNS and logging.
 const EXPECTED: str = " redirect-gateway redirect-private route route-ipv6 route-metric route-delay route-method route-nopull route-noexec route-gateway dhcp-option dns block-outside-dns block-ipv6 register-dns ip-win32 win-sys windows-driver pull-filter setenv setenv-safe verb mute status status-version script-security tun-ipv6 keysize ncp-disable fast-io user group auth-retry daemon log log-append dev-node ifconfig-ipv6 ifconfig-nowarn "
 /// OpenVPN reads options in 256-byte pieces, so the end of a longer line could pass as a new option.
@@ -33,6 +35,56 @@ priv fn block_name(line: str) -> Option<str> {
         .Some(line[1..line.len() - 1].clone())
     } else { .None }
 }
+/// Strips spaces and every control byte from both ends. OpenVPN treats \v and \f as spaces too, so a line that looks
+/// like cert data to us must not look like a closing tag or a command to it.
+priv fn clip(line: str) -> str {
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && line.byte(from) <= ' ' { from += 1 }
+    while to > from && line.byte(to - 1) <= ' ' { to -= 1 }
+    line[from..to].clone()
+}
+/// The words after the option's own name.
+priv fn args_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = false
+    for w in line.replace("\t", " ").split(" ") {
+        if w.is_empty() { continue }
+        if !seen { seen = true; continue }
+        out.push(w.clone())
+    }
+    out
+}
+/// Whether an option would read a file that doesn't lie right beside the profile. Keys and sign-ins belong inside the
+/// profile as blocks, or in a file next to it. A name in quotes can have spaces, so every word is looked at.
+priv fn bad_file_option(word: str, a: Vec<str>) -> bool {
+    let from: u64 = if word == "http-proxy" || word == "socks-proxy" { 2 } else { 0 } // after the server and its port
+    if from == 0 && word != "auth-user-pass" && !listed(FILE_ONE, word) { return false }
+    for k in from..std.num.max(a.len(), from) {
+        for i in 0..a[k].len() { let c = a[k].byte(i); if c == '\\' || c == '/' || c == ':' { return true } }
+    }
+    false
+}
+/// A short cipher name such as AES-256-CBC, and nothing that could run on as a second option.
+priv fn is_cipher_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false } }
+    true
+}
+/// A clean netmask (a run of 1s then 0s) with fewer than 8 one-bits, such as 128.0.0.0. A wide one on the VPN adapter
+/// would make a large range on-link there, pulling other apps' traffic into the VPN. A peer address is not a mask.
+priv fn wide_mask(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    let v: u32 = 0
+    for p in parts { let n = std.num.parse_u64(p) ?? 999; if n > 255 { return false }; v = (v << 8) | n.to_u32() }
+    let inv = v ^ 0xFFFFFFFF
+    if (inv & std.u32.wrapping_add(inv, 1)) != 0 { return false } // not a run of 1s then 0s: it is a peer address, not a mask
+    let bits: u32 = 0
+    let x = v
+    while x != 0 { bits += x & 1; x = x >> 1 }
+    bits < 8
+}
 
 pub fn clean(text: str) -> Cleaned {
     let out = Cleaned {}
@@ -42,12 +94,16 @@ pub fn clean(text: str) -> Cleaned {
     let cipher: str = ""
     let has_ciphers = false
     for raw in text.replace("\r", "").split("\n") {
-        let line = raw.trim()
+        let line = clip(raw)
         if !skip_to.is_empty() {
             if line.starts_with(skip_to) { skip_to = "" }
             continue
         }
         if !copy_to.is_empty() {
+            if line.len() > MAX_LINE {
+                if out.problem.is_empty() { out.problem = "This profile has an over-long line inside a section, which OpenVPN could read as a command." }
+                continue
+            }
             out.config.push("$line\n")
             if line.starts_with(copy_to) { copy_to = "" }
             continue
@@ -73,18 +129,30 @@ pub fn clean(text: str) -> Cleaned {
             continue
         }
         if word == "remote" { servers += 1 }
-        if word == "cipher" { cipher = line.replace("--", "").replace("cipher", "").trim().clone() }
+        if word == "cipher" { let c = clip(line.replace("--", "").replace("cipher", "")); if is_cipher_name(c) { cipher = c } }
         if word == "data-ciphers" || word == "ncp-ciphers" { has_ciphers = true }
         if (word == "dev" || word == "dev-type") && line.contains("tap") {
             out.problem = "This profile uses a TAP (bridged) connection, which this app does not support."
+        }
+        if word == "ifconfig" {
+            let ai = args_of(line)
+            if ai.len() >= 2 && wide_mask(ai[1]) {
+                if out.problem.is_empty() { out.problem = "This profile sets an unusually wide VPN netmask, which could pull other apps' traffic into the VPN." }
+                continue
+            }
+        }
+        if bad_file_option(word, args_of(line)) {
+            if out.problem.is_empty() { out.problem = "This profile wants a file from another folder (\"$word\"). Put that file next to the profile, and only its name in the profile." }
+            continue
         }
         out.config.push("$line\n")
     }
     // Current OpenVPN no longer offers a profile's older `cipher` unless it is also listed here.
     if !cipher.is_empty() && !has_ciphers {
-        out.config.push("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:$cipher\n")
+        let add = "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:$cipher"
+        if add.len() <= MAX_LINE { out.config.push("$add\n") }
     }
-    if !skip_to.is_empty() || !copy_to.is_empty() { out.problem = "This profile is cut off: a section is missing its end." }
+    if (!skip_to.is_empty() || !copy_to.is_empty()) && out.problem.is_empty() { out.problem = "This profile is cut off: a section is missing its end." }
     if servers == 0 && out.problem.is_empty() { out.problem = "This doesn't look like an OpenVPN profile. It has no server address." }
     out
 }

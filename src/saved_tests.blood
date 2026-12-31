@@ -1,0 +1,73 @@
+namespace openxnode.saved
+
+fn bytes(s: str) -> Vec<u8> { let out: Vec<u8> = []; for i in 0..s.len() { out.push(s.byte(i)) }; out }
+fn sample() -> Canvas { Canvas { text: "graph=1\nnode=1 profile 0 0\npath=C:\\a.ovpn\n", files: [File { node: 1, name: "To kyo.ovpn", data: bytes("client\n\nkey \x01\n") }, File { node: 7, name: "b.ovpn", data: [] }] } }
+fn pretend_random(from: u8, n: u64) -> Vec<u8> { let out: Vec<u8> = []; for i in 0..n { out.push(from + i.to_u8()) }; out }
+
+test "a canvas and its profiles come out of a file as they went in" {
+    let p = pack(sample())
+    let .Some(c) = unpack(p.view_of()) else { assert false; return }
+    assert c.text == sample().text && c.files.len() == 2 && c.files[0].node == 1 && c.files[0].name == "To kyo.ovpn" && c.files[0].data == sample().files[0].data
+    assert c.files[1].node == 7 && c.files[1].data.is_empty()
+    // Anything else is refused, wherever it ends.
+    for n in 0..p.len() { let _ = unpack(p.view_of()[0..n]) }
+    for bad in ["", "xnode canvas 2\n", "xnode canvas 1\n", "xnode canvas 1\ncanvas 99\nabc\n", "xnode canvas 1\ncanvas\nabc\n", "xnode canvas 1\ncanvas 18446744073709551615\na\n", "xnode canvas 1\nmore 1\na\n", "xnode canvas 1\nfile 1 2\n"] { assert unpack(bytes(bad).view_of()) is .None }
+}
+
+test "a file opens in any OpenXNode, and shows nothing from outside" {
+    provide { openxnode.Engine } {
+        let plain = pack(sample())
+        let .Some(f) = lock(plain.view_of(), pretend_random(1, 28).view_of()) else { assert false; return }
+        assert is_ours(f.view_of()) && !has_password(f.view_of()) && f.len() == HEAD + plain.len() + PROOF
+        let shown = std.text.from_utf8_lossy(f.view_of())
+        assert !shown.contains("graph") && !shown.contains("kyo") && !shown.contains("client")
+        assert unlock(f.view_of(), "") is .Plain(p) && p == plain
+        // The same canvas gives another file each time.
+        let .Some(g) = lock(plain.view_of(), pretend_random(90, 28).view_of()) else { assert false; return }
+        assert g != f && unlock(g.view_of(), "") is .Plain(q) && q == plain
+        assert lock(plain.view_of(), pretend_random(1, 27).view_of()) is .None && lock(plain.view_of()[0..0], pretend_random(1, 28).view_of()) is .None
+    }
+}
+
+test "a file that was changed doesn't open" {
+    provide { openxnode.Engine } {
+        let .Some(f) = lock(bytes("hello").view_of(), pretend_random(5, 28).view_of()) else { assert false; return }
+        for at in [7u64, 8, 15, 16, 40, HEAD, f.len() - 1] { let g = f.clone(); g[at] = g[at] ^ 1; assert unlock(g.view_of(), "") is .Closed }
+        for n in [0u8, 3, 255] { let newer = f.clone(); newer[6] = n; assert unlock(newer.view_of(), "") is .Newer }
+        for n in 0..f.len() { assert !(unlock(f.view_of()[0..n], "") is .Plain(_)) }
+        assert !is_ours(bytes("XNODE").view_of()) && unlock(bytes("client\nremote a 1\n").view_of(), "x") is .NotOurs
+    }
+}
+
+test "a file from before, with a password, still opens with it and with no other" {
+    // Made with Python's cryptography package, which uses OpenSSL, by the rules of version 1.
+    let made = "584e4f44451a010000000100030000000102030405060708090a0b0c0d0e0f100102030405060708090a0b0c599090b1850e718d708078c49ab1076da67d158ef0cd2f519eeae0671d9ae33a1349ea057aef01a138ad1d99c0ab05bfcf"
+    let f = try { std.enc.hex_decode_vec(made)? } catch { _ => [] }
+    provide { openxnode.Engine } {
+        assert has_password(f.view_of()) && unlock(f.view_of(), "correct horse") is .Plain(p) && p == bytes("xnode canvas 1\ncanvas 8\ngraph=1\n\n")
+        assert unlock(f.view_of(), "correct Horse") is .Closed && unlock(f.view_of(), "") is .Closed
+        // One that would take gigabytes or hours to try is no file of ours.
+        let huge = f.clone()
+        huge[11] = 0x40
+        let slow = f.clone()
+        slow[13] = 0xFF
+        assert unlock(huge.view_of(), "correct horse") is .NotOurs && unlock(slow.view_of(), "correct horse") is .NotOurs
+        // Nor does calling it a new one open it.
+        let other = f.clone()
+        other[6] = 2
+        assert unlock(other.view_of(), "correct horse") is .Closed
+    }
+}
+
+test "a file that another program made by the same rules opens" {
+    let made = "584e4f44451a020000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c0e2e1efb8a97a9ddd00861acb604a8451f31d6f4c4e7c4064b768b0a123e14238f71153cd6488d9f869727beb8ddbf7b03"
+    let f = try { std.enc.hex_decode_vec(made)? } catch { _ => [] }
+    provide { openxnode.Engine } {
+        assert unlock(f.view_of(), "") is .Plain(p) && p == bytes("xnode canvas 1\ncanvas 8\ngraph=1\n\n")
+        assert lock(bytes("xnode canvas 1\ncanvas 8\ngraph=1\n\n").view_of(), pretend_random(1, 28).view_of()) == .Some(f)
+    }
+}
+
+test "a file from elsewhere can't lead to another PC" {
+    assert is_near("C:\\VPN\\a.ovpn") && !is_near("\\\\server\\share\\a.ovpn") && !is_near("//server/a") && !is_near("a.ovpn") && !is_near("") && !is_near("C:\\a\\..\\b") && !is_near("\\\\?\\C:\\a")
+}

@@ -1,0 +1,160 @@
+namespace openxnode
+
+fn some_bytes(s: str) -> Vec<u8> { let out: Vec<u8> = []; for i in 0..s.len() { out.push(s.byte(i)) }; out }
+
+test "a canvas from a file brings its profiles along, and nothing that leads to another PC" {
+    provide { Engine } {
+        let s = State { g: graph.Graph {} }
+        let text = "graph=1\nnode=1 profile 0 0\npath=\\\\evil\\share\\a.ovpn\nnode=2 profile 0 150\npath=C:\\no such folder\\b.ovpn\nnode=3 profile 0 300\npath=\\\\evil\\c.ovpn\nnode=4 apps 306 0\nname=Apps\napp=\\\\evil\\share\\x.exe\napp=C:\\Apps\\y.exe\nnode=5 connect 612 0\nauto=1\nnode=6 dns 0 450\npath=nonsense\nwire=1 4\nwire=4 5\nwire=6 4\n"
+        let files: Vec<saved.File> = [saved.File { node: 1, name: "..\\..\\a?.ovpn", data: some_bytes("client\nremote one 1\n") }, saved.File { node: 2, name: "b.ovpn", data: some_bytes("client\nremote two 1\n") }]
+        let said = s.take_canvas(saved.Canvas { text: text.clone(), files: files.clone() }, "x.xnode")
+        assert said.starts_with("Opened x.xnode, but 1 of its VPN profiles")
+        // Those that were inside are in the library now, under names that Windows takes.
+        let buf = Vec.filled<u8>(1000, 0)
+        for i in 0..2u64 {
+            assert s.g.nodes[i].path.contains("\\OpenXNode-tests\\library\\From files\\") && !s.g.nodes[i].path.contains("..") && !s.g.nodes[i].path.contains("?")
+            let n = Engine.read(s.g.nodes[i].path, mut buf)
+            assert n > 10
+        }
+        assert s.g.nodes[2].path.is_empty() && s.g.nodes[3].apps == ["C:\\Apps\\y.exe"] && s.g.nodes[5].path.is_empty()
+        for n in s.g.nodes { assert !n.on && !n.auto } // a file from someone else connects nothing, not even at the next start
+        s.opts.file = "C:\\mine.xnode"
+        let _ = s.take_canvas(saved.Canvas { text: text.clone(), files: files.clone() }, "C:\\mine.xnode")
+        assert s.g.nodes[4].auto && !s.g.nodes[4].on // the user's own one keeps its marks
+        assert s.g.wires.len() == 3
+        // The same file again uses the same copies, and another profile with that name gets a name of its own.
+        let first = s.g.nodes[1].path.clone()
+        let _ = s.take_canvas(saved.Canvas { text: text.clone(), files: files.clone() }, "x.xnode")
+        assert s.g.nodes[1].path == first
+        files[1].data = some_bytes("client\nremote three 1\n")
+        let _ = s.take_canvas(saved.Canvas { text: text.clone(), files: files.clone() }, "x.xnode")
+        assert s.g.nodes[1].path != first && s.g.nodes[1].path.ends_with(".ovpn")
+        // Undo brings the canvas from before back.
+        s.undo_last()
+        assert s.g.nodes[1].path == first
+    }
+}
+
+test "what is saved in a file can be opened again" {
+    provide { Engine } {
+        let s = State { g: graph.Graph {} }
+        let a = graph.add_row(mut s.g, 0.0, 0.0)
+        assert a == 2
+        let at = "C:\\Windows\\Temp" // there is no profile, only that none is there gets said
+        s.g.nodes[0].path = "$at\\no such.ovpn"
+        let shelf = Vec.filled<u8>(1000, 0)
+        let n = Engine.shelf(mut shelf)
+        let path = "${text_of(shelf, n)}\\..\\test.xnode"
+        s.save_file(path)
+        assert s.note.contains("with 0 VPN profiles inside. 1 of its profile files are gone")
+        let data = read_whole(path)
+        assert saved.is_ours(data.view_of())
+        let .Plain(p) = saved.unlock(data.view_of(), "") else { assert false; return }
+        // The file is remembered.
+        assert options.read(options.write(s.opts)).file == path && options.read("on=\nguard=0\n").file.is_empty()
+        let .Some(c) = saved.unpack(p.view_of()) else { assert false; return }
+        assert c.text == graph.write(s.g) && c.files.is_empty()
+    }
+}
+
+test "the bar stays free, and its buttons are where they are drawn" {
+    let s = State { g: graph.Graph {} }
+    s.w = 980.0
+    s.h = 620.0
+    let y = s.h - 20.0
+    for it in [(s.w - 452.0, Act.Library), (s.w - 372.0, .Files), (s.w - 302.0, .Add), (s.w - 230.0, .FoldAll), (s.w - 160.0, .Tidy), (s.w - 90.0, .Fit), (s.w - 30.0, .Settings)] { assert s.act_at(it.0, y) == .Some(it.1) }
+    s.add_menu(s.w - 266.0, s.h - BAR_H - 8.0)
+    if s.menu is .Some(m) { assert m.y + m.height() <= s.h - BAR_H } else { assert false }
+    s.right_click(40.0, s.h - BAR_H - 2.0)
+    if s.menu is .Some(m) { assert m.y + m.height() <= s.h - BAR_H } else { assert false }
+    s.menu = .None
+    s.vault = .Some(Vault { path: "C:\\a.xnode" })
+    assert s.covered() && s.act_at(s.w - 230.0, y) is .None
+}
+
+test "an earlier canvas is named by its day and time" {
+    assert earlier_label("20261231-001530") == "31 Dec, 00:15" && earlier_label("20260102-235900") == "2 Jan, 23:59" && earlier_label("old") == "Before OpenXNode"
+    assert earlier_label("ab\u{e9}\u{e9}\u{e9}-0\u{e9}\u{e9}x") == "ab\u{e9}\u{e9}\u{e9}-0\u{e9}\u{e9}x" // 15 bytes, and not a time
+    let g = graph.Graph {}
+    let _ = graph.add_row(mut g, 0.0, 0.0)
+    assert canvas_about(g) == "1 VPN, 0 apps" && file_of("C:\\a\\b.xnode") == "b.xnode" && file_of("b") == "b"
+}
+
+test "copied nodes come with their wires, also into another canvas" {
+    provide { Engine } {
+        let s = State { g: graph.Graph {} }
+        let a = graph.add_row(mut s.g, 100.0, 100.0)
+        s.g.nodes[1].apps = ["C:\\x.exe"]
+        s.g.nodes[2].on = true
+        s.copy_chosen()
+        assert s.clip.is_empty() && s.note == "Select the nodes to copy first."
+        s.paste()
+        assert s.g.nodes.len() == 3 && s.note.starts_with("Nothing is copied")
+        s.chosen = [1, a, 3]
+        s.copy_chosen()
+        assert s.note.starts_with("Copied 3 nodes")
+        s.w = 980.0
+        s.h = 620.0
+        s.last_x = 400.0
+        s.last_y = 300.0
+        s.paste()
+        assert s.g.nodes.len() == 6 && s.g.wires.len() == 4 && s.chosen == [4, 5, 6] && s.g.nodes[4].apps == ["C:\\x.exe"] && !s.g.nodes[5].on
+        let p = s.world(400.0, 300.0)
+        assert std.f32.abs(s.g.nodes[3].x - p.0) < 1.0 && std.f32.abs(s.g.nodes[3].y - p.1) < 1.0 && s.g.nodes[4].x - s.g.nodes[3].x == graph.STEP_X
+        assert s.g.nodes[4].name == "${s.g.nodes[1].name} copy"
+        // Once more at the same place: not right on top of the others.
+        s.paste()
+        assert s.g.nodes[6].x == s.g.nodes[3].x + 30.0
+        s.undo_last()
+        assert s.g.nodes.len() == 6
+        // The copied nodes are still there after another canvas was opened.
+        s.g = graph.Graph {}
+        s.paste()
+        assert s.g.nodes.len() == 3 && s.g.wires.len() == 2 && s.g.nodes[1].name == "Apps 1"
+    }
+}
+
+test "a file opens and saves by itself, and one from before asks for its password first" {
+    provide { Engine, Window } {
+        let s = State { g: graph.Graph {} }
+        let _ = graph.add_row(mut s.g, 0.0, 0.0)
+        let shelf = Vec.filled<u8>(1000, 0)
+        let n = Engine.shelf(mut shelf)
+        let path = "${text_of(shelf, n)}\\..\\panel.xnode"
+        s.save_file(path)
+        assert s.note == "Saved panel.xnode with 0 VPN profiles inside. Ctrl+S saves there from now on." && s.opts.file == path
+        s.save_now()
+        assert s.note == "Saved panel.xnode with 0 VPN profiles inside."
+        s.g = graph.Graph {}
+        s.open_canvas(path)
+        assert s.vault is .None && s.note.starts_with("Opened panel.xnode") && s.g.nodes.len() == 3
+        // One with a password, which holds an empty canvas.
+        let made = "584e4f44451a010000000100030000000102030405060708090a0b0c0d0e0f100102030405060708090a0b0c599090b1850e718d708078c49ab1076da67d158ef0cd2f519eeae0671d9ae33a1349ea057aef01a138ad1d99c0ab05bfcf"
+        let old = try { std.enc.hex_decode_vec(made)? } catch { _ => [] }
+        assert Engine.write(path, old.view_of()) == 1
+        s.open_canvas(path)
+        assert s.vault is .Some(v) && v.typing && v.problem.is_empty() && s.g.nodes.len() == 3
+        s.vault_typed("", 1)
+        assert s.vault is .Some(v) && v.problem.is_empty()
+        s.vault_typed("a wrong password", 1)
+        assert s.vault is .Some(v) && v.problem.starts_with("That password doesn't open it") && v.typed.is_empty() && v.typing
+        s.vault_typed("", 0) // Esc
+        assert s.vault is .None && s.g.nodes.len() == 3
+        s.open_canvas(path)
+        s.vault_typed("half of it", 2)
+        s.open_canvas(path) // the same again, or another one: nothing is left of what was typed
+        assert s.vault is .Some(v) && v.typed.is_empty() && v.typing
+        s.vault_typed("correct horse", 2) // a click elsewhere, and then on the button
+        assert s.vault is .Some(v) && v.typed == "correct horse" && !v.typing
+        s.vault_go()
+        assert s.vault is .None && s.note.starts_with("Opened panel.xnode") && s.g.nodes.is_empty()
+        // Saving it takes the password off, and says so.
+        s.save_now()
+        assert s.note == "Saved panel.xnode with 0 VPN profiles inside. It has no password any more."
+        assert !saved.has_password(read_whole(path).view_of()) && saved.is_ours(read_whole(path).view_of())
+        // What is no canvas stays as it is.
+        assert Engine.write(path, some_bytes("something else").view_of()) == 1
+        s.open_canvas(path)
+        assert s.vault is .None && s.note.contains("is no canvas of OpenXNode") && read_whole(path) == some_bytes("something else")
+    }
+}

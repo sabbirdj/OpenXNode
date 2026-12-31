@@ -1,0 +1,255 @@
+/// Saving the canvas as a file and opening one again, and going back to an earlier canvas. saved.blood has the format.
+namespace openxnode
+
+/// The menu of the File button.
+fn State.file_menu(mut s: State, sx: f32, sy: f32) needs { Engine } {
+    let items: Vec<Item> = [
+        Item { label: if s.opts.file.is_empty() { "Canvas" } else { file_of(s.opts.file) }, pick: .Caption }
+        Item { label: "Save", hint: "Ctrl+S", pick: .SaveNow }, Item { label: "Save as...", hint: ".xnode", pick: .SaveCanvas }, Item { label: "Open...", hint: ".xnode", pick: .OpenCanvas }
+    ]
+    let shown: Vec<str> = [graph.write(s.g)]
+    let any = false
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Engine.earlier(mut buf)
+    for name in text_of(buf, n).split("\n") {
+        if name.is_empty() || items.len() >= 10 { continue }
+        let g = graph.read(s.earlier_text(name))
+        let text = graph.write(g)
+        if g.nodes.is_empty() || shown.contains(text) { continue } // the same as now, or as one that is in the list
+        shown.push(text)
+        if !any { items.push(Item { label: "Earlier canvases", pick: .Caption }); any = true }
+        items.push(Item { label: earlier_label(name), hint: canvas_about(g), pick: .Earlier(name.clone()) })
+    }
+    s.open_menu(sx, sy, 0, move items)
+}
+fn State.earlier_text(s: State, name: str) -> str needs { Engine } {
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    let n = Engine.earlier_read(name, mut buf)
+    text_of(buf, n)
+}
+/// "20261231-001530" -> "31 Dec, 00:15".
+fn earlier_label(name: str) -> str {
+    if name.len() != 15 { return "Before OpenXNode" }
+    for i in 0..15u64 { if name.byte(i) >= 128 { return name.clone() } }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = std.num.parse_u64(name[4..6]) ?? 0
+    if month == 0 || month > 12 { return name.clone() }
+    "${std.num.parse_u64(name[6..8]) ?? 0} ${months[month - 1]}, ${name[9..11]}:${name[11..13]}"
+}
+/// "3 VPNs, 4 apps"
+fn canvas_about(g: graph.Graph) -> str {
+    let vpns: u64 = 0
+    let apps: u64 = 0
+    for n in g.nodes { if n.kind == .Profile { vpns += 1 }; apps += n.apps.len() }
+    "$vpns ${if vpns == 1 { "VPN" } else { "VPNs" }}, $apps ${if apps == 1 { "app" } else { "apps" }}"
+}
+/// Puts another canvas in the place of this one, of which a copy is kept.
+fn State.replace(mut s: State, move g: graph.Graph) needs { Engine } {
+    Engine.keep(graph.write(s.g))
+    s.mark()
+    s.g = move g
+    s.frames = []
+    s.pick(0)
+    s.lent = []
+    s.fitting = true
+    s.changed()
+}
+fn State.go_back(mut s: State, name: str) needs { Engine } {
+    let text = s.earlier_text(name)
+    if text.is_empty() { s.note = "That canvas is gone."; return }
+    s.replace(graph.read(text))
+    s.note = "This is your canvas from ${earlier_label(name)}. Ctrl+Z brings the other one back."
+}
+
+/// Remembers which file the canvas belongs to.
+fn State.use_file(mut s: State, path: str) needs { Engine } {
+    if s.opts.file != path { s.opts.file = path.clone(); Engine.save_options(options.write(s.opts)) }
+}
+/// Ctrl+S: into the same file as before. Without one, or if something else is in its place now, it asks where.
+fn State.save_now(mut s: State) needs { Engine } {
+    let path = s.opts.file.clone()
+    if path.is_empty() { Engine.pick(KIND_SAVE); return }
+    if !saved.is_ours(read_whole(path).view_of()) { s.note = "${file_of(path)} is not there any more. Choose where to save."; Engine.pick(KIND_SAVE); return }
+    s.save_file(path)
+}
+fn read_whole(path: str) -> Vec<u8> needs { Engine } {
+    let buf = Vec.filled<u8>(saved.MOST, 0)
+    let n = Engine.read(path, mut buf)
+    buf.truncate(n)
+    buf
+}
+
+// ---- copying nodes ----
+
+fn State.copy_chosen(mut s: State) {
+    if s.chosen.is_empty() { s.note = "Select the nodes to copy first."; return }
+    let some = graph.part(s.g, s.chosen)
+    let n = some.nodes.len()
+    s.clip = graph.write(some)
+    s.note = "Copied ${if n == 1 { "1 node" } else { "$n nodes" }}. Ctrl+V puts ${if n == 1 { "it" } else { "them" }} where the mouse is."
+}
+/// Puts the copied nodes where the mouse is, or beside where they came from if it isn't over the canvas.
+fn State.paste(mut s: State) needs { Engine } {
+    if s.clip.is_empty() { s.note = "Nothing is copied yet. Select nodes and press Ctrl+C."; return }
+    let some = graph.read(s.clip)
+    if some.nodes.is_empty() { return }
+    let x = some.nodes[0].x
+    let y = some.nodes[0].y
+    for n in some.nodes { x = std.f32.min(x, n.x); y = std.f32.min(y, n.y) }
+    let to = (x + 30.0, y + 30.0)
+    if s.last_x > 0.0 && s.last_y > 0.0 && s.last_x < s.w && s.last_y < s.h - BAR_H && !s.over_shelf(s.last_x, s.last_y) { let p = s.world(s.last_x, s.last_y); to = (std.f32.round(p.0), std.f32.round(p.1)) }
+    let free = false
+    while !free { // not right on top of others
+        free = true
+        for n in s.g.nodes { if std.f32.abs(n.x - to.0) < 12.0 && std.f32.abs(n.y - to.1) < 12.0 { free = false } }
+        if !free { to = (to.0 + 30.0, to.1 + 30.0) }
+    }
+    s.mark()
+    let known = s.g.nodes.len()
+    s.chosen = graph.put(mut s.g, some, to.0 - x, to.1 - y)
+    graph.enter_new(mut s.g, known, to.0, to.1)
+    s.selected = s.chosen[s.chosen.len() - 1]
+    s.note = ""
+    s.changed()
+}
+
+// ---- opening one ----
+
+fn State.open_canvas(mut s: State, path: str) needs { Engine, Window } {
+    s.close_vault() // of a file before this one
+    let v = Vault { path: path.clone(), data: read_whole(path) }
+    if v.data.is_empty() { s.note = "Can't read ${file_of(path)}."; return }
+    s.close_menu()
+    s.close_settings()
+    s.menu = .None
+    s.note = ""
+    if !saved.has_password(v.data.view_of()) { let _ = s.unlock(v); return }
+    s.vault = .Some(move v)
+    s.type_password()
+}
+/// Opens it and takes its canvas. False if the password is wrong.
+fn State.unlock(mut s: State, v: Vault) -> bool needs { Engine } {
+    let name = file_of(v.path)
+    match saved.unlock(v.data.view_of(), v.typed) {
+        .Plain(plain) => {
+            if saved.unpack(plain.view_of()) is .Some(c) { s.note = s.take_canvas(c, v.path); s.use_file(v.path) } else { s.note = "$name is damaged." }
+            openxnode.win.blank(move plain)
+        }
+        .Closed => { if saved.has_password(v.data.view_of()) { return false }; s.note = "$name is damaged." }
+        .Newer => { s.note = "A newer OpenXNode made $name. Update this one first." }
+        .NotOurs => { s.note = "$name is no canvas of OpenXNode, or it is damaged." }
+    }
+    true
+}
+
+// ---- the password that files from before 3.1.2 have ----
+
+/// Puts the text field where the panel shows it.
+fn State.type_password(mut s: State) needs { Window } {
+    let .Some(v) = std.mem.take(mut s.vault) else { return }
+    std.text.zeroize(mut v.typed)
+    v.typing = true
+    s.vault = .Some(move v)
+    let at = s.vault_at()
+    Window.view(0.0, 0.0, 1.0)
+    Window.edit(at.0 + 32.0, at.1 + 113.0, VAULT_W - 64.0, 20.0, "", 14.0, 128 | SECRET)
+}
+/// The password doesn't stay in memory. That is why nothing here ever copies the panel.
+fn State.close_vault(mut s: State) {
+    if std.mem.take(mut s.vault) is .Some(v) { std.text.zeroize(mut v.typed) }
+    s.hover = .None
+}
+/// The field is closed. `how`: 0 with Esc, 1 with Enter, 2 by a click elsewhere, maybe on a button.
+fn State.vault_typed(mut s: State, text: str, how: i32) needs { Engine, Window } {
+    if how == 0 { s.close_vault(); return }
+    let .Some(v) = std.mem.take(mut s.vault) else { return }
+    v.typing = false
+    std.text.zeroize(mut v.typed)
+    v.typed = text.clone()
+    s.vault = .Some(move v)
+    if how == 1 { s.vault_go() }
+}
+fn State.vault_go(mut s: State) needs { Engine, Window } {
+    let .Some(v) = std.mem.take(mut s.vault) else { return }
+    let over = if v.typed.is_empty() { v.problem = ""; false } else { s.unlock(v) }
+    if !over && !v.typed.is_empty() { v.problem = "That password doesn't open it. If you are sure of it, the file is damaged." }
+    s.vault = .Some(move v)
+    if over { s.close_vault() } else { s.type_password() }
+}
+
+// ---- writing and reading ----
+
+/// Saves into a file, which Ctrl+S then goes on with. What to tell the user is in `note`.
+fn State.save_file(mut s: State, path: str) needs { Engine } {
+    let had = saved.has_password(read_whole(path).view_of())
+    let said = s.save_to(path)
+    s.note = said.clone()
+    if !said.starts_with("Saved") { return }
+    if had { s.note = "$said It has no password any more." } else if s.opts.file != path { s.note = "$said Ctrl+S saves there from now on." }
+    s.use_file(path)
+}
+fn State.save_to(s: State, path: str) -> str needs { Engine } {
+    let c = saved.Canvas { text: graph.write(s.g) }
+    let missing: u64 = 0
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    for n in s.g.nodes {
+        if n.kind != .Profile || n.path.is_empty() { continue }
+        let len = Engine.read(n.path, mut buf)
+        if len == 0 { missing += 1; continue }
+        let data: Vec<u8> = []
+        data.push_bytes(buf.view_of()[0..len])
+        c.files.push(saved.File { node: n.id, name: file_of(n.path), data })
+    }
+    let inside = c.files.len()
+    let chance = Vec.filled<u8>(28, 0)
+    if Engine.random(mut chance) == 0 { return "Windows gave no random numbers, so nothing was saved." }
+    let plain = saved.pack(c)
+    let locked = saved.lock(plain.view_of(), chance.view_of())
+    openxnode.win.blank(move plain)
+    let .Some(data) = locked else { return "The canvas couldn't be encrypted, so nothing was saved." }
+    if data.len() > saved.MOST { return "These profiles are too large for one file." }
+    if Engine.write(path, data.view_of()) == 0 { return "${file_of(path)} couldn't be written there. Choose another place with File, Save as." }
+    let left: str = if missing == 0 { "" } else { " $missing of its profile files are gone and not inside." }
+    "Saved ${file_of(path)} with $inside VPN ${if inside == 1 { "profile" } else { "profiles" }} inside.$left"
+}
+/// Puts a canvas from a file in place of this one. It may come from someone else, so nothing in it can lead to another PC, and
+/// it never switches anything on, not even at the next start.
+fn State.take_canvas(mut s: State, c: saved.Canvas, path: str) -> str needs { Engine } {
+    let name = file_of(path)
+    let g = graph.read(c.text)
+    let missing: u64 = 0
+    let buf = Vec.filled<u8>(1_048_576, 0)
+    let n = Engine.shelf(mut buf)
+    let shelf = text_of(buf, n)
+    let own = path == s.opts.file // the user's own file, and not one that someone gave them
+    for i in 0..g.nodes.len() {
+        g.nodes[i].on = false
+        if !own { g.nodes[i].auto = false }
+        g.nodes[i].apps.retain { a => saved.is_near(a) }
+        if g.nodes[i].kind == .Dns { g.nodes[i].path = graph.read_servers(g.nodes[i].path) ?? "" }
+        if g.nodes[i].kind != .Profile { continue }
+        let path = g.nodes[i].path.clone()
+        let near = saved.is_near(path)
+        let data: Option<Vec<u8>> = .None
+        let file: str = ""
+        for f in c.files { if f.node == g.nodes[i].id { data = .Some(f.data.clone()); file = f.name.clone() } }
+        let .Some(d) = data else { // it wasn't inside
+            if !near { g.nodes[i].path = "" }
+            if !path.is_empty() { missing += if near { if Engine.read(path, mut buf) == 0 { 1 } else { 0 } } else { 1 } }
+            continue
+        }
+        if near { let len = Engine.read(path, mut buf); if len == d.len() && buf.view_of()[0..len] == d.view_of() { continue } } // this PC has the same one
+        g.nodes[i].path = ""
+        let safe = library.safe_file(file_of(file))
+        for turn in 1..100u64 { // never over another profile with that name
+            let rel = "From files\\${if turn == 1 { safe } else { "${safe[0..safe.len() - 5]} $turn.ovpn" }}"
+            let len = Engine.read("$shelf\\$rel", mut buf)
+            if len > 0 && !(len == d.len() && buf.view_of()[0..len] == d.view_of()) { continue }
+            if len > 0 || Engine.shelf_save(rel, d.view_of()) != 0 { g.nodes[i].path = "$shelf\\$rel" }
+            break
+        }
+        if g.nodes[i].path.is_empty() { missing += 1 }
+    }
+    s.replace(move g)
+    if missing == 0 { "Opened $name. Ctrl+Z brings the old canvas back." } else { "Opened $name, but $missing of its VPN profiles are not on this PC. Choose their files again." }
+}

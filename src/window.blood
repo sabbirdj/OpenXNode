@@ -181,11 +181,13 @@ const W_SIGN_OUT: u64 = WINDOW + 0x150 // what to call as the user signs out of 
 const W_FIELD_BRUSH: u64 = WINDOW + 0x158 // behind the text of a field, which is darker than a node's name
 const W_IN_FIELD: u64 = WINDOW + 0x160
 const W_EDITED: u64 = WINDOW + 0x200
+const W_SECRET: u64 = WINDOW + 0x7F8 // that is a password
 const W_TRAY: u64 = WINDOW + 0x800  // Windows' own description of the icon
 const QUEUE: u64 = WINDOW + 0x1000  // 256 of 24 bytes
 const CARDS: u64 = WINDOW + 0x3000  // 160 of 48: id, what is on it, bitmap, width, height, last used
 const FONTS: u64 = WINDOW + 0x5000  // 48 of 32: size, weight, font, last used
-const ICONS: u64 = WINDOW + 0x6000  // 128 of 24: path, size, icon
+const ICONS: u64 = WINDOW + 0x8000  // 512 of 24: path, size, icon
+const ICON_COUNT: u64 = 512 // each size that comes up while the canvas zooms is one of its own
 const PICK_ROOM: u64 = WINDOW + 0x7000 // points of a wire
 const CARD_COUNT: u64 = 160
 
@@ -248,6 +250,9 @@ fn tray_menu(w: u64, x: i32, y: i32) needs { std.Unsafe, Api, Run, Ui, Desk } {
 
 // ---- editing a text in place ----
 
+/// Added to the most letters of a field for a password, which shows dots.
+const SECRET: u32 = 0x10000
+
 fn make_font(size: i32, weight: i32) -> u64 needs { std.Unsafe, Api, Gdi } {
     // Semibold is its own family; asking Segoe UI for 600 gives full bold.
     let half = weight == 600
@@ -255,12 +260,14 @@ fn make_font(size: i32, weight: i32) -> u64 needs { std.Unsafe, Api, Gdi } {
 }
 fn note_text(e: u64) needs { std.Unsafe, Api, Ui } {
     let m = alloc(2048)
-    let _ = Ui.window_text(e, m, 1000)
-    let text = text_at(m)
-    free(m)
+    let n = Ui.window_text(e, m, 1000)
     Api.lock(W_LOCK)
-    put_text(W_EDITED, 1000, text)
+    if r32(W_SECRET) != 0 { // straight to where it is read from, without a copy that stays somewhere
+        w64(W_EDITED, if n > 0 { Api.from_wide(65001, 0, m, n, W_EDITED + 8, 1000, 0, 0).to_u64() } else { 0 })
+        let _ = Api.fill(m, 0, 2048)
+    } else { put_text(W_EDITED, 1000, text_at(m)) }
     Api.unlock(W_LOCK)
+    free(m)
 }
 /// `entered`: with the Enter key, and not by a click elsewhere.
 fn end_edit(keep_it: bool, entered: bool) needs { std.Unsafe, Api, Run, Ui } {
@@ -286,9 +293,11 @@ pub fn window_edit_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
 fn start_edit(w: u64, at: u64) -> i64 needs { std.Unsafe, Api, Run, Ui, Gdi } {
     end_edit(true, false)
     let name = r32(at + 20) == 40 // of a node, and those are bold
+    let secret = r32(at + 20) & SECRET != 0
+    w32(W_SECRET, if secret { 1 } else { 0 })
     w32(W_IN_FIELD, if name { 0 } else { 1 })
     let class = wide("EDIT")
-    let e = Ui.create(0, addr_of16(class.view_of()), r64(at + 24), 0x50000080, r32(at).to_i32(), r32(at + 4).to_i32(), r32(at + 8).to_i32(), r32(at + 12).to_i32(), w, 0, 0, 0)
+    let e = Ui.create(0, addr_of16(class.view_of()), r64(at + 24), 0x50000080 | (if secret { 0x20 } else { 0 }), r32(at).to_i32(), r32(at + 4).to_i32(), r32(at + 8).to_i32(), r32(at + 12).to_i32(), w, 0, 0, 0)
     keep(class)
     w64(W_EDIT, e)
     if e == 0 { return 0 }
@@ -296,7 +305,7 @@ fn start_edit(w: u64, at: u64) -> i64 needs { std.Unsafe, Api, Run, Ui, Gdi } {
     if r64(W_EDIT_FONT) != 0 { let _ = Gdi.drop(r64(W_EDIT_FONT)) }
     w64(W_EDIT_FONT, make_font(r32(at + 16).to_i32(), if name { 600 } else { 400 }))
     let _ = Ui.send(e, 0x30, r64(W_EDIT_FONT), 0)
-    let _ = Ui.send(e, 0xC5, r32(at + 20).to_u64(), 0)
+    let _ = Ui.send(e, 0xC5, (r32(at + 20) & 0xFFFF).to_u64(), 0)
     let _ = Ui.send(e, 0xB1, 0, INVALID)
     let _ = Ui.focus(e)
     1
@@ -358,7 +367,7 @@ pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
                 return 0
             }
             0x201 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOWN, x: unit(low(b)), y: unit(high(b)), w: keys_down() }); return 0 }
-            0x203 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOUBLE, x: unit(low(b)), y: unit(high(b)) }); return 0 }
+            0x203 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_DOUBLE, x: unit(low(b)), y: unit(high(b)), w: keys_down() }); return 0 }
             0x202 => { let _ = Ui.release_capture(); push_event(Happened { kind: H_UP, x: unit(low(b)), y: unit(high(b)) }); return 0 }
             // The right button and the wheel's: 2 and 1.
             0x204 => { let _ = Ui.focus(w); let _ = Ui.capture(w); push_event(Happened { kind: H_GRAB, x: unit(low(b)), y: unit(high(b)), amount: 2 }); return 0 }
@@ -378,7 +387,7 @@ pub fn window_proc(w: u64, m: u32, a: u64, b: i64) -> i64 {
                 free(p)
                 return 0
             }
-            0x100 => { push_event(Happened { kind: H_KEY, amount: a.to_i32(), w: if Ui.key_state(17) < 0 { 1 } else { 0 } }); return 0 }
+            0x100 => { push_event(Happened { kind: H_KEY, amount: a.to_i32(), w: if Ui.key_state(17) < 0 { 1 } else { 0 }, h: (b >> 30 & 1).to_i32() }); return 0 } // `h`: it is still down from before
             0x233 => {
                 let p = alloc(8)
                 let _ = Ui.dropped_at(a, p)
@@ -761,7 +770,23 @@ pub fn wn_text(x: f32, y: f32, w: f32, h: f32, s: [u8], size: f32, weight: i32, 
         let dc = r64(W_DC)
         let _ = Gdi.select(dc, font(high_px, weight))
         let _ = Gdi.text_color(dc, gdi(color))
-        let how: u32 = 0x8800 | (if style & 1 != 0 { 1 } else if style & 4 != 0 { 2 } else { 0 }) | (if style & 2 != 0 { 0x2010 } else { 0x24 })
+        let lines = style & 2 != 0
+        if style & 8 != 0 { // one line if that fits, or else smaller letters on several. Both stand in the middle
+            let m = alloc(16)
+            rect(m, 0, 0, 0, 0)
+            let _ = Ui.draw_text(dc, addr_of16(text.view_of()), -1, m, 0xC20)
+            let room = r32(r + 8).to_i32() - r32(r).to_i32()
+            if r32(m + 8).to_i32() > room {
+                let _ = Gdi.select(dc, font(high_px - std.num.max(high_px / 12, 1), weight))
+                rect(m, 0, 0, room, 0)
+                let _ = Ui.draw_text(dc, addr_of16(text.view_of()), -1, m, 0xC10)
+                let spare = r32(r + 12).to_i32() - r32(r + 4).to_i32() - r32(m + 12).to_i32()
+                if spare > 0 { w32(r + 4, (r32(r + 4).to_i32() + spare / 2).to_u32()) }
+                lines = true
+            }
+            free(m)
+        }
+        let how: u32 = 0x8800 | (if style & 1 != 0 { 1 } else if style & 4 != 0 { 2 } else { 0 }) | (if lines { 0x2010 } else { 0x24 })
         let _ = Ui.draw_text(dc, addr_of16(text.view_of()), -1, r, how)
         free(r)
         keep(text)
@@ -775,14 +800,14 @@ pub fn wn_icon(x: f32, y: f32, size: f32, path: [u8]) -> u32 {
         let want = addr_of16(name.view_of())
         let side = px(ss(size.to_f64()))
         let at: u64 = 0
-        for i in 0..128u64 {
+        for i in 0..ICON_COUNT {
             let k = ICONS + i * 24
             if r64(k) == 0 { at = k; break }
             if r64(k + 8) == side.to_u64() && Api.same_text(r64(k), -1, want, -1, 0) == 2 { at = k; break }
         }
         if at == 0 { // full: start again
-            for i in 0..128u64 { let k = ICONS + i * 24; free(r64(k)); if r64(k + 16) != 0 { let _ = Ui.destroy_icon(r64(k + 16)) } }
-            let _ = Api.fill(ICONS, 0, 128 * 24)
+            for i in 0..ICON_COUNT { let k = ICONS + i * 24; free(r64(k)); if r64(k + 16) != 0 { let _ = Ui.destroy_icon(r64(k + 16)) } }
+            let _ = Api.fill(ICONS, 0, ICON_COUNT * 24)
             at = ICONS
         }
         if r64(at) == 0 {
@@ -925,8 +950,11 @@ pub fn wn_edited(mut out: [u8]) -> u64 {
     provide { std.Unsafe, Api } {
         Api.lock(W_LOCK)
         let text = get_text(W_EDITED)
+        if r32(W_SECRET) != 0 { let _ = Api.fill(W_EDITED, 0, 1008) }
         Api.unlock(W_LOCK)
-        hand_over(text, mut out)
+        let n = hand_over(text, mut out)
+        std.text.zeroize(mut text)
+        n
     }
 }
 

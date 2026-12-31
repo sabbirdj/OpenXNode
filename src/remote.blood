@@ -44,10 +44,10 @@ pub fn remote_line_main(i: u64) -> u32 {
         let text = c + 24
         let name = wide(pipe_name())
         let alone = i == 0
-        loop {
+        while r32(PIPE_ACCESS) != 0 { // for as long as the app runs
             // The first one refuses to share the name with a pipe that another program made.
             let p = Pipe.create(name, 3 | (if i == 0 { 0x80000 } else { 0 }), 14, 255, MOST.to_u32(), MOST.to_u32(), 0, PIPE_ACCESS)
-            if p == INVALID { if i == 0 { return 0 }; Api.sleep(1000); continue }
+            if p == INVALID { Api.sleep(1000); continue }
             if alone { // the others join it
                 alone = false
                 for k in 1..LINES { let t = Api.create_thread(0, 0, Pipe.line_main().raw(), k, 0, 0); if t != 0 { let _ = Api.close_handle(t) } }
@@ -78,9 +78,10 @@ fn answer_back(p: u64, c: u64) needs { std.Unsafe, Api, Pipe } {
 fn start_remote() needs { std.Unsafe, Api, Task, Pipe } {
         let sid = user_sid()
         if sid.is_empty() { return }
-        // "ME": programs without administrator rights may write to it.
+        // It belongs to administrators, which tells xnode.exe that it is ours. The user may read and write, but not add another
+        // pipe with this name: 0x12019B is both without the right for that. "ME": also programs without administrator rights.
         let access: u64 = 0
-        if Pipe.rights(wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;$sid)S:(ML;;NW;;;ME)"), 1, mut access, 0) == 0 { return }
+        if Pipe.rights(wide("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;$sid)S:(ML;;NW;;;ME)"), 1, mut access, 0) == 0 { return }
         w32(PIPE_ACCESS, 24)
         w64(PIPE_ACCESS + 8, access)
         for i in 0..LINES { w64(CALLS + i * CALL_SIZE + 16, Pipe.new_event(0, 0, 0, 0)) }

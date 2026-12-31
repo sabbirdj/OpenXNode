@@ -41,6 +41,7 @@ shareable extern service Setup {
     fn control_service(service: u64, what: u32, out: u64) -> i32 = "ControlService"
     @c_symbol("packet_main") fn packet_main() -> std.ffi.CFn<u64>
     @c_symbol("relay_main") fn relay_main() -> std.ffi.CFn<u64>
+    @c_symbol("socket_main") fn socket_main() -> std.ffi.CFn<u64>
 }
 
 // ---- what is where in this file's part of the shared memory ----
@@ -57,6 +58,7 @@ const RELAY_PORT: u64 = ROUTE + 0x34
 const DRIVER_WAS_RUNNING: u64 = ROUTE + 0x38
 const DNS_TCP_SLOT: u64 = ROUTE + 0x3C
 const DNS_TCP_UNTIL: u64 = ROUTE + 0x40
+const DNS_TCP_RULE: u64 = ROUTE + 0xB4
 const DRIVER: u64 = ROUTE + 0x48 // plus 1, as with the sockets: 0 means none
 const LISTENER: u64 = ROUTE + 0x50
 const WAKE_RX: u64 = ROUTE + 0x58
@@ -69,6 +71,12 @@ const CONN_COUNT: u64 = ROUTE + 0x80
 const RECHECKED: u64 = ROUTE + 0x88
 /// Goes up then, and every 10 seconds as well. What is in STAYS only counts in the same round.
 const ROUND: u64 = ROUTE + 0x90
+/// The driver's other door, plus 1, and the thread that reads there which program opens which port.
+const DRIVER_SOCKETS: u64 = ROUTE + 0x98
+const SOCKET_THREAD: u64 = ROUTE + 0xA0
+/// In which second the packet thread last waited for Windows, and how often in that second.
+const WAITED_AT: u64 = ROUTE + 0xA8
+const WAITED: u64 = ROUTE + 0xB0
 /// The addresses of the driver's functions.
 const DV_OPEN: u64 = ROUTE + 0x100
 const DV_RECV: u64 = ROUTE + 0x108
@@ -99,12 +107,19 @@ const ONE: u32 = 1    // a single one
 const SPEED: u32 = 2  // each connection takes the one with the most room
 const STEADY: u32 = 3 // and so does each server, which then stays there
 const BACKUP: u32 = 4 // the first that works, and nothing else
+const TURNS: u32 = 6 // each connection takes the next one
+/// Added to those: the lines are VPNs and not networks (pool.blood), so whatever holds for a VPN holds for all of them.
+const OF_VPNS: u32 = 0x100
+const ONLY_DNS: u32 = 5 // none at all: its apps stay where they are, and only have another DNS server (servers.blood)
 
-/// The lines of a place that stands for networks, the most preferred first: 8 of 64 bytes for each. Address (0: it can't be
+/// Which line had the last connection, if they take turns.
+const V_TURN: u64 = 60
+
+/// The lines of a place that stands for networks or several VPNs, the most preferred first: 16 of 64 bytes for each. Address (0: it can't be
 /// used now), adapter, epoch, DNS server, connections of the relay, others, the most KB a second (4 each), and when
 /// something last came in (8). `V_ADDRESS`, `V_INDEX` and `V_DNS` are those of the first that works.
 const NET_LINES: u64 = ROUTE + 0x10000
-const MOST_LINES: u64 = 8
+const MOST_LINES: u64 = 16
 const L_ADDRESS: u64 = 0
 const L_INDEX: u64 = 4
 const L_EPOCH: u64 = 8
@@ -115,7 +130,7 @@ const L_RATE: u64 = 24
 const L_HEARD: u64 = 32
 const L_ASKED_FROM: u64 = 40 // its address, also while it can't be used
 /// Which line a server or a program's port was given: 2048 of 16 bytes. What it is about, and the line with a count.
-const GIVEN: u64 = ROUTE + 0x12000
+const GIVEN: u64 = ROUTE + 0x14000
 
 const LOCAL_CACHE: u64 = ROUTE + 0x2000 // 1024 of 16 bytes: address, whether it is near, when
 const FLOWS: u64 = ROUTE + 0x8000       // 4096 lists
@@ -132,11 +147,18 @@ const OWN_TCP: u64 = PORTS          // this program's own sockets on the VPNs' a
 const OWN_UDP: u64 = PORTS + 0x80000
 const STAYS: u64 = PORTS + 0x100000 // connections that go on as they are, and in which round that was found out
 const OVER: u64 = 0x100000000
+/// The program that opened a port last, 16 bytes for each UDP port and then for each TCP port: its process, the VPN that
+/// it had then (4 each), and when (8).
+fn opened(proto: u8, port: u16) -> u64 { OPENERS + ((if proto == 6 { 65536 } else { 0 }) + port.to_u64()) * 16 }
 
 fn vpn(slot: i32) -> u64 { VPNS + slot.to_u64() * 64 }
-fn line_at(slot: i32, i: i32) -> u64 { NET_LINES + slot.to_u64() * 512 + i.to_u64() * 64 }
-/// Whether a place stands for networks of this PC instead of a VPN.
+fn line_at(slot: i32, i: i32) -> u64 { NET_LINES + slot.to_u64() * MOST_LINES * 64 + i.to_u64() * 64 }
+/// Whether a place has lines: networks of this PC, or several VPNs.
 fn is_net(slot: i32) -> bool needs { std.Unsafe } { slot >= 0 && slot < NOWHERE && r32(vpn(slot) + V_KIND) != 0 }
+/// Whether it stands for networks without a VPN, which hide nothing.
+fn is_open(slot: i32) -> bool needs { std.Unsafe } { is_net(slot) && r32(vpn(slot) + V_KIND) & OF_VPNS == 0 }
+/// How the lines of a place are used.
+fn kind_at(slot: i32) -> u32 needs { std.Unsafe } { r32(vpn(slot) + V_KIND) & 0xFF }
 /// Goes up when connections from before must end, for a place and one of its lines.
 fn epoch_of(slot: i32, line: i32) -> u32 needs { std.Unsafe } {
     let own: u32 = if slot < NOWHERE { r32(line_at(slot, line) + L_EPOCH) } else { 0 }
@@ -177,9 +199,22 @@ pub fn route_set_dns(slot: u64, address: u32) needs { std.Unsafe } {
     w32(v + V_DNS, address)
     w32(v + V_DNS_WAITING, 0)
 }
+/// The addresses that VPNs had until they went down, 4 bytes for each. What still carries one must not go anywhere.
+const GONE_ADDRESSES: u64 = ROUTE + 0xC0
+/// Whether a packet that leaves on the adapter `index` carries such an address. Another network or another VPN program may
+/// have got the same address since. Then it really is that adapter's own, once ours is gone with its rules (`TIES`).
+fn is_gone_address(from: u32, index: u32) -> bool needs { std.Unsafe, Api, Net } {
+    if from == 0 { return false }
+    for s in 0..MAX_VPNS {
+        if r32(GONE_ADDRESSES + s * 4) == from { return r32(TIES + s * 4) != 0 || !has_address(index, from).0 }
+    }
+    false
+}
 /// Where the VPN's apps go out. Address 0: the VPN is down, so its apps are blocked.
 pub fn route_set_vpn(slot: u64, address: u32, index: u32) needs { std.Unsafe, Api, Net } {
     let v = vpn(slot.to_i32())
+    if address == 0 { if r32(v + V_ADDRESS) != 0 { w32(GONE_ADDRESSES + slot * 4, r32(v + V_ADDRESS)) } }
+    else { for s in 0..MAX_VPNS { if s == slot || r32(GONE_ADDRESSES + s * 4) == address { w32(GONE_ADDRESSES + s * 4, 0) } } }
     w32(v + V_INDEX, index)
     w32(v + V_ADDRESS, address)
     let _ = add32(v + V_EPOCH, 1)
@@ -341,7 +376,7 @@ fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup }
     w32(DRIVER_WAS_RUNNING, if driver_runs(false) { 1 } else { 0 })
     // What goes to everybody (224.0.0.0 and up) stays out of it. It is always let through, and the driver would hand it
     // back on the main network, so that Wi-Fi couldn't get an address while a cable is plugged in.
-    let filter = std.bytes.of_str("!loopback and ((outbound and (ip.DstAddr < 224.0.0.0 or ipv6.DstAddr < ff00::)) or (inbound and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
+    let filter = std.bytes.of_str("!loopback and ((outbound and (ip.DstAddr < 224.0.0.0 or ipv6.DstAddr < ff00::)) or (inbound and ip and tcp.DstPort == ${r32(RELAY_PORT)}))\0")
     let h = Divert.open(r64(DV_OPEN), filter, 0, 0, 0)
     if h == INVALID {
         let e = Api.get_last_error()
@@ -357,6 +392,10 @@ fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup }
     let _ = Divert.param(r64(DV_PARAM), h, 2, 33554432)
     w32(ROUTE_RUNNING, 1)
     guard_changed()
+    // Only to look: which program opens which port. Without it, a program that sends something and is gone at once can't
+    // be told from others.
+    let k = Divert.open(r64(DV_OPEN), std.bytes.of_str("event == BIND\0"), 3, 0, 5)
+    if k != INVALID { w64(DRIVER_SOCKETS, k + 1); w64(SOCKET_THREAD, Api.create_thread(0, 0, Setup.socket_main().raw(), 0, 0, 0)) }
     w64(RELAY_THREAD, Api.create_thread(0, 0, Setup.relay_main().raw(), 0, 0, 0))
     w64(PACKET_THREAD, Api.create_thread(0, 0, Setup.packet_main().raw(), 0, 0, 0))
     if r64(PACKET_THREAD) != 0 { let _ = Setup.priority(r64(PACKET_THREAD), 2) }
@@ -368,11 +407,15 @@ fn start_driver() -> str needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup }
 fn stop_driver() needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup } {
     w32(ROUTE_RUNNING, 0)
     let h = r64(DRIVER)
+    let k = r64(DRIVER_SOCKETS)
     if h != 0 { let _ = Divert.shutdown(r64(DV_SHUTDOWN), h - 1, 3) }
+    if k != 0 { let _ = Divert.shutdown(r64(DV_SHUTDOWN), k - 1, 3) }
     wake()
     end_lookups()
     end_thread(PACKET_THREAD, INFINITE)
     end_thread(RELAY_THREAD, INFINITE)
+    end_thread(SOCKET_THREAD, INFINITE)
+    if k != 0 { let _ = Divert.close(r64(DV_CLOSE), k - 1); w64(DRIVER_SOCKETS, 0) }
     if h != 0 {
         let _ = Divert.close(r64(DV_CLOSE), h - 1)
         w64(DRIVER, 0)

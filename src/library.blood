@@ -20,7 +20,7 @@ pub struct Listing { entries: Vec<Entry> = [], total: u64 = 0 }
 pub fn read_link(pasted: str) -> Option<Link> {
     let text = pasted.trim().clone()
     if text.len() > 1 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len() - 1].clone() }
-    if text.len() > 3 && text.byte(1) == ':' && text.byte(2) == '\\' { // C:\folder
+    if text.len() > 2 && text.byte(1) == ':' && text.byte(2) == '\\' { // C:\folder, or a whole drive
         while text.len() > 3 && text.ends_with("\\") { text = text[0..text.len() - 1].clone() }
         return .Some(Link { kind: .Here, text })
     }
@@ -61,7 +61,7 @@ pub fn title(l: Link) -> str {
     match l.kind {
         .GitHub => { let part = l.rest.split("/"); if part.len() > 1 { decoded(part[part.len() - 1]) } else { l.repo.clone() } }
         .File => { let part = l.text.split("/"); decoded(part[part.len() - 1]) }
-        .Here => { let part = l.text.split("\\"); part[part.len() - 1].clone() }
+        .Here => { let part = l.text.split("\\"); if part[part.len() - 1].is_empty() { l.text.clone() } else { part[part.len() - 1].clone() } } // or "C:\"
     }
 }
 pub fn place(l: Link) -> str {
@@ -251,7 +251,7 @@ priv fn number(t: str, at: u64) -> u64 { std.num.parse_u64(t[at..past_value(t, a
 pub fn read_page(t: str, l: Link) -> Option<Listing> {
     let .Some(payload) = member(t, space(t, 0), "payload") else { return .None }
     let views: Vec<u64> = [payload]
-    for m in members(t, payload) { if t.byte(m.1) == '{' { views.push(m.1) } }
+    for m in members(t, payload) { if m.1 < t.len() && t.byte(m.1) == '{' { views.push(m.1) } } // it may break off anywhere
     for v in views {
         let .Some(tree) = member(t, v, "tree") else { continue }
         let .Some(items) = member(t, tree, "items") else { continue }
@@ -300,6 +300,7 @@ pub fn trouble(code: u32) -> str {
         403 => "GitHub wants a break. Try again in a few minutes."
         429 => "GitHub wants a break. Try again in a few minutes."
         0 => "Can't reach it. Check your internet connection."
+        1 => "It is too large to download."
         _ => "The server didn't give it (answer $code)."
     }
 }

@@ -50,3 +50,42 @@ test "unusable profiles say why" {
     assert clean("remote a 1\ndev tap0\n").problem.contains("TAP")
     assert clean("remote a 1\n<ca>\nabc\n").problem.contains("cut off")
 }
+
+test "a profile cannot read files from the PC" {
+    for bad in ["ca ..\\x.key", "cert C:\\x\\a.crt", "key \\\\host\\share\\k", "auth-user-pass ..\\login.txt",
+        "http-proxy p 8080 C:\\login.txt basic", "socks-proxy p 1080 ../login.txt", "tls-crypt ../x", "ca \"my keys\\ca.crt\""] {
+        let c = clean("remote a 1\n$bad\n")
+        assert c.problem != "" && c.config == "remote a 1\n"
+    }
+    // A plain name next to the profile, and the bare sign-in that OpenXNode fills in, are fine.
+    for good in ["ca ca.crt", "ca \"my ca.crt\"", "tls-auth ta.key 1", "auth-user-pass", "auth-user-pass login.txt",
+        "http-proxy p 8080 auto", "http-proxy p 8080 login.txt basic", "socks-proxy p 1080"] {
+        let c = clean("remote a 1\n$good\n")
+        assert c.problem == "" && c.config == "remote a 1\n$good\n"
+    }
+}
+
+test "an over-long line inside a block is refused" {
+    let pad: str = ""
+    for _ in 0..300u64 { pad.push("a") }
+    assert clean("remote a 1\n<ca>\n$pad\n</ca>\n").problem != ""
+    assert clean("remote a 1\n<ca>\n-----BEGIN-----\n</ca>\n").problem == "" // normal block content still passes
+}
+
+test "a long cipher value cannot smuggle a second option" {
+    let pad: str = ""
+    for _ in 0..200u64 { pad.push("a") } // "cipher <200>" fits the line limit, but the data-ciphers line it would build does not
+    assert !clean("remote a 1\ncipher $pad\n").config.contains("data-ciphers")
+}
+
+test "push-peer-info is no longer allowed" {
+    let c = clean("remote a 1\npush-peer-info\n")
+    assert c.config == "remote a 1\n"
+    assert c.ignored.len() == 1
+}
+
+test "an unusually wide VPN netmask is refused" {
+    assert clean("remote a 1\nifconfig 10.8.0.2 128.0.0.0\n").problem != ""
+    assert clean("remote a 1\nifconfig 10.8.0.2 255.255.255.0\n").problem == "" // a normal /24 is fine
+    assert clean("remote a 1\nifconfig 10.8.0.6 10.8.0.5\n").problem == ""      // a peer address, not a mask
+}

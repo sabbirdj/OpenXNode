@@ -9,9 +9,10 @@
 namespace openxnode.win
 
 /// A network adapter that can reach the internet, or could if it were connected.
-struct Found { name: str, what: str, index: u32 = 0, address: u32 = 0, gateway: u32 = 0, dns: u32 = 0, speed: u64 = 0 }
+/// `radio`: for Wi-Fi, whether it is switched on (WIFI_ON and so on in wifi.blood).
+struct Found { name: str, what: str, radio: u32 = 0, index: u32 = 0, address: u32 = 0, gateway: u32 = 0, dns: u32 = 0, speed: u64 = 0 }
 
-// Where things are in Windows' description of an adapter: 4 its number, 8 the next one, 24 its addresses, 48 its DNS
+// Where things are in Windows' description of an adapter: 4 its number, 8 the next one, 16 its own name, 24 its addresses, 48 its DNS
 // servers, 64 what it is, 72 its name, 100 its kind, 104 whether it is up, 184 its speed, 208 its routers. In those
 // lists: 8 the next one, 16 where the address is.
 
@@ -50,7 +51,8 @@ fn list_networks() -> Vec<Found> needs { std.Unsafe, Api, Net } {
         let kind = r32(at + 100)
         let name = text_at(r64(at + 72))
         let up = r32(at + 104) == 1
-        let n = Found { name, what: network_sort(kind, text_at(r64(at + 64)), name), index: r32(at + 4) }
+        let wifi = if kind == 71 { wifi_at(ascii_at(r64(at + 16))) } else { 0 }
+        let n = Found { name, radio: if wifi != 0 { r32(wifi + 16) } else { 0 }, what: network_sort(kind, text_at(r64(at + 64)), name), index: r32(at + 4) }
         at = r64(at + 8)
         if kind == 24 || kind == 131 || n.name.starts_with("OpenXNode ") || n.name.is_empty() { continue }
         let it = m
@@ -62,6 +64,7 @@ fn list_networks() -> Vec<Found> needs { std.Unsafe, Api, Net } {
         if n.address == 0 { // it leads nowhere now. Real ones are listed all the same, since they may be connected later
             let _ = Api.fill(row, 0, 1352)
             w32(row + 8, n.index)
+            if kind == 71 && wifi == 0 && r32(WL_COUNT) != 0 { continue } // one of several faces of the same device
             if Net.adapter(row) != 0 || r8(row + 1152) & 1 == 0 || r8(row + 1152) & 2 != 0 { continue }
         }
         out.push(move n)
@@ -69,6 +72,26 @@ fn list_networks() -> Vec<Found> needs { std.Unsafe, Api, Net } {
     free(row)
     free(m)
     out
+}
+/// Windows' own name for the adapter that people know as "Wi-Fi", or nothing.
+fn adapter_guid(name: str) -> str needs { std.Unsafe, Api, Net } {
+    let size: u32 = 65536
+    let m = alloc(size.to_u64())
+    let out: str = ""
+    if Net.adapters(2, 0x86, 0, m, mut size) == 0 {
+        let at = m
+        while at != 0 {
+            if r32(at + 100) == 71 && std.text.eq_ignore_ascii_case(text_at(r64(at + 72)), name) { out = ascii_at(r64(at + 16)) }
+            at = r64(at + 8)
+        }
+    }
+    free(m)
+    out
+}
+fn ascii_at(at: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    while at != 0 && out.len() < 100 && r8(at + out.len()) != 0 { out.push(r8(at + out.len())) }
+    std.text.from_utf8_lossy(out.view_of())
 }
 /// Everything that went through an adapter so far, in and out.
 fn network_bytes(index: u32) -> u64 needs { std.Unsafe, Api, Net } {
@@ -91,7 +114,7 @@ fn router_of(n: Found) -> u64 needs { std.Unsafe, Api, Net } {
 
 /// "networks=speed|Ethernet|Wi-Fi" -> how. 0: this is a VPN's profile.
 fn network_kind(text: str) -> u32 {
-    for it in [("one", ONE), ("speed", SPEED), ("steady", STEADY), ("backup", BACKUP)] { if text.starts_with("networks=${it.0}|") { return it.1 } }
+    for it in [("one", ONE), ("speed", SPEED), ("steady", STEADY), ("backup", BACKUP), ("dns", ONLY_DNS), ("vpns-each", OF_VPNS | TURNS), ("vpns-site", OF_VPNS | STEADY)] { if text.starts_with("networks=${it.0}|") { return it.1 } }
     0
 }
 fn network_names(text: str) -> Vec<str> {
@@ -127,6 +150,7 @@ struct Watched {
     bytes: u64 = 0
     rate: u64 = 0
     router: u64 = 0
+    ask_router: bool = false
 }
 /// Begins a connection that only this network can carry. Gives the socket, or 0.
 fn ask_over(slot: u64, line: u64, server: u32) -> u64 needs { std.Unsafe, Api, Net } {
@@ -274,6 +298,9 @@ fn use_networks(slot: u64) needs { std.Unsafe, Api, Net, Run, Log, Divert, Setup
     forget_table()
     say(slot, ST_OFF, "")
 }
+/// What is left of a line's best speed since it was last looked at: a 30th part goes every half a minute, and at least 1 KB, so
+/// that a slow one fades too. Both times are in ms.
+fn faded_rate(rate: u32, before: u64, now: u64) -> u32 { if before / 30000 != now / 30000 { rate - (rate + 29) / 30 } else { rate } }
 fn watch_networks(slot: u64, names: Vec<str>, mut was_on: bool) needs { std.Unsafe, Api, Net } {
     let s = slot.to_i32()
     let all: Vec<Watched> = []
@@ -297,7 +324,8 @@ fn watch_networks(slot: u64, names: Vec<str>, mut was_on: bool) needs { std.Unsa
                 all[i].answered = 0
                 all[i].next = 0
                 all[i].bytes = 0
-                all[i].router = if all[i].up && names.len() > 1 { router_of(all[i].now) } else { 0 }
+                all[i].router = 0
+                all[i].ask_router = all[i].up && names.len() > 1
                 w32(line_at(s, i.to_i32()) + L_ASKED_FROM, all[i].now.address)
                 if !all[i].up { continue }
                 w64(line_at(s, i.to_i32()) + L_HEARD, 0)
@@ -328,13 +356,14 @@ fn watch_networks(slot: u64, names: Vec<str>, mut was_on: bool) needs { std.Unsa
                 let l = line_at(s, i.to_i32())
                 let kb = std.num.min(all[i].rate / 1024, 4_000_000).to_u32()
                 // The most it has done, which fades: half of it in ten minutes.
-                w32(l + L_RATE, std.num.max(kb, r32(l + L_RATE) - r32(l + L_RATE) / 900))
+                w32(l + L_RATE, std.num.max(kb, faded_rate(r32(l + L_RATE), if told != 0 { told } else { now }, now)))
                 if r32(l + L_ADDRESS) != 0 { add64(vpn(s) + V_BYTES, more) }
             }
             count_direct(slot, all.len())
             told = now
             if tell_networks(slot, all, was_on) { was_on = true }
         }
+        for i in 0..all.len() { if all[i].ask_router { all[i].ask_router = false; all[i].router = router_of(all[i].now); break } } // may take 3 seconds, so only now that the lines are set
         turn += 1
         if stopping(slot, 250) { break }
     }

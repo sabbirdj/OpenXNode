@@ -1,0 +1,92 @@
+namespace openxnode.win
+
+/// One entry of Windows' list of networks around.
+fn pretend_wifi(list: u64, i: u64, name: str, power: u32, auth: u32, cipher: u32, flags: u32) needs { std.Unsafe } {
+    let n = list + 8 + i * 628
+    w32(list, (i + 1).to_u32())
+    w32(n + 512, name.len().to_u32())
+    for k in 0..name.len() { w8(n + 516 + k, name.byte(k)) }
+    w32(n + 548, 1)
+    w32(n + 604, power)
+    w32(n + 612, auth)
+    w32(n + 616, cipher)
+    w32(n + 620, flags)
+}
+
+test "the Wi-Fi networks around are listed once each, with the one in use first" {
+    provide { std.Unsafe, Api } {
+        ready()
+        let list = alloc(8 + 628 * 10)
+        pretend_wifi(list, 0, "Cafe", 90, 1, 0, 0)
+        pretend_wifi(list, 1, "Home", 40, 7, 4, 0)
+        pretend_wifi(list, 2, "Home", 40, 7, 4, 3) // Windows lists it again for its profile
+        pretend_wifi(list, 3, "Office", 70, 6, 4, 0)
+        pretend_wifi(list, 4, "Phone", 30, 9, 4, 2)
+        pretend_wifi(list, 5, "", 99, 7, 4, 0) // hides its name
+        pretend_wifi(list, 6, "Bad\t\nname", 10, 7, 4, 0)
+        assert around_text(list) == "486f6d65\tHome\t40\tpassword\tconnected\n50686f6e65\tPhone\t30\tpassword\tsaved\n43616665\tCafe\t90\topen\t\n4f6666696365\tOffice\t70\tother\t\n426164090a6e616d65\tBad  name\t10\tpassword\t\n"
+        free(list)
+    }
+}
+
+test "names come back from hex as they were" {
+    assert from_hex("486f6d65") == .Some(['H', 'o', 'm', 'e']) && from_hex("") is .None && from_hex("4") is .None && from_hex("4G") is .None
+    let long: str = ""
+    for _ in 0..33 { long.push("41") }
+    assert from_hex(long) is .None
+}
+
+test "a Wi-Fi password is checked before Windows gets it" {
+    assert is_wifi_password(7, "12345678") && !is_wifi_password(7, "1234567") && !is_wifi_password(7, "") && !is_wifi_password(7, "caf\u{e9} 12345")
+    assert is_wifi_password(9, "short") && !is_wifi_password(9, "")
+    let key: str = ""
+    for _ in 0..32 { key.push("a1") }
+    assert is_wifi_password(7, key) && !is_wifi_password(7, "${key[0..63]}g")
+}
+
+test "what Windows gets for a network can't be broken by its name or password" {
+    let x = wifi_profile("A<b>&\"c\"", "413c623e", 7, 4, "p&ss<word>")
+    assert x.contains("<name>A&lt;b&gt;&amp;&quot;c&quot;</name>") && x.contains("<hex>413C623E</hex>") && x.contains("<keyMaterial>p&amp;ss&lt;word&gt;</keyMaterial>")
+    assert x.contains("WPA2PSK") && x.contains("<encryption>AES</encryption>") && x.contains("passPhrase") && x.contains("<connectionMode>auto<")
+    // One that is open to everyone is never joined by itself later.
+    let open = wifi_profile("Cafe", "43616665", 1, 0, "")
+    assert !open.contains("sharedKey") && open.contains("<authentication>open</authentication><encryption>none<") && open.contains("<connectionMode>manual<")
+    assert wifi_profile("x", "78", 9, 9, "abc").contains("WPA3SAE</authentication><encryption>GCMP256") && wifi_profile("x", "78", 10, 4, "").contains("OWE</authentication><encryption>AES")
+    assert wifi_lock(1, 0) == "open" && wifi_lock(1, 1) == "other" && wifi_lock(6, 4) == "other" && wifi_lock(11, 9) == "other" && wifi_lock(9, 4) == "password"
+}
+
+test "joining ends with success, or when Windows has given up" {
+    assert joined(6, false, true, 5000) == 0 && joined(1, true, false, 10) == 1
+    assert joined(1, false, false, 500) == 0 // still on the one before
+    assert joined(4, false, true, 5000) == 2 && joined(1, false, true, 9000) == 2 && joined(7, false, true, 31000) == 2 && joined(4, false, false, 2000) == 0
+}
+
+test "Wi-Fi is off if programs or the PC's own switch say so" {
+    provide { std.Unsafe, Api } {
+        let m = alloc(64)
+        let radios: [u32; 7] = [2, 0, 1, 1, 1, 2, 1]
+        for i in 0..7u64 { w32(m + i * 4, radios[i]) }
+        assert radio_state(m) == WIFI_ON
+        w32(m + 8, 2)
+        assert radio_state(m) == WIFI_OFF
+        w32(m + 12, 2)
+        w32(m + 24, 2)
+        assert radio_state(m) == WIFI_NO_SWITCH
+        w32(m, 0)
+        assert radio_state(m) == WIFI_ON // it says nothing
+        free(m)
+    }
+}
+
+test "only the Wi-Fi adapters that can be used are listed" {
+    provide { std.Unsafe } { provide { Api, Net, Setup, Wlan } {
+        ready()
+        look_at_wifi() // reads only
+        let real: u64 = r32(WL_COUNT).to_u64()
+        let listed: u64 = 0
+        for n in list_networks() { if n.what == "wifi" { listed += 1; assert real == 0 || wifi_at(adapter_guid(n.name)) != 0 || n.address != 0 } }
+        assert real == 0 || listed <= real + 1
+        assert wifi_at("") == 0 && adapter_guid("no such adapter").is_empty()
+        for i in 0..real { let g = guid_text(WL_ADAPTERS + i * 20); assert g.len() == 38 && g.starts_with("{") }
+    } }
+}

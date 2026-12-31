@@ -17,6 +17,20 @@ test "a name is read from a question, and only from a whole one" {
     }
 }
 
+test "a name in Windows' log is noted the way a packet has it" {
+    provide { std.Unsafe, Api, Log } {
+        let name = alloc(256)
+        for (asked, noted) in [("WWW.Example.com.", "www.example.com"), ("München.de", "xn--mnchen-3ya.de"), ("日本語.jp", "xn--wgv71a119e.jp"), ("", "")] {
+            let w = wide(asked)
+            let n = event_name(addr_of16(w.view_of()), w.len(), name)
+            keep(w)
+            assert n == noted.len() && r8(name + n) == 0
+            for i in 0..n { assert r8(name + i) == noted.byte(i) }
+        }
+        free(name)
+    }
+}
+
 test "names of the home network stay at home" {
     provide { std.Unsafe, Api } {
         let at = alloc(256)
@@ -36,17 +50,17 @@ test "the newest asker wins, and nobody is not the same as another app" {
         let at = alloc(256)
         let write = 0u64
         for i in 0..7u64 { w8(at + i, "a.b.com".byte(i)) }
-        assert who_asked(at) == NOBODY
-        remember(at, NO_VPN)
-        assert who_asked(at) == NO_VPN
-        remember(at, 2)
-        assert who_asked(at) == 2
+        assert who_asked(at).0 == NOBODY
+        remember(at, NO_VPN, NO_RULE)
+        assert who_asked(at).0 == NO_VPN
+        remember(at, 2, NO_RULE)
+        assert who_asked(at).0 == 2
         // "nas" is sent as "nas.example.com", but "a.b" is not "a.b.com".
         let _ = Api.fill(ASKED, 0, ASKED_COUNT * ASKED_SIZE)
         w8(at + 3, 0)
-        remember(at, 1)
+        remember(at, 1, NO_RULE)
         w8(at + 3, '.')
-        assert who_asked(at) == NOBODY
+        assert who_asked(at).0 == NOBODY
         free(at)
         assert write == 0
     }

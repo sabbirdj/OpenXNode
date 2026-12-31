@@ -24,6 +24,7 @@ const HALF: f32 = 92.0
 const BAR_CARD: u64 = 9_000_000
 const MENU_CARD: u64 = 9_000_001
 const PANEL_CARD: u64 = 9_000_002
+const VAULT_CARD: u64 = 9_000_004
 
 fn size_text(n: u64) -> str {
     if n >= 1_073_741_824 { "${n / 1_073_741_824}.${n % 1_073_741_824 * 10 / 1_073_741_824} GB" }
@@ -58,6 +59,7 @@ fn letter_tile(x: f32, y: f32, size: f32, name: str) needs { Window } {
 fn State.draw_node(s: State, id: u64) needs { Window } {
     let .Some(k) = graph.index_of(s.g, id) else { return }
     let .Some(l) = s.look(id) else { return }
+    if s.looks[l].veil >= 0.99 { return } // in a folded group
     let n = s.g.nodes[k]
     let h = graph.height(s.g, n)
     let more = steps_of(s.glow(.More(id)))
@@ -80,7 +82,7 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
         }
         .Apps => {
             let look: str = "a|$zoom|${n.name}|${n.all}|$more|${s.renaming == id}|${steps_of(s.glow(.AddApp(id)))}|${steps_of(s.glow(.Rename(id)))}"
-            for a in n.apps { look.push("|$a") }
+            for a in n.apps { look.push("|$a>${if n.all { 0 } else { graph.holder(s.g, id, a, s.want) }}") }
             for i in 0..graph.rows(n) { look.push(":${steps_of(s.glow(.RemoveApp(id, i)))}") }
             if Window.card(id, look, graph.W, h, NODE) != 0 {
                 if s.renaming != id {
@@ -97,7 +99,8 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
                         let exe = n.apps[if n.all { i - 1 } else { i }]
                         let name = graph.short_name(exe)
                         if Window.icon(14.0, y + 5.0, 20.0, exe) == 0 { letter_tile(14.0, y + 5.0, 20.0, name) }
-                        Window.text(44.0, y, graph.W - 84.0, graph.ROW - 2.0, if n.all { "except $name" } else { name }, 14.0, 400, if n.all { MUTED } else { TEXT }, 0)
+                        let other: u64 = if n.all { 0 } else { graph.holder(s.g, id, exe, s.want) }
+                        Window.text(44.0, y, graph.W - 84.0, graph.ROW - 2.0, if n.all { "except $name" } else if other != 0 { "$name (${s.group_name(other)})" } else { name }, 14.0, 400, if n.all || other != 0 { MUTED } else { TEXT }, 0)
                     }
                     cross(graph.W - 23.0, y + 15.0, mix(FAINT, RED, s.glow(.RemoveApp(id, i))))
                 }
@@ -113,12 +116,14 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
             let hot = steps_of(s.glow(.Go(id)))
             let again = steps_of(s.glow(.Again(id)))
             let time = s.on_time(id, Window.now())
-            if Window.card(id, "c|$zoom|$engine|$detail|$wired|${n.on}|$hot|$again|$more|$time", graph.W, h, NODE) != 0 {
+            if Window.card(id, "c|$zoom|$engine|$detail|$wired|${n.on}|${n.auto}|${steps_of(s.glow(.Auto(id)))}|$hot|$again|$more|$time", graph.W, h, NODE) != 0 {
                 Window.dot(19.0, 22.0, 4.5, state_color(engine))
                 Window.text(31.0, 10.0, graph.W - 76.0, 24.0, state_name(engine), 14.0, 600, TEXT, 0)
                 Window.text(graph.W - 116.0, 10.0, 74.0, 24.0, time, 13.0, 600, mix(GREEN, TEXT, 0.35), 4)
                 dots_button(more)
                 Window.text(14.0, 38.0, graph.W - 28.0, 64.0, detail, 12.0, 400, MUTED, 2)
+                check_box(15.0, h - 68.0, n.auto, s.glow(.Auto(id)))
+                Window.text(39.0, h - 71.0, graph.W - 53.0, 22.0, "Connect on start", 12.0, 400, mix(MUTED, TEXT, std.f32.max(s.glow(.Auto(id)), if n.auto { 0.6 } else { 0.0 })), 0)
                 if has_failed(engine) { // its apps are blocked: go on, or let them out
                     button(12.0, h - 41.0, HALF, 31.0, "Try again", again.to_f32() / 12.0, true, true)
                     button(graph.W - 12.0 - HALF, h - 41.0, HALF, 31.0, "Turn off", hot.to_f32() / 12.0, true, false)
@@ -131,7 +136,7 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
         }
         .Hop => {
             let way: Vec<str> = []
-            for p in graph.hops(s.g, id) { if graph.index_of(s.g, p) is .Some(i) { let t = graph.title(s.g.nodes[i]); way.push(if t.is_empty() { "No file yet" } else { t }) } }
+            for p in graph.hops(s.g, id) { way.push(s.profile_title(p)) }
             let look: str = "h|$zoom|${n.name}|$more|${s.renaming == id}|${steps_of(s.glow(.Rename(id)))}"
             for i in 0..way.len() { look.push("|${way[i]}:${steps_of(s.glow(.HopUp(id, i)))}:${steps_of(s.glow(.Unhop(id, i)))}") }
             if Window.card(id, look, graph.W, h, NODE) != 0 {
@@ -159,15 +164,71 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
             let hot = steps_of(s.glow(.Choose(id)))
             let about = s.net_about(id)
             let what = s.net_sort(n.path)
-            if Window.card(id, "n|$zoom|${n.path}|$what|${about.0}|${about.1}|$hot|$more", graph.W, h, NODE) != 0 {
+            let help = s.wifi_help(n)
+            let lit = steps_of(s.glow(.Wifi(id)))
+            let typing = s.wifi.typing && s.wifi.node == id
+            if Window.card(id, "n|$zoom|${n.path}|$what|${about.0}|${about.1}|$hot|$more|$help|$lit|$typing", graph.W, h, NODE) != 0 {
                 head(match what { "wifi" => "Wi-Fi network", "phone" => "Phone's network", "cable" => "Cable network", _ => "Network" }, more)
                 if n.path.is_empty() { Window.text(14.0, 33.0, graph.W - 28.0, 24.0, "None yet", 14.0, 400, FAINT, 0) }
                 else {
-                    net_sign(what, 14.0, 36.0, about.1)
-                    Window.text(40.0, 33.0, graph.W - 54.0, 24.0, n.path, 14.0, 600, TEXT, 0)
+                    if !typing {
+                        net_sign(what, 14.0, 36.0, about.1)
+                        Window.text(40.0, 33.0, graph.W - 54.0, 24.0, n.path, 14.0, 600, TEXT, 0)
+                    }
                     Window.text(14.0, 57.0, graph.W - 28.0, 18.0, about.0, 12.0, 400, MUTED, 0)
                 }
-                button(12.0, 81.0, graph.W - 24.0, 30.0, if n.path.is_empty() { "Choose network" } else { "Change network" }, hot.to_f32() / 12.0, true, false)
+                if help.is_empty() { button(12.0, 81.0, graph.W - 24.0, 30.0, if n.path.is_empty() { "Choose network" } else { "Change network" }, hot.to_f32() / 12.0, true, false) }
+                else {
+                    button(12.0, 81.0, HALF, 30.0, help, lit.to_f32() / 12.0, true, true)
+                    button(graph.W - 12.0 - HALF, 81.0, HALF, 30.0, "Change", hot.to_f32() / 12.0, true, false)
+                }
+                Window.card_end()
+            }
+        }
+        .Dns => {
+            let hot = steps_of(s.glow(.Choose(id)))
+            let lit = s.glow(.Rename(id))
+            let name = graph.title(n)
+            let used = s.dns_state(id) == ON
+            let typing = s.typing_at == id || s.renaming == id
+            if Window.card(id, "d|$zoom|${n.path}|$name|$used|$typing|$hot|$more|${steps_of(lit)}", graph.W, h, NODE) != 0 {
+                head("DNS server", more)
+                if n.path.is_empty() { if !typing { Window.text(14.0, 33.0, graph.W - 28.0, 24.0, "None yet", 14.0, 400, FAINT, 0) } }
+                else if !typing {
+                    if lit > 0.0 { Window.box(34.0, 32.0, name_box(name, graph.W - 42.0), 26.0, 6.0, mix(NODE, HOVER, lit * 0.7), 0, 0.0) }
+                    server_sign(14.0, 36.0, if used { GREEN } else { TEXT })
+                    Window.text(40.0, 33.0, graph.W - 54.0, 24.0, name, 14.0, 600, TEXT, 0)
+                    Window.text(14.0, 57.0, graph.W - 28.0, 18.0, dns_about(n), 12.0, 400, MUTED, 0)
+                }
+                button(12.0, 81.0, graph.W - 24.0, 30.0, if n.path.is_empty() { "Choose server" } else { "Change server" }, hot.to_f32() / 12.0, true, false)
+                Window.card_end()
+            }
+        }
+        .Pool => {
+            let all = graph.hops(s.g, id)
+            let hot = steps_of(s.glow(.How(id)))
+            let look: str = "o|$zoom|${n.name}|$more|$hot|${mode_title(n)}|${s.renaming == id}|${steps_of(s.glow(.Rename(id)))}"
+            for i in 0..all.len() { look.push("|${s.wire_state(graph.Wire { from: all[i], to: id }).0}:${steps_of(s.glow(.Retry(all[i])))}:${steps_of(s.glow(.Unhop(id, i)))}:${s.profile_title(all[i])}") }
+            if Window.card(id, look, graph.W, h, NODE) != 0 {
+                if s.renaming != id {
+                    field(9.0, name_box(n.name, graph.W - 52.0), 26.0, s.glow(.Rename(id)))
+                    Window.text(14.0, 10.0, graph.W - 60.0, 24.0, n.name, 14.0, 600, mix(TEXT, 0xFFFFFF, s.glow(.Rename(id))), 0)
+                }
+                dots_button(more)
+                for i in 0..all.len() {
+                    let y = graph.HEAD + i.to_f32() * graph.ROW + 15.0
+                    let engine = s.wire_state(graph.Wire { from: all[i], to: id }).0
+                    let failed = has_failed(engine)
+                    Window.dot(24.0, y, 4.0, if engine == OFF { FAINT } else { state_color(engine) })
+                    let used: f32 = if failed { 86.0 } else { 40.0 }
+                    Window.text(44.0, y - 15.0, graph.W - 44.0 - used, graph.ROW - 2.0, s.profile_title(all[i]), 14.0, 400, if failed { MUTED } else { TEXT }, 0)
+                    if failed { Window.text(graph.W - 80.0, y - 14.5, 42.0, graph.ROW - 2.0, "Retry", 12.0, 600, mix(RED, 0xFFFFFF, s.glow(.Retry(all[i])) * 0.5), 1) }
+                    cross(graph.W - 23.0, y, mix(FAINT, RED, s.glow(.Unhop(id, i))))
+                }
+                let end = graph.HEAD + all.len().to_f32() * graph.ROW
+                let about = if all.len() < 2 { "Wire two or more VPN profiles into this node." } else if n.mode == .Steady { "Each site stays on one VPN, and other sites get another one." } else { "Each new connection leaves from another VPN, so your IP changes." }
+                Window.text(14.0, end + 2.0, graph.W - 28.0, 36.0, about, 12.0, 400, MUTED, 2)
+                button(12.0, h - 41.0, graph.W - 24.0, 30.0, mode_title(n), hot.to_f32() / 12.0, true, false)
                 Window.card_end()
             }
         }
@@ -202,23 +263,38 @@ fn State.draw_node(s: State, id: u64) needs { Window } {
                 }
                 let end = graph.HEAD + all.len().to_f32() * graph.ROW
                 Window.text(14.0, end + 2.0, graph.W - 28.0, 36.0, s.mix_about(id), 12.0, 400, MUTED, 2)
-                button(12.0, h - 41.0, graph.W - 24.0, 30.0, mode_title(n.mode), hot.to_f32() / 12.0, true, false)
+                button(12.0, h - 41.0, graph.W - 24.0, 30.0, mode_title(n), hot.to_f32() / 12.0, true, false)
                 Window.card_end()
             }
         }
     }
     let chosen = s.chosen.contains(id)
-    Window.put(id, s.looks[l].x, s.looks[l].y, 11.0, s.looks[l].alpha, s.looks[l].edge.hex(), if chosen { 1.6 } else { 1.0 })
+    let at = s.shown_at(l)
+    Window.put(id, at.0, at.1, 11.0, s.looks[l].alpha * (1.0 - s.looks[l].veil), s.looks[l].edge.hex(), if chosen { 1.6 } else { 1.0 })
+}
+/// The addresses of a DNS server, as far as its title doesn't say them.
+fn dns_about(n: graph.Node) -> str {
+    let all = n.path.split(",")
+    if !n.name.is_empty() { return std.text.join(all, " or ") }
+    if all.len() > 1 { "or ${all[1]}" } else { "Typed by you" }
 }
 /// A line about a network, and the color of its sign.
 fn State.net_about(s: State, id: u64) -> (str, u32) {
     let .Some(k) = graph.index_of(s.g, id) else { return ("", FAINT) }
+    if s.wifi.node == id && s.wifi.typing { return ("Password for ${s.wifi.name}", TEXT) }
+    if s.wifi.node == id && s.wifi.joining { return ("Connecting to ${s.wifi.name}...", AMBER) }
+    for n in s.nets { if n.off != 0 && std.text.eq_ignore_ascii_case(n.name, s.g.nodes[k].path) { return (if n.off == 1 { "Wi-Fi is off" } else { "Switched off on this PC" }, RED) } }
     if s.net_line(id) is .Some(one) {
         if one.how == 2 { return if one.spare { ("Ready as a backup", TEXT) } else { ("In use, ${size_text(one.rate)}/s", GREEN) } }
         return (if one.how == 1 { "Connected, but without internet" } else { "Not connected" }, RED)
     }
     for n in s.nets { if std.text.eq_ignore_ascii_case(n.name, s.g.nodes[k].path) { return if n.up { ("Connected${if n.speed >= 1_000_000 && n.speed < 1_000_000_000_000 { ", ${bits_text(n.speed)}" } else { "" }}", TEXT) } else { ("Not connected", FAINT) } } }
     ("Not on this PC right now", FAINT)
+}
+/// What the first button of a Wi-Fi node does, if it has one: turn Wi-Fi on, or show the networks around.
+fn State.wifi_help(s: State, n: graph.Node) -> str {
+    for w in s.nets { if w.what == "wifi" && std.text.eq_ignore_ascii_case(w.name, n.path) { return if w.off == 1 { "Turn on" } else if w.off == 0 && !w.up { "Find Wi-Fi" } else { "" } } }
+    ""
 }
 fn State.net_sort(s: State, name: str) -> str {
     for n in s.nets { if std.text.eq_ignore_ascii_case(n.name, name) { return n.what.clone() } }
@@ -228,7 +304,12 @@ fn State.net_title(s: State, id: u64) -> str {
     let .Some(k) = graph.index_of(s.g, id) else { return "" }
     if s.g.nodes[k].path.is_empty() { "Not chosen yet" } else { s.g.nodes[k].path.clone() }
 }
-fn mode_title(m: graph.Mode) -> str { match m { .Speed => "Mode: all at once", .Steady => "Mode: one per site", .Backup => "Mode: backup" } }
+fn State.profile_title(s: State, id: u64) -> str {
+    let .Some(k) = graph.index_of(s.g, id) else { return "" }
+    let name = graph.title(s.g.nodes[k])
+    if name.is_empty() { "No file yet" } else { name }
+}
+fn mode_title(n: graph.Node) -> str { match n.mode { .Speed => "Mode: all at once", .Steady => "Mode: one per site", .Backup => "Mode: backup", .Turns => "Mode: new IP each time" } }
 fn State.mix_about(s: State, id: u64) -> str {
     let .Some(k) = graph.index_of(s.g, id) else { return "" }
     let names = graph.nets(s.g, id)
@@ -240,6 +321,7 @@ fn State.mix_about(s: State, id: u64) -> str {
             for i in graph.hops(s.g, id) { if s.mix_line(id, i) is .Some(one) { if one.how == 2 && !one.spare && one.name != names[0] { return "${one.name} took over, until ${names[0]} is back." } } }
             "${names[0]} is used. If it fails, ${names[1]} takes over."
         }
+        .Turns => ""
     }
 }
 /// The whole PC, as an icon of 20 by 20.
@@ -272,6 +354,11 @@ fn cross(x: f32, y: f32, color: u32) needs { Window } {
     Window.wire(b, color, 1.5, 0.0, 0.0)
 }
 
+/// A box of 16 by 16 to tick.
+fn check_box(x: f32, y: f32, on: bool, glow: f32) needs { Window } {
+    Window.box(x, y, 16.0, 16.0, 4.0, if on { mix(GREEN, 0xFFFFFF, glow * 0.15) } else { mix(BG, HOVER, glow) }, if on { GREEN } else { mix(FAINT, TEXT, glow) }, 1.2)
+    if on { let tick: [f32; 6] = [x + 4.2, y + 8.4, x + 7.0, y + 11.2, x + 11.9, y + 5.2]; Window.wire(tick, 0xFFFFFF, 1.8, 0.0, 0.0) }
+}
 fn up_arrow(x: f32, y: f32, color: u32) needs { Window } { line(x - 4.0, y + 2.0, x, y - 2.5, color); line(x, y - 2.5, x + 4.0, y + 2.0, color) }
 
 /// What went wrong, for the VPN with the most to say, or nothing. `connect`: only those of this Connect node, unless it is 0.
@@ -280,7 +367,7 @@ fn State.trouble(s: State, connect: u64) -> str {
     let out: str = ""
     for l in s.live {
         if connect != 0 && graph.connect_of(l.id) != connect { continue }
-        if (has_failed(l.engine) || l.engine == ERROR || l.engine == RECONNECTING) && rank(l.engine) > rank(worst) { worst = l.engine; out = l.message.clone() }
+        if (has_failed(l.engine) || l.engine == ERROR || l.engine == RECONNECTING) && rank(l.engine) > rank(worst) && !graph.is_pooled(s.g, l.id) { worst = l.engine; out = l.message.clone() }
     }
     out
 }
@@ -292,27 +379,38 @@ fn State.connect_detail(s: State, id: u64, engine: u32) -> str {
     let doing: str = ""
     let nets: Vec<str> = []
     let hint: str = ""
+    let asks: Vec<str> = []
     for l in s.live {
         if graph.connect_of(l.id) != id { continue }
+        if l.engine == ON && s.only_dns(l.id) {
+            if graph.index_of(s.g, graph.profile_of(l.id)) is .Some(k) { asks.push(graph.title(s.g.nodes[k])) }
+            if hint.is_empty() { hint = l.message.clone() }
+            continue
+        }
         if l.engine == ON {
-            if l.lines.is_empty() { on += 1 } else { for one in l.lines { if one.how == 2 && !one.spare && !nets.contains(one.name) { nets.push(one.name.clone()) } }; if hint.is_empty() { hint = l.message.clone() } }
+            if s.is_pool(l.id) {} else if l.lines.is_empty() { on += 1 } else { for one in l.lines { if one.how == 2 && !one.spare && !nets.contains(one.name) { nets.push(one.name.clone()) } }; if hint.is_empty() { hint = l.message.clone() } }
             for r in s.runs { if r.id == l.id && !r.apps.is_empty() { conns += l.conns; bytes += l.bytes; speed += l.speed } } // not twice for a VPN in a VPN
-        } else if is_active(l.engine) && doing.is_empty() { doing = l.message.clone() }
+        } else if is_active(l.engine) && doing.is_empty() && !graph.is_pooled(s.g, l.id) { doing = l.message.clone() }
     }
     let trouble = s.trouble(id)
     if !trouble.is_empty() { return trouble }
     if !doing.is_empty() { return doing }
-    if on > 0 { return "${size_text(speed.to_u64())}/s, ${size_text(bytes)} in all\n${if on > 1 { "$on VPNs, " } else { "" }}$conns connections${if nets.is_empty() { "" } else { " over ${and_list(nets)}" }}" }
+    // A group wired here but not fully set up isn't protected, even while another group of this node is connected.
+    let unready: str = ""
+    for n in s.g.nodes { if n.kind == .Apps && graph.after(s.g, n.id) == id && graph.rows(n) > 0 && !graph.is_ready(s.g, n.id) { unready = "\nNot set up yet: ${n.name}" } }
+    if on > 0 { return "${size_text(speed.to_u64())}/s, ${size_text(bytes)} in all\n${if on > 1 { "$on VPNs, " } else { "" }}$conns connections${if nets.is_empty() { "" } else { " over ${and_list(nets)}" }}$unready" }
     if !hint.is_empty() { return "$hint." }
+    if !asks.is_empty() && nets.is_empty() { return "Site lookups go to ${and_list(asks)}.\nThe rest is as usual.$unready" }
     if !nets.is_empty() { return "${size_text(speed.to_u64())}/s on ${and_list(nets)}\n$conns connections" }
     if graph.before(s.g, id) == 0 { return "Drag a wire here from a group of apps." }
     for w in s.g.wires {
         if w.to != id { continue }
         let .Some(a) = graph.index_of(s.g, w.from) else { continue }
         let name = s.g.nodes[a].name.clone()
-        if graph.before(s.g, w.from) == 0 { return "$name needs a VPN profile or a network wired in." }
-        if graph.way(s.g, w.from).is_empty() { return "Wire your VPN profiles into the multi-hop node first." }
-        if !graph.way_is_ready(s.g, w.from) {
+        if graph.before(s.g, w.from) == 0 && graph.dns_node(s.g, w.from) == 0 { return "$name needs a VPN profile or a network wired in." }
+        if graph.before(s.g, w.from) == 0 && !graph.is_ready(s.g, w.from) { return "Choose a DNS server first." }
+        if graph.way(s.g, w.from).is_empty() { return "Wire your VPN profiles into the ${if graph.kind_of(s.g, graph.before(s.g, w.from)) == .Some(.Pool) { "node that rotates them" } else { "multi-hop node" }} first." }
+        if !graph.is_ready(s.g, w.from) {
             for p in graph.way(s.g, w.from) { if graph.is_net(s.g, p) && graph.nets(s.g, p).is_empty() { return "Choose a network first." } }
             return "Choose a profile file first."
         }
@@ -343,24 +441,26 @@ fn cable(r: rope.Rope, color: u32, alpha: f32) needs { Window } {
     }
 }
 fn State.draw_cable(s: State, c: Cable) needs { Window } {
-    cable(c.rope, c.color.hex(), 1.0)
+    let alpha = s.wire_alpha(c.wire)
+    if alpha < 0.01 { return }
+    cable(c.rope, c.color.hex(), alpha)
     let now = s.wire_state(c.wire)
     let engine = now.0
     if engine == CONNECTING || engine == STOPPING {
-        Window.wire(points(c.rope, 0, rope.POINTS), 0xFFE2AE, 2.6, 9.0, if engine == STOPPING { -c.phase } else { c.phase })
+        Window.wire(points(c.rope, 0, rope.POINTS), faded(0xFFE2AE, alpha), 2.6, 9.0, if engine == STOPPING { -c.phase } else { c.phase })
     }
     if engine == ON && now.1 > 300.0 && s.motion {
         for i in 0..3u64 {
             let t = std.f32.fract(c.phase + i.to_f32() / 3.0)
             let p = rope.at(c.rope, t)
-            Window.dot(p.0, p.1, 6.0, 0x5046E08A)
-            Window.dot(p.0, p.1, 2.9, 0xDDFFE9)
+            Window.dot(p.0, p.1, 6.0, faded(0x46E08A, alpha * 0.31))
+            Window.dot(p.0, p.1, 2.9, faded(0xDDFFE9, alpha))
         }
     }
 }
 fn State.draw_plug(s: State, id: u64, out: bool) needs { Window } {
-    let at = s.plug(id, out)
-    let alpha: f32 = if s.look(id) is .Some(i) { s.looks[i].alpha } else { 0.0 }
+    let at = s.own_plug(id, out)
+    let alpha: f32 = if s.look(id) is .Some(i) { s.looks[i].alpha * (1.0 - s.looks[i].veil) } else { 0.0 }
     if alpha < 0.6 { return }
     let color = FAINT
     for c in s.cables { if (out && c.wire.from == id) || (!out && c.wire.to == id) { color = c.color.hex() } }
@@ -387,15 +487,27 @@ fn State.status(s: State) -> (str, u32) {
     let starting: str = ""
     let warning: str = ""
     let nets: Vec<str> = []
+    let asks: Vec<str> = []
     for l in s.live {
-        if l.engine == CONNECTING && starting.is_empty() { starting = if l.lines.is_empty() { "${l.message}..." } else { l.message.clone() } }
+        if s.only_dns(l.id) {
+            if l.engine == ON { if graph.index_of(s.g, graph.profile_of(l.id)) is .Some(k) { asks.push(graph.title(s.g.nodes[k])) }; if !l.message.is_empty() { warning = "${l.message}." } }
+            continue
+        }
+        let pooled = graph.is_pooled(s.g, l.id)
+        if l.engine == CONNECTING && starting.is_empty() && !pooled { starting = if l.lines.is_empty() { "${l.message}..." } else { l.message.clone() } }
         if l.engine != ON { continue }
         if !l.lines.is_empty() {
             let direct = false // or else it is only a VPN's way out
             for w in s.g.wires { if w.from == graph.profile_of(l.id) && graph.kind_of(s.g, w.to) == .Some(.Apps) { direct = true } }
+            for r in s.runs { if r.id == l.id { direct = !r.apps.is_empty() } } // those of a group that is off don't count
             if direct { for one in l.lines { if one.how == 2 && !one.spare && !nets.contains(one.name) { nets.push(one.name.clone()) } } }
             for one in l.lines { if one.how != 2 && l.lines.len() > 1 && warning.is_empty() { warning = "${one.name} ${if one.how == 0 { "isn't connected" } else { "has no internet" }}, so its apps use ${and_list(working(l.lines))}." } }
             if !l.message.is_empty() && warning.is_empty() { warning = "${l.message}." }
+            continue
+        }
+        if s.is_pool(l.id) {
+            if l.message.starts_with(". ") { warning = "${l.message[2..]}." }
+            if warning.is_empty() { let why = s.pool_trouble(graph.connect_of(l.id)); if !why.is_empty() { warning = why } }
             continue
         }
         on += 1
@@ -404,6 +516,9 @@ fn State.status(s: State) -> (str, u32) {
     }
     if !starting.is_empty() { return (starting, AMBER) }
     if !warning.is_empty() { return (warning, AMBER) }
+    if on == 0 && nets.is_empty() && !asks.is_empty() {
+        return ("${if s.dns_for_all() { "Site lookups go to" } else { "Your chosen apps' site lookups go to" }} ${and_list(asks)}. The rest is as usual.", GREEN)
+    }
     if on == 0 && !nets.is_empty() {
         if s.whole() is .Some(_) { return ("The whole PC uses ${and_list(nets)}.", GREEN) }
         return ("Your chosen apps use ${and_list(nets)}. The rest is as usual.", GREEN)
@@ -434,25 +549,32 @@ fn State.draw_bar(s: State) needs { Window } {
     let d = steps_of(s.glow(.Settings))
     let e = steps_of(s.glow(.Library))
     let shelf = s.library_button()
+    let by = s.bar_shift()
+    let fold = if by > 0.0 { steps_of(s.glow(.FoldAll)) } else { 99 }
+    let folds = graph.can_fold(s.g) || s.g.groups.is_empty()
+    let able = graph.can_fold(s.g) || !s.g.groups.is_empty()
     let news = s.update == UP_FOUND || s.update == UP_READY
-    if Window.card(BAR_CARD, "${now.0}|${now.1}|${s.w.to_u64()}|$a|$b|$c|$d|$e|${s.shelf.open}|$news|${(s.to_z * 100.0).to_u64()}", s.w, BAR_H, NODE) != 0 {
+    if Window.card(BAR_CARD, "${now.0}|${now.1}|${s.w.to_u64()}|$a|$b|$c|$d|$e|$fold|$folds|$able|${steps_of(s.glow(.Files))}|${s.shelf.open}|$news|${(s.to_z * 100.0).to_u64()}", s.w, BAR_H, NODE) != 0 {
         Window.box(0.0, 0.0, s.w, 1.0, 0.0, EDGE, 0, 0.0)
         Window.dot(22.0, BAR_H / 2.0, 4.0, now.1)
-        let room = s.w - 36.0 - 276.0 - (if shelf { 82.0 } else { 0.0 })
-        let long = now.0.len().to_f32() * 6.4 > room
-        Window.text(36.0, if long { 4.0 } else { 0.0 }, room, BAR_H - 3.0, now.0, if long { 12.0 } else { 13.0 }, 400, TEXT, if long { 2 } else { 0 })
-        if shelf { button(s.w - 348.0, 7.0, 76.0, 28.0, "Library", if s.shelf.open { 1.0 } else { e.to_f32() / 12.0 }, true, false) }
-        button(s.w - 266.0, 7.0, 66.0, 28.0, "Add", a.to_f32() / 12.0, true, false)
+        let room = s.w - 36.0 - 338.0 - by - (if shelf { 82.0 } else { 0.0 })
+        Window.text(36.0, 1.0, room, BAR_H - 2.0, now.0, 13.0, 400, TEXT, 8)
+        button(s.w - 328.0 - by, 7.0, 56.0, 28.0, "File", s.glow(.Files), true, false)
+        if shelf { button(s.w - 410.0 - by, 7.0, 76.0, 28.0, "Library", if s.shelf.open { 1.0 } else { e.to_f32() / 12.0 }, true, false) }
+        button(s.w - 266.0 - by, 7.0, 66.0, 28.0, "Add", a.to_f32() / 12.0, true, false)
+        if by > 0.0 { button(s.w - 266.0, 7.0, 66.0, 28.0, if folds { "Fold" } else { "Unfold" }, fold.to_f32() / 12.0, able, false) }
         button(s.w - 194.0, 7.0, 66.0, 28.0, "Tidy", b.to_f32() / 12.0, true, false)
         button(s.w - 122.0, 7.0, 66.0, 28.0, "${(s.to_z * 100.0 + 0.5).to_u64()}%", c.to_f32() / 12.0, true, false)
         sliders(s.w - 50.0, 7.0, d.to_f32() / 12.0)
-        if news { Window.dot(s.w - 14.0, 9.0, 4.0, GREEN) }
+        if news { Window.dot(s.w - 14.0, 9.0, 4.0, RED) }
         Window.card_end()
     }
     Window.put(BAR_CARD, 0.0, s.h - BAR_H, 0.0, 1.0, 0, 0.0)
 }
 /// Whether the bar has room for the Library button. It is in the Add menu as well.
-fn State.library_button(s: State) -> bool { s.w > 620.0 }
+fn State.library_button(s: State) -> bool { s.w > 700.0 }
+/// How far the buttons on the left move over for the one that folds all rows. In a low window that is in the canvas's menu.
+fn State.bar_shift(s: State) -> f32 { if s.w > 580.0 { 72.0 } else { 0.0 } }
 /// The Settings button: two sliders.
 fn sliders(x: f32, y: f32, glow: f32) needs { Window } {
     let fill = mix(BUTTON, HOVER, glow)
@@ -472,9 +594,8 @@ fn State.setting(s: State, i: u64) -> (str, str) {
         0 => ("Kill switch", "Apps stay offline if their VPN or OpenXNode fails.")
         1 => ("Start with Windows", if s.startup == 2 { "Install OpenXNode with its Setup to use this." } else { "Opens in the tray when you sign in." })
         2 => ("Keep running in the tray", "Closing the window leaves your VPNs on.")
-        3 => ("Reconnect when it opens", "Turns on the VPNs that were on last time.")
-        4 => ("Notifications", "Tells you when a VPN connects, drops or fails.")
-        5 => ("Animations", "Moving wires and smooth fades.")
+        3 => ("Notifications", "Tells you when a VPN connects, drops or fails.")
+        4 => ("Animations", "Moving wires and smooth fades.")
         _ => ("Update automatically", if s.startup == 2 { "Install OpenXNode with its Setup to use this." } else { "Gets new versions from GitHub. They go in when you quit." })
     }
 }
@@ -527,6 +648,32 @@ fn State.draw_panel(s: State) needs { Window } {
     }
     Window.put(PANEL_CARD, at.0, at.1 + (1.0 - p.shown) * 10.0, 14.0, p.shown, 0x45454E, 1.0)
 }
+
+/// The last part of a path.
+fn file_of(path: str) -> str { let from: u64 = 0; for i in 0..path.len() { if path.byte(i) == '\\' { from = i + 1 } }; path[from..].clone() }
+fn State.vault_at(s: State) -> (f32, f32) { (std.f32.round((s.w - VAULT_W) / 2.0), std.f32.round((s.h - BAR_H - VAULT_H) / 2.0)) }
+fn State.draw_vault(s: State) needs { Window } {
+    let .Some(v) = s.vault else { return }
+    let at = s.vault_at()
+    let words = "This file still has a password. Opening it replaces your canvas${if s.vpns_on() > 0 { " and turns your VPNs off" } else { "" }}. Ctrl+Z goes back."
+    Window.box(0.0, 0.0, s.w, s.h, 0.0, 0x9608080A, 0, 0.0)
+    let glows = "${steps_of(s.glow(.VaultGo))}|${steps_of(s.glow(.VaultClose))}|${steps_of(s.glow(.VaultField))}"
+    if Window.card(VAULT_CARD, "${v.path}|$words|${v.problem}|${v.typing}|${v.typed.len()}|$glows", VAULT_W, VAULT_H, NODE) != 0 {
+        Window.text(20.0, 12.0, VAULT_W - 40.0, 28.0, "Open canvas", 17.0, 600, TEXT, 0)
+        Window.text(20.0, 42.0, VAULT_W - 40.0, 20.0, file_of(v.path), 13.0, 600, MUTED, 0)
+        Window.text(20.0, 66.0, VAULT_W - 40.0, 34.0, words, 12.0, 400, MUTED, 2)
+        Window.box(20.0, 106.0, VAULT_W - 40.0, 34.0, 8.0, BG, if v.typing { MUTED } else { mix(EDGE, MUTED, s.glow(.VaultField)) }, 1.0)
+        if !v.typing {
+            if v.typed.is_empty() { Window.text(32.0, 106.0, VAULT_W - 64.0, 32.0, "Password", 13.0, 400, FAINT, 0) }
+            for i in 0..std.num.min(v.typed.len(), 40) { Window.dot(36.0 + i.to_f32() * 8.4, 123.0, 2.4, TEXT) }
+        }
+        Window.text(20.0, 146.0, VAULT_W - 40.0, 32.0, v.problem, 12.0, 400, RED, 2)
+        button(VAULT_W - 20.0 - 100.0, VAULT_H - 46.0, 100.0, 30.0, "Open", s.glow(.VaultGo), true, true)
+        button(VAULT_W - 20.0 - 208.0, VAULT_H - 46.0, 100.0, 30.0, "Cancel", s.glow(.VaultClose), true, false)
+        Window.card_end()
+    }
+    Window.put(VAULT_CARD, at.0, at.1, 14.0, 1.0, 0x45454E, 1.0)
+}
 // ---- the signs in menus, each 18 by 18 ----
 
 fn line(x1: f32, y1: f32, x2: f32, y2: f32, color: u32) needs { Window } { let p: [f32; 4] = [x1, y1, x2, y2]; Window.wire(p, color, 1.5, 0.0, 0.0) }
@@ -536,6 +683,9 @@ fn frame(x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) needs { Window
 /// Draws what a menu item does. `behind`: the color that it stands on.
 fn sign(what: Pick, x: f32, y: f32, color: u32, behind: u32) needs { Window } {
     match what {
+        .Caption => {}
+        .MoreNodes => for i in 0..3u64 { Window.dot(x + 3.6 + i.to_f32() * 5.4, y + 9.0, 1.5, color) }
+        .NewWholeRow => monitor(x, y, color)
         .NewRow => {
             line(x + 3.0, y + 9.0, x + 15.0, y + 9.0, color)
             for i in 0..3u64 { Window.box(x + i.to_f32() * 6.6, y + 6.0, 4.8, 6.0, 1.0, color, 0, 0.0) }
@@ -550,16 +700,32 @@ fn sign(what: Pick, x: f32, y: f32, color: u32, behind: u32) needs { Window } {
                 Window.dot(x + 15.4, y + 13.0, 2.5, color)
             }
             .Apps => for i in 0..4u64 { frame(x + 1.0 + (i % 2).to_f32() * 9.0, y + 1.0 + (i / 2).to_f32() * 9.0, 7.0, 7.0, 1.0, color) }
-            .Connect => {
-                let ring: [f32; 16] = [x + 13.2, y + 5.0, x + 15.5, y + 8.9, x + 14.7, y + 13.3, x + 11.2, y + 16.2, x + 6.8, y + 16.2, x + 3.3, y + 13.3, x + 2.5, y + 8.9, x + 4.8, y + 5.0]
-                Window.wire(ring, color, 1.5, 0.0, 0.0)
-                line(x + 9.0, y + 1.6, x + 9.0, y + 8.0, color)
-            }
+            .Connect => power(x, y, color)
             .Net => net_sign("wifi", x, y, color)
+            .Dns => server_sign(x, y, color)
             .Mix => merge(x, y, color)
+            .Pool => rotate(x, y, color)
         }
         .NewCombine => merge(x, y, color)
+        .NewPool => rotate(x, y, color)
+        .PoolAll => rotate(x, y, color)
         .Network(_, what) => net_sign(what, x, y, color)
+        .WifiOn => power(x, y, color)
+        .SaveNow => arrow_down(x, y, color)
+        .SaveCanvas => copies(x, y, color, behind)
+        .OpenCanvas => {
+            frame(x + 1.4, y + 4.8, 15.2, 11.0, 2.0, color)
+            line(x + 2.4, y + 5.0, x + 3.0, y + 2.6, color)
+            line(x + 3.0, y + 2.6, x + 7.4, y + 2.6, color)
+            line(x + 7.4, y + 2.6, x + 9.0, y + 5.0, color)
+        }
+        .Earlier(_) => { frame(x + 1.0, y + 1.0, 16.0, 16.0, 8.0, color); line(x + 9.0, y + 4.6, x + 9.0, y + 9.4, color); line(x + 9.0, y + 9.4, x + 12.4, y + 11.2, color) }
+        .WifiList => net_sign("wifi", x, y, color)
+        .Wifi(_, _, strong) => wifi_sign(x, y, color, mix(behind, color, 0.3), if strong >= 70 { 3 } else if strong >= 45 { 2 } else if strong >= 20 { 1 } else { 0 })
+        .WifiPage(i) => if i == 0 { net_sign("wifi", x, y, color) } else { globe(x, y, color) }
+        .NewDns => server_sign(x, y, color)
+        .Server(_, _) => server_sign(x, y, color)
+        .TypeServer => { line(x + 4.0, y + 3.0, x + 14.0, y + 3.0, color); line(x + 9.0, y + 3.0, x + 9.0, y + 15.0, color); line(x + 6.6, y + 15.0, x + 11.4, y + 15.0, color) }
         .Library => books(x, y, color)
         .From(i) => if i == 0 { books(x, y, color) } else { globe(x, y, color) }
         .NewLink => { line(x + 9.0, y + 3.0, x + 9.0, y + 15.0, color); line(x + 3.0, y + 9.0, x + 15.0, y + 9.0, color) }
@@ -568,26 +734,18 @@ fn sign(what: Pick, x: f32, y: f32, color: u32, behind: u32) needs { Window } {
         .ForgetLink => loose_ends(x, y, color)
         .RemoveFile(_) => bin(x, y, color)
         .Use(m) => match m {
+            .Turns => rotate(x, y, color)
             .Speed => merge(x, y, color)
             .Steady => for i in 0..2u64 { let at = y + 5.0 + i.to_f32() * 8.0; line(x + 2.0, at, x + 13.0, at, color); Window.dot(x + 15.0, at, 2.2, color) }
             .Backup => { line(x + 2.0, y + 5.0, x + 13.0, y + 5.0, color); Window.dot(x + 15.0, y + 5.0, 2.2, color); for i in 0..3u64 { line(x + 2.0 + i.to_f32() * 5.0, y + 13.0, x + 4.6 + i.to_f32() * 5.0, y + 13.0, color) } }
         }
         .NewWhole => monitor(x, y, color)
         .Whole => monitor(x, y, color)
-        .Tidy => {
-            line(x + 2.0, y + 2.0, x + 2.0, y + 16.0, color)
-            line(x + 6.0, y + 4.6, x + 16.0, y + 4.6, color)
-            line(x + 6.0, y + 9.0, x + 12.0, y + 9.0, color)
-            line(x + 6.0, y + 13.4, x + 14.5, y + 13.4, color)
-        }
-        .Fit => for i in 0..4u64 { // the four corners of a frame
-            let right = i % 2 == 1
-            let low = i / 2 == 1
-            let cx = x + (if right { 16.2 } else { 1.8 })
-            let cy = y + (if low { 16.2 } else { 1.8 })
-            line(cx, cy, cx + (if right { -4.4 } else { 4.4 }), cy, color)
-            line(cx, cy, cx, cy + (if low { -4.4 } else { 4.4 }), color)
-        }
+        .FoldGroup => { frame(x + 1.4, y + 2.4, 15.2, 13.2, 2.6, color); line(x + 1.8, y + 6.8, x + 16.2, y + 6.8, color) }
+        .FoldAll => for i in 0..3u64 { frame(x + 1.4, y + 1.8 + i.to_f32() * 5.2, 15.2, 3.6, 1.4, color) }
+        .GroupThese => { frame(x + 1.4, y + 1.4, 15.2, 15.2, 3.0, color); for i in 0..2u64 { Window.box(x + 4.8 + i.to_f32() * 4.8, y + 6.8, 3.6, 4.4, 1.0, color, 0, 0.0) } }
+        .Ungroup => loose_ends(x, y, color)
+        .LeaveGroup => { frame(x + 1.4, y + 4.4, 10.0, 11.6, 2.4, color); line(x + 8.0, y + 9.0, x + 16.2, y + 2.4, color); line(x + 11.6, y + 2.2, x + 16.4, y + 2.2, color); line(x + 16.4, y + 2.2, x + 16.4, y + 7.0, color) }
         .Undo => {
             line(x + 2.4, y + 6.4, x + 6.2, y + 2.6, color)
             line(x + 2.4, y + 6.4, x + 6.2, y + 10.2, color)
@@ -619,6 +777,22 @@ fn sign(what: Pick, x: f32, y: f32, color: u32, behind: u32) needs { Window } {
         .Shortcut(_) => {}
     }
 }
+fn power(x: f32, y: f32, color: u32) needs { Window } {
+    let ring: [f32; 16] = [x + 13.2, y + 5.0, x + 15.5, y + 8.9, x + 14.7, y + 13.3, x + 11.2, y + 16.2, x + 6.8, y + 16.2, x + 3.3, y + 13.3, x + 2.5, y + 8.9, x + 4.8, y + 5.0]
+    Window.wire(ring, color, 1.5, 0.0, 0.0)
+    line(x + 9.0, y + 1.6, x + 9.0, y + 8.0, color)
+}
+/// Two arrows that chase each other.
+fn rotate(x: f32, y: f32, color: u32) needs { Window } {
+    let top: [f32; 8] = [x + 2.6, y + 8.0, x + 4.6, y + 4.4, x + 9.0, y + 2.8, x + 14.0, y + 5.4]
+    let low: [f32; 8] = [x + 15.4, y + 10.0, x + 13.4, y + 13.6, x + 9.0, y + 15.2, x + 4.0, y + 12.6]
+    Window.wire(top, color, 1.5, 0.0, 0.0)
+    Window.wire(low, color, 1.5, 0.0, 0.0)
+    line(x + 14.4, y + 1.4, x + 14.4, y + 5.6, color)
+    line(x + 14.4, y + 5.6, x + 10.2, y + 5.6, color)
+    line(x + 3.6, y + 16.6, x + 3.6, y + 12.4, color)
+    line(x + 3.6, y + 12.4, x + 7.8, y + 12.4, color)
+}
 fn globe(x: f32, y: f32, color: u32) needs { Window } {
     frame(x + 1.0, y + 1.0, 16.0, 16.0, 8.0, color)
     line(x + 1.6, y + 9.0, x + 16.4, y + 9.0, color)
@@ -626,6 +800,15 @@ fn globe(x: f32, y: f32, color: u32) needs { Window } {
     let right: [f32; 10] = [x + 9.0, y + 1.6, x + 11.8, y + 4.8, x + 12.6, y + 9.0, x + 11.8, y + 13.2, x + 9.0, y + 16.4]
     Window.wire(left, color, 1.3, 0.0, 0.0)
     Window.wire(right, color, 1.3, 0.0, 0.0)
+}
+/// Two servers, one on top of the other.
+fn server_sign(x: f32, y: f32, color: u32) needs { Window } {
+    for i in 0..2u64 {
+        let top = y + 1.8 + i.to_f32() * 7.6
+        frame(x + 1.4, top, 15.2, 6.4, 1.8, color)
+        Window.dot(x + 5.0, top + 3.2, 1.2, color)
+        line(x + 9.6, top + 3.2, x + 13.6, top + 3.2, color)
+    }
 }
 /// Two lines that become one.
 fn merge(x: f32, y: f32, color: u32) needs { Window } {
@@ -635,15 +818,18 @@ fn merge(x: f32, y: f32, color: u32) needs { Window } {
     Window.wire(b, color, 1.5, 0.0, 0.0)
 }
 /// What kind of network it is.
+/// Its arcs up to `strong` are in `color`, and the rest of the three in `weak`.
+fn wifi_sign(x: f32, y: f32, color: u32, weak: u32, strong: u64) needs { Window } {
+    Window.dot(x + 9.0, y + 14.4, 1.7, color)
+    for i in 0..3u64 {
+        let r = 4.2 + i.to_f32() * 4.0
+        let arc: [f32; 10] = [x + 9.0 - r * 0.72, y + 14.4 - r * 0.69, x + 9.0 - r * 0.38, y + 14.4 - r * 0.92, x + 9.0, y + 14.4 - r, x + 9.0 + r * 0.38, y + 14.4 - r * 0.92, x + 9.0 + r * 0.72, y + 14.4 - r * 0.69]
+        Window.wire(arc, if i < strong { color } else { weak }, 1.5, 0.0, 0.0)
+    }
+}
 fn net_sign(what: str, x: f32, y: f32, color: u32) needs { Window } {
-    if what == "wifi" {
-        Window.dot(x + 9.0, y + 14.4, 1.7, color)
-        for i in 0..3u64 {
-            let r = 4.2 + i.to_f32() * 4.0
-            let arc: [f32; 10] = [x + 9.0 - r * 0.72, y + 14.4 - r * 0.69, x + 9.0 - r * 0.38, y + 14.4 - r * 0.92, x + 9.0, y + 14.4 - r, x + 9.0 + r * 0.38, y + 14.4 - r * 0.92, x + 9.0 + r * 0.72, y + 14.4 - r * 0.69]
-            Window.wire(arc, color, 1.5, 0.0, 0.0)
-        }
-    } else if what == "cable" {
+    if what == "wifi" { wifi_sign(x, y, color, color, 3) }
+    else if what == "cable" {
         frame(x + 2.0, y + 2.0, 14.0, 11.0, 2.0, color)
         for i in 0..3u64 { line(x + 5.6 + i.to_f32() * 3.4, y + 4.6, x + 5.6 + i.to_f32() * 3.4, y + 7.8, color) }
         line(x + 9.0, y + 13.0, x + 9.0, y + 16.8, color)
@@ -681,23 +867,42 @@ fn bin(x: f32, y: f32, color: u32) needs { Window } {
     line(x + 10.4, y + 8.0, x + 10.4, y + 12.8, color)
 }
 
-fn Menu.height(m: Menu) -> f32 { std.f32.min(m.items.len().to_f32(), m.most) * MENU_ROW + 12.0 }
+/// How far down a row of a menu begins, and with the number of its items how tall all of them are.
+fn Menu.top_of(m: Menu, row: u64) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..row { y += if m.items[i].pick == .Caption { MENU_CAPTION } else { MENU_ROW } }
+    y
+}
+fn Menu.height(m: Menu) -> f32 { std.f32.min(m.top_of(m.items.len()), m.most * MENU_ROW) + 12.0 }
+/// The item at a height in the menu's window. A title is none.
+fn Menu.row_at(m: Menu, y: f32) -> Option<u64> {
+    let at = y - 6.0 + m.scroll
+    if at < 0.0 { return .None }
+    for i in 0..m.items.len() { if at < m.top_of(i + 1) { return if m.items[i].pick == .Caption { .None } else { .Some(i) } } }
+    .None
+}
 fn State.draw_menu(s: State) needs { Window } {
     let .Some(m) = s.menu else { return }
     let look: str = "${m.scroll}"
-    for i in 0..m.items.len() { look.push("|${m.items[i].label}${steps_of(s.glow(.Item(i)))}") }
+    for i in 0..m.items.len() { look.push("|${m.items[i].label}:${m.items[i].hint}:${steps_of(s.glow(.Item(i)))}") }
     if Window.card(MENU_CARD, look, MENU_W, m.height(), 0x222227) != 0 {
         for i in 0..m.items.len() {
-            let y = 6.0 + i.to_f32() * MENU_ROW - m.scroll
+            let y = 6.0 + m.top_of(i) - m.scroll
             if y < -MENU_ROW || y > m.height() { continue }
             let hot = s.glow(.Item(i))
             let pick = m.items[i].pick
+            if pick == .Caption {
+                if i > 0 { Window.box(12.0, y + 4.0, MENU_W - 24.0, 1.0, 0.0, EDGE, 0, 0.0) }
+                Window.text(16.0, y + (if i > 0 { 8.0 } else { 3.0 }), MENU_W - 32.0, 17.0, m.items[i].label, 11.0, 600, FAINT, 0)
+                continue
+            }
             let bad = pick == .Delete || pick == .AskRow || pick == .DeleteAll || pick is .RemoveFile(_)
             if pick == .DeleteRow { Window.box(6.0, y, MENU_W - 12.0, MENU_ROW, 6.0, mix(0x5A262C, 0x7A2F37, hot), 0, 0.0) }
             else if hot > 0.0 { Window.box(6.0, y, MENU_W - 12.0, MENU_ROW, 6.0, mix(0x222227, HOVER, hot), 0, 0.0) }
             if m.items[i].icon.is_empty() { sign(pick, 16.0, y + 7.0, if bad { RED } else if pick == .DeleteRow { TEXT } else { mix(MUTED, TEXT, hot) }, mix(0x222227, HOVER, hot)) }
             else if Window.icon(16.0, y + 7.0, 18.0, m.items[i].icon) == 0 { letter_tile(16.0, y + 7.0, 18.0, m.items[i].label) }
-            Window.text(44.0, y - 1.0, MENU_W - 60.0, MENU_ROW, m.items[i].label, 13.0, 400, if bad { RED } else { TEXT }, 0)
+            let beside: f32 = if m.items[i].hint.is_empty() { 0.0 } else { m.items[i].hint.len().to_f32() * 5.8 + 8.0 }
+            Window.text(44.0, y - 1.0, MENU_W - 60.0 - beside, MENU_ROW, m.items[i].label, 13.0, 400, if bad { RED } else { TEXT }, 0)
             if !m.items[i].hint.is_empty() { Window.text(MENU_W - 126.0, y - 1.0, 110.0, MENU_ROW, m.items[i].hint, 12.0, 400, FAINT, 4) }
         }
         Window.card_end()
@@ -709,6 +914,8 @@ fn State.draw(s: State) needs { Window } {
     if Window.begin(BG) == 0 { return }
     Window.view(s.x, s.y, s.z)
     Window.dots(24.0, DOTS, BG)
+    for p in s.gone { draw_gone(p) }
+    for p in s.sheets { if p.open > 0.01 { s.draw_sheet(p) } }
     for f in s.falling { cable(f.rope, f.color.hex(), f.left / 0.7) }
     for c in s.cables {
         let held = false
@@ -718,6 +925,8 @@ fn State.draw(s: State) needs { Window } {
     for g in s.ghosts { Window.put(g.id, g.x, g.y, 11.0, g.alpha, EDGE, 1.0) }
     for n in s.g.nodes { if n.id != s.selected { s.draw_whole(n) } }
     for n in s.g.nodes { if n.id == s.selected { s.draw_whole(n) } }
+    for p in s.sheets { if p.open <= 0.01 { s.draw_sheet(p) } }
+    s.draw_ends()
     if s.drag is .Box && s.moved { let b = s.box_at(); Window.box(b.0, b.1, b.2 - b.0, b.3 - b.1, 3.0, 0x1CFFFFFF, 0x90FFFFFF, 1.0 / s.z) }
     if s.held is .Some(h) {
         cable(h.rope, if h.snap != 0 { LIGHT } else { MUTED }, 1.0)
@@ -731,10 +940,11 @@ fn State.draw(s: State) needs { Window } {
     s.draw_bar()
     s.draw_menu()
     s.draw_panel()
+    s.draw_vault()
     Window.end()
 }
 fn State.draw_whole(s: State, n: graph.Node) needs { Window } {
     s.draw_node(n.id)
-    if n.kind != .Net { s.draw_plug(n.id, false) }
+    if n.kind != .Net && n.kind != .Dns { s.draw_plug(n.id, false) }
     if n.kind != .Connect { s.draw_plug(n.id, true) }
 }

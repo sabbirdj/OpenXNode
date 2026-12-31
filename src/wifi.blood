@@ -1,0 +1,360 @@
+/// Wi-Fi: whether it is switched on, which networks are around, and connecting to one of them. It is what Windows' own
+/// list does, for a network node on the canvas.
+///
+/// Windows counts the names of the Wi-Fi networks around a PC as its location. So it only gives them to programs while
+/// Location is on in its settings, and nothing here asks for them unless the user has opened the list.
+namespace openxnode.win
+
+/// Windows' library for this. Some editions of Windows Server don't have it, so it is loaded when it is needed.
+shareable extern service Wlan {
+    @indirect fn open(fp: u64, version: u32, zero: u64, mut got: u32, mut h: u64) -> u32
+    @indirect fn adapters(fp: u64, h: u64, zero: u64, mut list: u64) -> u32
+    @indirect fn query(fp: u64, h: u64, guid: u64, what: u32, zero: u64, mut size: u32, mut data: u64, kind: u64) -> u32
+    @indirect fn set(fp: u64, h: u64, guid: u64, what: u32, size: u32, data: u64, zero: u64) -> u32
+    @indirect fn scan(fp: u64, h: u64, guid: u64, ssid: u64, more: u64, zero: u64) -> u32
+    @indirect fn around(fp: u64, h: u64, guid: u64, flags: u32, zero: u64, mut list: u64) -> u32
+    @indirect fn set_profile(fp: u64, h: u64, guid: u64, flags: u32, xml: u64, rights: u64, replace: i32, zero: u64, mut why: u32) -> u32
+    @indirect fn drop_profile(fp: u64, h: u64, guid: u64, name: u64, zero: u64) -> u32
+    @indirect fn connect(fp: u64, h: u64, guid: u64, how: u64, zero: u64) -> u32
+    @indirect fn free(fp: u64, at: u64)
+}
+
+// What is where in this file's part of the shared memory.
+const WL_OPEN: u64 = WLAN            // the functions of Wlan, in that order
+const WL_FREE: u64 = WLAN + 72
+const WL_HANDLE: u64 = WLAN + 0x60
+/// Windows' own list of its Wi-Fi adapters: how many, or 0 if it isn't known, and then 16 bytes and 4 more for each: which
+/// one, and whether it is on.
+const WL_COUNT: u64 = WLAN + 0x68
+const WL_ADAPTERS: u64 = WLAN + 0x80
+const WL_MOST: u64 = 16
+// The network that is being joined: the adapter (16 bytes), its number of bytes and its name (36), when that began, whether
+// Windows was seen trying, whether its profile was made for this, and the profile's name.
+const WL_JOIN: u64 = WLAN + 0x200
+const J_SSID: u64 = WL_JOIN + 16
+const J_SINCE: u64 = WL_JOIN + 56
+const J_TRIED: u64 = WL_JOIN + 64
+const J_NEW: u64 = WL_JOIN + 68
+const J_PROFILE: u64 = WL_JOIN + 72 // 512 bytes
+
+const WIFI_ON: u32 = 0
+const WIFI_OFF: u32 = 1
+const WIFI_NO_SWITCH: u32 = 2 // off as well, but by a switch on the PC or for good, so that no program can turn it on
+
+const DENIED: u32 = 5
+
+// ---- asking Windows ----
+
+/// Loads the library and says hello to Windows' Wi-Fi service. False if there is none.
+fn wlan_ready() -> bool needs { std.Unsafe, Api, Setup, Wlan } {
+    if r64(WL_HANDLE) != 0 { return true }
+    if r64(WL_FREE) == 0 {
+        let library = Setup.load(wide("wlanapi.dll"), 0, 0x800) // only Windows' own
+        if library == 0 { return false }
+        let at = WL_OPEN
+        for name in ["WlanOpenHandle", "WlanEnumInterfaces", "WlanQueryInterface", "WlanSetInterface", "WlanScan", "WlanGetAvailableNetworkList", "WlanSetProfile", "WlanDeleteProfile", "WlanConnect", "WlanFreeMemory"] {
+            w64(at, Setup.find(library, std.bytes.of_str("$name\0")))
+            if r64(at) == 0 { w64(WL_FREE, 0); return false }
+            at += 8
+        }
+    }
+    let got: u32 = 0
+    let h: u64 = 0
+    if Wlan.open(r64(WL_OPEN), 2, 0, mut got, mut h) != 0 { return false }
+    w64(WL_HANDLE, h)
+    true
+}
+/// Whether the radio of an adapter is on, from Windows' answer: how many it has, then for each its number, whether programs
+/// have it on, and whether the PC's switch has (1: on, 2: off).
+fn radio_state(at: u64) -> u32 needs { std.Unsafe } {
+    let n = std.num.min(r32(at), 64).to_u64()
+    let can = false
+    for i in 0..n {
+        let by_hand = r32(at + 4 + i * 12 + 8) != 2
+        if by_hand && r32(at + 4 + i * 12 + 4) != 2 { return WIFI_ON }
+        if by_hand { can = true }
+    }
+    if n == 0 { WIFI_ON } else if can { WIFI_OFF } else { WIFI_NO_SWITCH }
+}
+/// Finds out which Wi-Fi adapters there really are. Some drivers show several for one device, and only Windows' own list
+/// says which of them can be used.
+fn look_at_wifi() needs { std.Unsafe, Api, Setup, Wlan } {
+    if !wlan_ready() { w32(WL_COUNT, 0); return }
+    let list: u64 = 0
+    if Wlan.adapters(r64(WL_OPEN + 8), r64(WL_HANDLE), 0, mut list) != 0 { w64(WL_HANDLE, 0); w32(WL_COUNT, 0); return } // the service has started again
+    let n = std.num.min(r32(list).to_u64(), WL_MOST)
+    for i in 0..n {
+        let a = WL_ADAPTERS + i * 20
+        let _ = Api.copy(a, list + 8 + i * 532, 16)
+        let size: u32 = 0
+        let data: u64 = 0
+        let state = WIFI_ON
+        if Wlan.query(r64(WL_OPEN + 16), r64(WL_HANDLE), a, 4, 0, mut size, mut data, 0) == 0 { state = radio_state(data); Wlan.free(r64(WL_FREE), data) }
+        w32(a + 16, state)
+    }
+    w32(WL_COUNT, n.to_u32())
+    Wlan.free(r64(WL_FREE), list)
+}
+/// "{4D36E972-E325-11CE-BFC1-08002BE10318}", the way Windows writes the 16 bytes at `at`.
+fn guid_text(at: u64) -> str needs { std.Unsafe } {
+    let hex = "0123456789ABCDEF"
+    let out: str = "{"
+    for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        let b = r8(at + i).to_u64()
+        out.push("${hex[b >> 4..(b >> 4) + 1]}${hex[b & 15..(b & 15) + 1]}")
+        if i == 0 || i == 4 || i == 6 || i == 9 { out.push("-") }
+    }
+    out.push("}")
+    out
+}
+/// Where an adapter is in that list, by Windows' name for it, or 0.
+fn wifi_at(guid: str) -> u64 needs { std.Unsafe } {
+    for i in 0..r32(WL_COUNT).to_u64() { let a = WL_ADAPTERS + i * 20; if std.text.eq_ignore_ascii_case(guid_text(a), guid) { return a } }
+    0
+}
+
+// ---- which networks are around ----
+
+fn hex_of(at: u64, n: u64) -> str needs { std.Unsafe } {
+    let hex = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..n { let b = r8(at + i).to_u64(); out.push("${hex[b >> 4..(b >> 4) + 1]}${hex[b & 15..(b & 15) + 1]}") }
+    out
+}
+/// The bytes of a name that came as hex. None: it isn't one.
+fn from_hex(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() % 2 != 0 || text.len() > 64 { return .None }
+    let out: Vec<u8> = []
+    let half: u8 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        if i % 2 == 0 { half = v } else { out.push(half * 16 + v) }
+    }
+    .Some(move out)
+}
+/// Anyone can call a network anything, so what would break a line here goes.
+fn ssid_text(bytes: Vec<u8>) -> str {
+    let clean: Vec<u8> = []
+    for b in bytes { clean.push(if b < 32 || b == 127 { ' ' } else { b }) }
+    std.text.from_utf8_lossy(clean.view_of()).trim().clone()
+}
+/// How a network is joined, from what Windows says about its security: "open", "password", or "other" if that takes more, such
+/// as a user name.
+fn wifi_lock(auth: u32, cipher: u32) -> str {
+    match auth { 1 => if cipher == 0 { "open" } else { "other" }, 10 => "open", 4 => "password", 7 => "password", 9 => "password", _ => "other" }
+}
+/// Windows' list as lines, the strongest first: the name as hex, the name, how strong it is in percent, how it is joined, and
+/// then "connected", "saved" or nothing.
+fn around_text(list: u64) -> str needs { std.Unsafe } {
+    let all: Vec<(u32, str, str)> = []
+    for i in 0..std.num.min(r32(list), 500).to_u64() {
+        let n = list + 8 + i * 628
+        let len = std.num.min(r32(n + 512), 32).to_u64()
+        if len == 0 || r32(n + 548) != 1 { continue } // one that hides its name, or no router
+        let bytes: Vec<u8> = []
+        for k in 0..len { bytes.push(r8(n + 516 + k)) }
+        let name = ssid_text(bytes)
+        if name.is_empty() { continue }
+        let hex = hex_of(n + 516, len)
+        let flags = r32(n + 620)
+        let how = if flags & 1 != 0 { "connected" } else if flags & 2 != 0 { "saved" } else { "" }
+        let power = std.num.min(r32(n + 604), 100)
+        let line = "$hex\t$name\t$power\t${wifi_lock(r32(n + 612), r32(n + 616))}\t$how"
+        let score = power + (if flags & 1 != 0 { 1000 } else if flags & 2 != 0 { 200 } else { 0 })
+        let known = false
+        for k in 0..all.len() { if all[k].1 == hex { known = true; if score > all[k].0 { all[k] = (score, hex.clone(), line.clone()) } } } // Windows lists a saved one twice
+        if !known { all.push((score, hex, line)) }
+    }
+    let out: str = ""
+    while !all.is_empty() {
+        let best: u64 = 0
+        for k in 1..all.len() { if all[k].0 > all[best].0 { best = k } }
+        out.push("${all[best].2}\n")
+        let _ = try all.remove(best)
+    }
+    out
+}
+/// The Wi-Fi networks around, for the adapter with this name. The first line says how that went: "ok", "off", "denied" if
+/// Windows keeps them to itself, or "none" without Wi-Fi. `scan`: has the adapter look around first, which takes it a few
+/// seconds.
+@export("at_wifi")
+pub fn at_wifi(adapter: [u8], scan: u32, mut out: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { Api, Net, Setup, Wlan } { ready(); hand_over(wifi_around(std.text.from_utf8_lossy(adapter), scan != 0), mut out) } }
+}
+fn wifi_around(adapter: str, scan: bool) -> str needs { std.Unsafe, Api, Net, Setup, Wlan } {
+    look_at_wifi()
+    let a = wifi_at(adapter_guid(adapter))
+    if a == 0 { return "none\n" }
+    if r32(a + 16) != WIFI_ON { return "off\n" }
+    if scan { let _ = Wlan.scan(r64(WL_OPEN + 32), r64(WL_HANDLE), a, 0, 0, 0) }
+    let list: u64 = 0
+    let r = Wlan.around(r64(WL_OPEN + 40), r64(WL_HANDLE), a, 0, 0, mut list)
+    if r != 0 { return if r == DENIED { "denied\n" } else { "none\n" } }
+    let text = around_text(list)
+    Wlan.free(r64(WL_FREE), list)
+    "ok\n$text"
+}
+
+// ---- turning it on ----
+
+/// Turns an adapter's radio on. 1: it is on.
+@export("at_wifi_on")
+pub fn at_wifi_on(adapter: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Api, Net, Setup, Wlan } {
+        ready()
+        look_at_wifi()
+        let a = wifi_at(adapter_guid(std.text.from_utf8_lossy(adapter)))
+        if a == 0 { return 0 }
+        let size: u32 = 0
+        let data: u64 = 0
+        if Wlan.query(r64(WL_OPEN + 16), r64(WL_HANDLE), a, 4, 0, mut size, mut data, 0) != 0 { return 0 }
+        let m = alloc(12)
+        for i in 0..std.num.min(r32(data), 64).to_u64() {
+            w32(m, r32(data + 4 + i * 12))
+            w32(m + 4, 1)
+            w32(m + 8, 1)
+            let _ = Wlan.set(r64(WL_OPEN + 24), r64(WL_HANDLE), a, 4, 12, m, 0)
+        }
+        free(m)
+        Wlan.free(r64(WL_FREE), data)
+        look_at_wifi()
+        if r32(a + 16) == WIFI_ON { 1 } else { 0 }
+    } }
+}
+
+// ---- connecting ----
+
+/// Makes any text safe between two tags.
+fn in_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;") }
+/// Whether a password can be right for a network at all: 8 to 63 letters, or a key of 64 hex digits. WPA3 takes any.
+fn is_wifi_password(auth: u32, password: str) -> bool {
+    if auth == 9 { return !password.is_empty() && password.len() <= 63 }
+    if password.len() == 64 { return is_key(password) }
+    if password.len() < 8 || password.len() > 63 { return false }
+    for i in 0..password.len() { if password.byte(i) < 32 || password.byte(i) > 126 { return false } }
+    true
+}
+fn is_key(text: str) -> bool {
+    for i in 0..text.len() { let c = text.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    text.len() == 64
+}
+/// What Windows has to know to join a network, in its own format. Windows keeps it, with the password encrypted. One without a
+/// password is never joined by itself later: anyone could put up another one with that name.
+fn wifi_profile(name: str, hex: str, auth: u32, cipher: u32, password: str) -> str {
+    let locked = auth == 4 || auth == 7 || auth == 9
+    let how = match auth { 4 => "WPAPSK", 7 => "WPA2PSK", 9 => "WPA3SAE", 10 => "OWE", _ => "open" }
+    let code = if auth == 1 { "none" } else { match cipher { 2 => "TKIP", 9 => "GCMP256", _ => "AES" } }
+    let key = if !locked { "" } else { "<sharedKey><keyType>${if auth != 9 && is_key(password) { "networkKey" } else { "passPhrase" }}</keyType><protected>false</protected><keyMaterial>${in_xml(password)}</keyMaterial></sharedKey>" }
+    "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>${in_xml(name)}</name><SSIDConfig><SSID><hex>${std.text.upper(hex)}</hex></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>${if locked { "auto" } else { "manual" }}</connectionMode><MSM><security><authEncryption><authentication>$how</authentication><encryption>$code</encryption><useOneX>false</useOneX></authEncryption>$key</security></MSM></WLANProfile>"
+}
+/// Begins to join a network. 0: it has begun. 1: it needs a password, or that can't be the right one. 2: it takes more than a
+/// password. 3: Windows refused.
+@export("at_wifi_join")
+pub fn at_wifi_join(adapter: [u8], ssid: [u8], password: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Api, Net, Setup, Wlan } {
+        ready()
+        let typed = std.text.from_utf8_lossy(password)
+        let r = join_wifi(std.text.from_utf8_lossy(adapter), std.text.from_utf8_lossy(ssid), typed)
+        std.text.zeroize(mut typed)
+        r
+    } }
+}
+fn join_wifi(adapter: str, hex: str, password: str) -> u32 needs { std.Unsafe, Api, Net, Setup, Wlan } {
+    look_at_wifi()
+    let a = wifi_at(adapter_guid(adapter))
+    let .Some(bytes) = from_hex(hex) else { return 3 }
+    if a == 0 { return 3 }
+    let list: u64 = 0
+    if Wlan.around(r64(WL_OPEN + 40), r64(WL_HANDLE), a, 0, 0, mut list) != 0 { return 3 }
+    let auth: u32 = 0
+    let cipher: u32 = 0
+    let saved: str = "" // the profile that Windows has for it
+    for i in 0..std.num.min(r32(list), 500).to_u64() {
+        let n = list + 8 + i * 628
+        if r32(n + 512).to_u64() != bytes.len() || r32(n + 548) != 1 || hex_of(n + 516, bytes.len()) != hex { continue }
+        auth = r32(n + 612)
+        cipher = r32(n + 616)
+        if r32(n + 620) & 2 != 0 && saved.is_empty() { saved = text_at(n) }
+    }
+    Wlan.free(r64(WL_FREE), list)
+    if auth == 0 { return 3 } // gone meanwhile
+    let new = saved.is_empty() || !password.is_empty()
+    if new {
+        let lock = wifi_lock(auth, cipher)
+        if lock == "other" { return 2 }
+        if lock == "password" && !is_wifi_password(auth, password) { return 1 }
+        let name = if saved.is_empty() { ssid_text(bytes) } else { saved.clone() }
+        let text = wifi_profile(name, hex, auth, cipher, password)
+        let w = wide(text)
+        let why: u32 = 0
+        let r = Wlan.set_profile(r64(WL_OPEN + 48), r64(WL_HANDLE), a, 0, addr_of16(w.view_of()), 0, 1, 0, mut why)
+        std.text.zeroize(mut text)
+        let _ = Api.fill(addr_of16(w.view_of()), 0, w.len() * 2) // the password was in there
+        keep(w)
+        if r != 0 { return 3 }
+        w32(J_NEW, if saved.is_empty() { 1 } else { 0 })
+        saved = name
+    } else { w32(J_NEW, 0) }
+    let _ = Api.copy(WL_JOIN, a, 16)
+    w32(J_SSID, bytes.len().to_u32())
+    for i in 0..bytes.len() { w8(J_SSID + 4 + i, bytes[i]) }
+    let w = wide(saved)
+    let _ = Api.copy(J_PROFILE, addr_of16(w.view_of()), std.num.min(w.len(), 255) * 2)
+    w16(J_PROFILE + std.num.min(w.len(), 255) * 2, 0)
+    keep(w)
+    w64(J_SINCE, Api.tick())
+    w32(J_TRIED, 0)
+    let m = alloc(40)
+    w64(m + 8, J_PROFILE)
+    w32(m + 32, 1)
+    let r = Wlan.connect(r64(WL_OPEN + 64), r64(WL_HANDLE), a, m, 0)
+    free(m)
+    if r != 0 { give_up_joining(); return 3 }
+    0
+}
+/// A profile that was made for a network that couldn't be joined goes again, or Windows would keep trying a wrong password.
+fn give_up_joining() needs { std.Unsafe, Api, Setup, Wlan } {
+    if r32(J_NEW) != 0 && wlan_ready() { let _ = Wlan.drop_profile(r64(WL_OPEN + 56), r64(WL_HANDLE), WL_JOIN, J_PROFILE, 0) }
+    w64(J_SINCE, 0)
+}
+/// What became of it, from what the adapter does (1: connected, 4: not, 5 to 7: on its way) and to which network. 0: still
+/// joining. 1: joined. 2: it didn't work.
+fn joined(state: u32, right: bool, tried: bool, ms: u64) -> u32 {
+    if state == 1 && right { return 1 }
+    if ms > 30000 || (ms > 3000 && tried && (state == 4 || state == 1)) { return 2 }
+    0
+}
+/// The same for the network that is being joined, or 3 if none is.
+@export("at_wifi_joined")
+pub fn at_wifi_joined() -> u32 {
+    provide { std.Unsafe } { provide { Api, Setup, Wlan } {
+        ready()
+        if r64(J_SINCE) == 0 { return 3 }
+        let state: u32 = 4
+        let right = false
+        let list: u64 = 0
+        if wlan_ready() {
+            if Wlan.adapters(r64(WL_OPEN + 8), r64(WL_HANDLE), 0, mut list) == 0 {
+                for i in 0..std.num.min(r32(list), 64).to_u64() { if guid_text(list + 8 + i * 532) == guid_text(WL_JOIN) { state = r32(list + 8 + i * 532 + 528) } }
+                Wlan.free(r64(WL_FREE), list)
+            }
+            let size: u32 = 0
+            let data: u64 = 0
+            if state == 1 {
+                if Wlan.query(r64(WL_OPEN + 16), r64(WL_HANDLE), WL_JOIN, 7, 0, mut size, mut data, 0) == 0 { // the connection: its network's name is at 520
+                    let n = r32(J_SSID).to_u64()
+                    right = r32(data + 520) == r32(J_SSID) && hex_of(data + 524, n) == hex_of(J_SSID + 4, n)
+                    Wlan.free(r64(WL_FREE), data)
+                }
+            }
+        }
+        if state >= 5 && state <= 7 { w32(J_TRIED, 1) }
+        let r = joined(state, right, r32(J_TRIED) != 0, age(Api.tick(), r64(J_SINCE)))
+        if r == 1 { w64(J_SINCE, 0) } else if r == 2 { give_up_joining() }
+        r
+    } }
+}
+/// Windows' own list of networks (0), or its setting for who may see them (1). Explorer opens it, as the user.
+@export("at_wifi_page")
+pub fn at_wifi_page(which: u32) { provide { std.Unsafe, Api } { open_page(if which == 0 { "ms-availablenetworks:" } else { "ms-settings:privacy-location" }) } }

@@ -7,6 +7,7 @@ fn text_of(buf: Vec<u8>, n: u64) -> str { std.text.from_utf8_lossy(buf.view_of()
 
 /// Call before a change, so that it can be undone.
 fn State.mark(mut s: State) {
+    if s.frames.is_empty() { s.measure() }
     let now = graph.write(s.g)
     if !s.undo.is_empty() { if s.undo[s.undo.len() - 1] == now { return } }
     if s.undo.len() >= 60 { let _ = try s.undo.remove(0) }
@@ -14,9 +15,10 @@ fn State.mark(mut s: State) {
 }
 /// Call after a change.
 fn State.changed(mut s: State) needs { Engine } {
+    s.make_room()
     s.sync()
     if s.fitting { s.fit() }
-    Engine.save(graph.write(s.g))
+    if Engine.save(graph.write(s.g)) == 0 { s.note = "Windows didn't let OpenXNode save this canvas in %APPDATA%\\OpenXNode." }
 }
 fn State.undo_last(mut s: State) needs { Engine } {
     let now = graph.write(s.g)
@@ -25,18 +27,25 @@ fn State.undo_last(mut s: State) needs { Engine } {
         if back == now || back.is_empty() { continue }
         let g = graph.read(back)
         for i in 0..g.nodes.len() {
-            if graph.index_of(s.g, g.nodes[i].id) is .Some(k) { g.nodes[i].on = s.g.nodes[k].on }
+            if graph.index_of(s.g, g.nodes[i].id) is .Some(k) { g.nodes[i].on = s.g.nodes[k].on; g.nodes[i].turn = s.g.nodes[k].turn }
         }
         s.g = move g
+        s.frames = [] // everything was where it belongs
         s.note = "Undone."
         s.changed()
         return
     }
     s.note = "Nothing to undo."
 }
+/// Where the nodes go that a menu adds, which are those from the place `known` in the list on. A menu that was opened inside a
+/// group puts them into it, and the one of the bar where there is room.
+fn State.place_new(mut s: State, known: u64) {
+    match s.adding { .Nowhere => {}, .At(x, y) => graph.enter_new(mut s.g, known, x, y), .Bar => graph.put_aside(mut s.g, known) }
+}
 fn State.new_node(mut s: State, kind: graph.Kind, x: f32, y: f32) -> u64 needs { Engine } {
     s.mark()
     let id = graph.add(mut s.g, kind, x, y)
+    s.place_new(s.g.nodes.len() - 1)
     s.pick(id)
     s.changed()
     id
@@ -61,11 +70,12 @@ fn State.duplicate(mut s: State, ids: Vec<u64>) needs { Engine } {
     s.mark()
     s.chosen = graph.copy_nodes(mut s.g, ids)
     s.selected = if s.chosen.is_empty() { 0 } else { s.chosen[s.chosen.len() - 1] }
+    let new = s.chosen.clone()
+    graph.adopt(mut s.g, new) // copies of nodes in an open group lie in it as well
     s.changed()
 }
 /// Deletes a whole row in one go, so that one undo brings it back.
-fn State.delete_row(mut s: State, id: u64) needs { Engine } {
-    let row = graph.row_of(s.g, id)
+fn State.delete_row(mut s: State, row: Vec<u64>) needs { Engine } {
     if row.is_empty() { return }
     s.mark()
     for n in row { graph.remove(mut s.g, n) }
@@ -135,44 +145,53 @@ fn State.switch_off(mut s: State, connect: u64, why: str) {
 }
 /// Has the engine start a VPN, or go on with another file. Gives what is wrong with the file, or nothing.
 fn State.start(mut s: State, v: graph.Session) -> str needs { Engine } {
+    let many = graph.too_many(v)
+    if !many.is_empty() { return many }
     let nets = graph.is_net_line(v.path)
     let c = profile.Cleaned { config: v.path.clone() } // the engine finds the networks by their names
     if !nets {
         let buf = Vec.filled<u8>(1_048_576, 0)
         let n = Engine.read(v.path, mut buf)
-        if n == 0 { return "Can't read ${graph.short_name(v.path)}. Choose the file again." }
-        c = profile.clean(text_of(buf, n))
+        if n > 0 { c = profile.clean(text_of(buf, n)) } else { c.problem = "Can't read ${graph.short_name(v.path)}. Choose the file again." }
     }
-    if !c.problem.is_empty() { return c.problem.clone() }
+    if !c.problem.is_empty() {
+        let running = false
+        for r in s.runs { if r.id == v.id { running = true } }
+        if running || !s.opts.guard { return c.problem.clone() } // one that runs already goes on as it was
+        c.config = "$NO_PROFILE${c.problem}" // with the kill switch, its apps stay offline until the user decides
+    }
     let apps = graph.lines(v)
-    let code = Engine.start(v.id, v.via, c.config, if nets { "networks" } else { v.path }, apps)
+    let code = Engine.start(v.id, v.via, c.config, if nets { "networks" } else { v.path }, graph.moved(v))
     if code == 1 { return "" } // still closing: the next check tries again
     if code != 0 { return "Too many VPNs are running. Disconnect one first." }
     s.runs.retain { r => r.id != v.id }
     s.runs.push(graph.Run { id: v.id, path: v.path.clone(), apps: move apps, via: v.via })
-    if !c.ignored.is_empty() { s.note = "Ignored in this profile: ${std.text.join(c.ignored, ", ")}" }
+    if c.ignored.contains("static-challenge") { s.note = "This VPN asks for a one-time code, which OpenXNode can't send yet. Signing in may fail." }
+    else if !c.ignored.is_empty() { s.note = "Ignored in this profile: ${std.text.join(c.ignored, ", ")}" }
     ""
 }
-/// Another try for the VPNs of a Connect node that have failed. Their apps stay blocked meanwhile.
-fn State.try_again(mut s: State, connect: u64) needs { Engine } {
+/// Another try for the VPNs of a Connect node that have failed, or for only one profile's. Their apps stay blocked meanwhile.
+fn State.try_again(mut s: State, connect: u64, only: u64) needs { Engine } {
     let ids: Vec<u64> = []
     for r in s.runs { ids.push(r.id) }
     for v in graph.sessions(s.g, ids).0 {
-        if v.connect != connect || !has_failed(s.engine_of(v.id)) { continue }
+        if (only == 0 && v.connect != connect) || (only != 0 && v.profile != only) || !has_failed(s.engine_of(v.id)) { continue }
         let why = s.start(v)
         if !why.is_empty() { s.note = why }
     }
 }
-fn State.keep_running(mut s: State) needs { Engine } {
+fn State.keep_running(mut s: State) needs { Engine, Window } {
     let ids: Vec<u64> = []
     for r in s.runs { ids.push(r.id) }
     let found = graph.sessions(s.g, ids)
     let busy: Vec<u64> = []
     for v in found.0 { if is_active(Engine.state(v.id)) { busy.push(v.id) } }
+    let rules = graph.dns_rules(s.g, found.0) // first, so that no lookup of a new group goes elsewhere
+    if rules != s.dns_told { if Engine.set_dns(rules) == 0 { s.note = "That is more DNS servers at once than OpenXNode can use." }; s.dns_told = rules }
     for step in graph.steps(s.runs, found.0, busy) {
         match step {
             .Stop(id) => {
-                if s.now_exposed(id, found.0) is .Some(app) { s.note = if graph.is_net(s.g, graph.profile_of(id)) { "$app uses Windows' own choice of network again." } else { "$app is off the VPN and uses your normal internet now." } }
+                if s.now_exposed(id, found.0) is .Some(app) { s.note = if graph.is_net(s.g, graph.profile_of(id)) { "$app uses Windows' own choice of network again." } else if s.only_dns(id) { "$app asks Windows' own DNS server again." } else { "$app is off the VPN and uses your normal internet now." } }
                 Engine.stop(id)
                 s.runs.retain { r => r.id != id }
             }
@@ -183,17 +202,20 @@ fn State.keep_running(mut s: State) needs { Engine } {
                     if why.is_empty() { continue }
                     let running = false
                     for i in 0..s.runs.len() { if s.runs[i].id == id { running = true; s.runs[i].path = v.path.clone(); s.runs[i].via = v.via } }
-                    if running { s.note = why } else { s.switch_off(v.connect, why) } // one that runs already goes on as it was
+                    if running { s.note = why } else {
+                        s.switch_off(v.connect, why) // one that runs already goes on as it was
+                        if s.opts.notify { Window.notify("VPN couldn't start", "${v.name}: $why Its apps use your normal internet.") } // the tray hears it too, not only the window
+                    }
                 }
-                if found.1 is .Some(c) { s.note = clash_note(c) }
             }
             .Apps(id) => {
                 for v in found.0 {
                     if v.id != id { continue }
+                    let many = graph.too_many(v)
+                    if !many.is_empty() { s.note = "$many Those added last aren't on it."; continue } // it keeps the apps it has
                     let apps = graph.lines(v)
-                    Engine.set_apps(id, apps)
+                    Engine.set_apps(id, graph.moved(v))
                     for i in 0..s.runs.len() { if s.runs[i].id == id { s.runs[i].apps = apps.clone() } }
-                    if found.1 is .Some(c) { s.note = clash_note(c) }
                 }
             }
         }
@@ -206,14 +228,18 @@ fn State.keep_running(mut s: State) needs { Engine } {
         for v in found.0 { if v.connect == id { any = true } }
         if any { continue }
         s.g.nodes[i].on = false
-        if found.1 is .Some(c) { s.note = clash_note(c) }
     }
+    let told: str = ""
+    if found.1 is .Some(c) { if graph.index_of(s.g, c.connect) is .Some(i) { told = clash_note(c, s.g.nodes[i].on) } }
+    if told != s.clash_told { if !told.is_empty() { s.note = told.clone() }; s.clash_told = told }
+    s.want = found.0.clone()
 }
-fn clash_note(c: graph.Clash) -> str { "${c.app} is already on the VPN for ${c.used_by}. ${if c.app == "The whole PC" { "It" } else { "An app" }} can only use one at a time." }
+/// `more`: the group that had the app is still on, because it has others as well.
+fn clash_note(c: graph.Clash, more: bool) -> str { if more { "${c.app} is with ${c.used_by} now. It goes back to ${c.from} when you turn that off." } else { "${c.app} is with ${c.used_by} now, so ${c.from} was disconnected." } }
 /// The VPN that has the whole PC: its number, and the apps that stay off it.
 fn State.whole(s: State) -> Option<(u64, Vec<str>)> {
     for r in s.runs {
-        if !graph.has_whole(r.apps) { continue }
+        if !graph.has_whole(r.apps) || r.path == graph.ONLY_DNS { continue }
         let out: Vec<str> = []
         let after = false
         for a in r.apps.split("\n") { if a == "*" { after = true } else if after { out.push(graph.short_name(a)) } }
@@ -229,7 +255,7 @@ fn State.now_exposed(s: State, id: u64, want: Vec<graph.Session>) -> Option<str>
         if r.id != id { continue }
         for app in r.apps.split("\n") {
             let kept = app.is_empty() // one that others go through has none
-            for v in want { if (v.whole && !graph.holds(v.out, app)) || graph.holds(v.apps, app) { kept = true } }
+            for v in want { if v.path == graph.ONLY_DNS && r.path != graph.ONLY_DNS { continue }; if (v.whole && !graph.holds(v.out, app)) || graph.holds(v.apps, app) { kept = true } }
             if app == "*" { return if kept { .None } else { .Some("This PC") } }
             if !kept { return .Some(graph.short_name(app)) }
         }
@@ -253,6 +279,7 @@ fn State.poll(mut s: State, seconds: f32) -> bool needs { Engine, Window } {
     }
     n = Engine.picked(KIND_APP, mut buf)
     if n > 0 { let id = s.picking; s.add_app(id, text_of(buf, n)); changed = true }
+    for kind in [KIND_OPEN, KIND_SAVE] { n = Engine.picked(kind, mut buf); if n > 0 { let path = text_of(buf, n); if kind == KIND_SAVE { s.save_file(path) } else { s.open_canvas(path) }; changed = true } }
     s.serve()
     s.keep_running()
     let now_at = Window.now()
@@ -265,12 +292,14 @@ fn State.poll(mut s: State, seconds: f32) -> bool needs { Engine, Window } {
         for id in graph.sessions_of(s.g, a.id) { if !ids.contains(id) { ids.push(id) } }
     }
     if s.see_networks(now_at) { changed = true }
+    if s.see_wifi(now_at) { changed = true }
     let live: Vec<Live> = []
     for id in ids {
         n = Engine.message(id, mut buf)
         let said = read_lines(text_of(buf, n))
         s.mark_spares(graph.profile_of(id), mut said.1)
-        let now = Live { id, engine: Engine.state(id), message: said.0.clone(), lines: said.1.clone(), conns: Engine.count(id, 0), bytes: Engine.count(id, 1), since: now_at }
+        let pool = s.is_pool(id)
+        let now = Live { id, engine: Engine.state(id), message: said.0.clone(), lines: if pool { [] } else { said.1.clone() }, vpns: if pool { said.1.clone() } else { [] }, conns: Engine.count(id, 0), bytes: Engine.count(id, 1), since: now_at }
         if s.live_of(id) is .Some(k) {
             let old = s.live[k]
             if old.engine == ON { now.since = old.since }
@@ -307,7 +336,7 @@ fn State.look_at_networks(mut s: State, now: f64) -> bool needs { Engine } {
     let all = read_networks(text_of(buf, n))
     s.nets_at = now
     let same = all.len() == s.nets.len()
-    if same { for i in 0..all.len() { if all[i].name != s.nets[i].name || all[i].up != s.nets[i].up || all[i].speed != s.nets[i].speed { same = false } } }
+    if same { for i in 0..all.len() { if all[i].name != s.nets[i].name || all[i].up != s.nets[i].up || all[i].off != s.nets[i].off || all[i].speed != s.nets[i].speed { same = false } } }
     s.nets = move all
     !same
 }
@@ -330,6 +359,7 @@ fn State.new_combine(mut s: State, x: f32, y: f32) needs { Engine } {
     let names: Vec<str> = []
     for turn in 0..2u64 { for n in s.nets { if !names.contains(n.name) && ((turn == 0 && n.up) || (turn == 1 && names.len() < 2)) && names.len() < 4 { names.push(n.name.clone()) } } }
     s.mark()
+    let known = s.g.nodes.len()
     let id = graph.add(mut s.g, .Mix, x, y)
     let at = y
     for name in names {
@@ -342,17 +372,186 @@ fn State.new_combine(mut s: State, x: f32, y: f32) needs { Engine } {
         }
         let _ = graph.join(mut s.g, net, id)
     }
+    s.place_new(known)
     s.pick(id)
+    s.changed()
+}
+/// Wires the selected profiles into a new node that rotates them. If all of them lead to the same place, so does that.
+fn State.pool_chosen(mut s: State) needs { Engine } {
+    let all = s.chosen.clone()
+    let x: f32 = -1_000_000.0
+    let y: f32 = 1_000_000.0
+    let to: u64 = 0
+    for id in all {
+        let .Some(i) = graph.index_of(s.g, id) else { continue }
+        x = std.f32.max(x, s.g.nodes[i].x)
+        y = std.f32.min(y, s.g.nodes[i].y)
+        if graph.kind_of(s.g, graph.after(s.g, id)) == .Some(.Apps) { to = graph.after(s.g, id) }
+    }
+    s.mark()
+    let pool = graph.add(mut s.g, .Pool, x + graph.STEP_X, y)
+    for id in all { let _ = graph.join(mut s.g, id, pool) }
+    if to != 0 { // the group moves over to make room
+        s.g.wires.retain { w => !(w.to == to && all.contains(w.from)) }
+        let _ = graph.join(mut s.g, pool, to)
+        if graph.index_of(s.g, to) is .Some(i) {
+            let by = x + graph.STEP_X * 2.0 - s.g.nodes[i].x
+            if by > 0.0 {
+                s.g.nodes[i].x = s.g.nodes[i].x + by
+                if graph.index_of(s.g, graph.after(s.g, to)) is .Some(c) { s.g.nodes[c].x = s.g.nodes[c].x + by }
+            }
+        }
+    }
+    let group = graph.group_of(s.g, all[0])
+    let same = true
+    for id in all { if graph.group_of(s.g, id) != group { same = false } }
+    if same { graph.go_along(mut s.g, pool, all[0]) }
+    s.pick(pool)
     s.changed()
 }
 fn State.network_menu(mut s: State, id: u64, sx: f32, sy: f32) needs { Engine } {
     let _ = s.look_at_networks(s.nets_at)
-    let items: Vec<Item> = []
-    for n in s.nets { items.push(Item { label: n.name.clone(), hint: if n.up { "connected" } else { "not connected" }, pick: .Network(n.name.clone(), n.what.clone()) }) }
-    if items.is_empty() { s.note = "Windows shows no network on this PC."; return }
+    if s.nets.is_empty() { s.note = "Windows shows no network on this PC."; return }
+    let items: Vec<Item> = [Item { label: "Networks of this PC", pick: .Caption }]
+    let wifi: u32 = 9
+    for n in s.nets {
+        items.push(Item { label: n.name.clone(), hint: if n.off != 0 { "off" } else if n.up { "connected" } else { "not connected" }, pick: .Network(n.name.clone(), n.what.clone()) })
+        if n.what == "wifi" { wifi = std.num.min(wifi, n.off) }
+    }
+    if wifi < 2 {
+        items.push(Item { label: "Wi-Fi", pick: .Caption })
+        items.push(if wifi == 1 { Item { label: "Turn on Wi-Fi", pick: .WifiOn } } else { Item { label: "Choose a Wi-Fi network", pick: .WifiList } })
+    }
     s.open_menu(sx, sy, id, move items)
 }
+
+// ---- Wi-Fi ----
+
+/// The Wi-Fi adapter that a node is about: its own, or else the first of this PC.
+fn State.wifi_adapter(s: State, id: u64) -> str {
+    let first: str = ""
+    for n in s.nets {
+        if n.what != "wifi" { continue }
+        if graph.index_of(s.g, id) is .Some(k) { if std.text.eq_ignore_ascii_case(n.name, s.g.nodes[k].path) { return n.name.clone() } }
+        if first.is_empty() { first = n.name.clone() }
+    }
+    first
+}
+fn State.turn_on_wifi(mut s: State, id: u64, sx: f32, sy: f32) needs { Engine, Window } {
+    if Engine.wifi_on(s.wifi_adapter(id)) == 0 { s.note = "Windows couldn't turn Wi-Fi on. Look for a Wi-Fi switch on this PC, or airplane mode."; return }
+    let _ = s.look_at_networks(-100.0)
+    s.show_wifi(id, sx, sy)
+}
+/// Opens the list of Wi-Fi networks around. It fills up while Windows is still looking.
+fn State.show_wifi(mut s: State, id: u64, sx: f32, sy: f32) needs { Engine, Window } {
+    let now = Window.now()
+    s.wifi = Wifi { node: id, adapter: s.wifi_adapter(id), looked: now, scanned: now, wrong: s.wifi.wrong.clone(), hex: s.wifi.hex.clone(), name: s.wifi.name.clone(), joining: s.wifi.joining }
+    let items = wifi_items(s.ask_wifi(true), [])
+    if items.len() > 1 { if items[1].pick == .WifiPage(0) { s.note = "Windows shows Wi-Fi names to apps only while Location is on in its settings. OpenXNode doesn't use your location." } }
+    s.open_menu(sx, sy, id, move items)
+}
+fn State.ask_wifi(s: State, scan: bool) -> str needs { Engine } {
+    let buf = Vec.filled<u8>(65536, 0)
+    let n = Engine.wifi(s.wifi.adapter, if scan { 1 } else { 0 }, mut buf)
+    text_of(buf, n)
+}
+/// Keeps an open list current, and sees whether a network that was chosen is there yet. True if something is new.
+fn State.see_wifi(mut s: State, now: f64) -> bool needs { Engine } {
+    let changed = false
+    if s.wifi.joining {
+        match Engine.wifi_joined() {
+            0 => {}
+            1 => { s.wifi.joining = false; s.wifi.wrong = ""; s.note = "Connected to ${s.wifi.name}."; s.nets_at = -100.0; changed = true }
+            _ => { s.wifi.joining = false; s.wifi.wrong = s.wifi.hex.clone(); s.note = "Couldn't connect to ${s.wifi.name}. Its password may be wrong, or it is too far away. Choose it again to retry."; changed = true }
+        }
+    }
+    let .Some(open) = s.menu else { return changed }
+    if open.closing || open.node != s.wifi.node || now - s.wifi.looked < 1.4 { return changed }
+    let is_it = false // the list, and not another menu of the same node
+    for i in open.items { if i.pick is .Wifi(_, _, _) { is_it = true } }
+    if open.items.len() == 1 && open.items[0].pick == .Caption { is_it = true }
+    if !is_it { return changed }
+    let scan = now - s.wifi.scanned > 12.0
+    s.wifi.looked = now
+    if scan { s.wifi.scanned = now }
+    let items = wifi_items(s.ask_wifi(scan), open.items)
+    let same = items.len() == open.items.len()
+    if same { for i in 0..items.len() { if items[i].label != open.items[i].label || items[i].hint != open.items[i].hint { same = false } } }
+    if same { return changed }
+    let m = open.clone()
+    m.items = move items
+    m.y = std.f32.clamp(m.y, 8.0, std.f32.max(8.0, s.h - BAR_H - m.height() - 6.0))
+    let most = std.f32.max(m.top_of(m.items.len()) + 12.0 - m.height(), 0.0)
+    m.scroll = std.f32.min(m.scroll, most)
+    m.scroll_to = std.f32.min(m.scroll_to, most)
+    s.menu = .Some(move m)
+    true
+}
+/// A network from the list was chosen. One that Windows doesn't know yet may need its password first.
+fn State.choose_wifi(mut s: State, id: u64, hex: str, name: str, lock: str, hint: str) needs { Engine, Window } {
+    let .Some(k) = graph.index_of(s.g, id) else { return }
+    if !std.text.eq_ignore_ascii_case(s.g.nodes[k].path, s.wifi.adapter) { s.mark(); s.g.nodes[k].path = s.wifi.adapter.clone(); s.changed() }
+    if hint == "connected" { s.note = "$name is connected already."; return }
+    s.wifi.node = id
+    s.wifi.hex = hex.clone()
+    s.wifi.name = name.clone()
+    let saved = hint == "saved"
+    if lock == "password" && (!saved || s.wifi.wrong == hex) {
+        let .Some(at) = s.look(id) else { return }
+        s.wifi.typing = true
+        s.note = "Type the password of $name and press Enter. Windows keeps it, not OpenXNode."
+        Window.view(s.x, s.y, s.z)
+        Window.edit(s.looks[at].x + 12.0, s.looks[at].y + 33.0, graph.W - 24.0, 22.0, "", 14.0, 64 | SECRET)
+        return
+    }
+    s.join_wifi("")
+}
+fn State.join_wifi(mut s: State, password: str) needs { Engine } {
+    let name = s.wifi.name.clone()
+    match Engine.wifi_join(s.wifi.adapter, s.wifi.hex, password) {
+        0 => { s.wifi.joining = true; s.note = "Connecting to $name..." }
+        1 => s.note = "That can't be the password of $name. It has 8 letters or more."
+        2 => { s.note = "$name asks for more than a password, so connect to it in Windows' own list."; Engine.wifi_page(0) }
+        _ => s.note = "Windows couldn't connect to $name."
+    }
+}
+/// DNS servers that are open to everyone, each with its second address.
+fn State.server_menu(mut s: State, id: u64, sx: f32, sy: f32) {
+    let items: Vec<Item> = [
+        Item { label: "Type an address...", hint: "your own", pick: .TypeServer }
+        Item { label: "Cloudflare", hint: "1.1.1.1", pick: .Server("Cloudflare", "1.1.1.1,1.0.0.1") }, Item { label: "Google", hint: "8.8.8.8", pick: .Server("Google", "8.8.8.8,8.8.4.4") }
+        Item { label: "Quad9", hint: "no malware", pick: .Server("Quad9", "9.9.9.9,149.112.112.112") }, Item { label: "AdGuard", hint: "no ads", pick: .Server("AdGuard", "94.140.14.14,94.140.15.15") }
+        Item { label: "AdGuard Family", hint: "no ads or adult", pick: .Server("AdGuard Family", "94.140.14.15,94.140.15.16") }
+        Item { label: "Cloudflare Family", hint: "no adult", pick: .Server("Cloudflare Family", "1.1.1.3,1.0.0.3") }
+    ]
+    s.open_menu(sx, sy, id, move items)
+}
+/// Lets the user type a DNS server's address where the node shows it.
+fn State.type_server(mut s: State, id: u64) needs { Window } {
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    let .Some(k) = s.look(id) else { return }
+    s.typing_at = id
+    Window.view(s.x, s.y, s.z)
+    Window.edit(s.looks[k].x + 12.0, s.looks[k].y + 33.0, graph.W - 24.0, 22.0, s.g.nodes[i].path.replace(",", ", "), 14.0, 60)
+}
+fn State.server_typed(mut s: State, typed: str) needs { Engine } {
+    let id = s.typing_at
+    s.typing_at = 0
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    if typed.trim().is_empty() { return }
+    let .Some(address) = graph.read_servers(typed) else { s.note = "That is no DNS server's address. It looks like 1.1.1.1, and a second one can follow after a comma."; return }
+    if address == s.g.nodes[i].path { return }
+    s.mark()
+    s.g.nodes[i].path = address
+    s.g.nodes[i].name = "" // it belonged to the old one
+    s.changed()
+}
 fn State.mode_menu(mut s: State, id: u64, sx: f32, sy: f32) {
+    if graph.kind_of(s.g, id) == .Some(.Pool) {
+        let two: Vec<Item> = [Item { label: "New IP each time", pick: .Use(.Turns) }, Item { label: "One VPN per site", pick: .Use(.Steady) }]
+        s.open_menu(sx, sy, id, move two)
+        return
+    }
     let items: Vec<Item> = [
         Item { label: "All at once", hint: "downloads", pick: .Use(.Speed) }, Item { label: "One per site", hint: "browsing", pick: .Use(.Steady) }
         Item { label: "Backup", hint: "if one fails", pick: .Use(.Backup) }
@@ -363,9 +562,17 @@ fn State.mode_menu(mut s: State, id: u64, sx: f32, sy: f32) {
 // ---- settings, the tray and updates ----
 
 /// The Connect nodes that the user switched on, without those that are on for a shortcut.
+/// The one that was switched on last comes last.
 fn State.switched_on(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
-    for n in s.g.nodes { if n.on && !s.lent.contains(n.id) { out.push(n.id) } }
+    let turns: Vec<u64> = []
+    for n in s.g.nodes {
+        if !n.on || s.lent.contains(n.id) { continue }
+        let at = out.len()
+        while at > 0 && turns[at - 1] > n.turn { at -= 1 }
+        let _ = try out.insert(at, n.id)
+        let _ = try turns.insert(at, n.turn)
+    }
     out
 }
 fn State.vpns_on(s: State) -> u64 {
@@ -407,9 +614,8 @@ fn State.toggle(mut s: State, i: u64) needs { Engine, Window } {
             if s.startup != want { s.note = "Windows didn't accept that change." }
         }
         2 => s.opts.tray = !s.opts.tray
-        3 => s.opts.reconnect = !s.opts.reconnect
-        4 => s.opts.notify = !s.opts.notify
-        5 => { s.opts.motion = !s.opts.motion; s.motion = s.opts.motion && Window.motion() != 0 }
+        3 => s.opts.notify = !s.opts.notify
+        4 => { s.opts.motion = !s.opts.motion; s.motion = s.opts.motion && Window.motion() != 0 }
         _ => { s.opts.update = !s.opts.update; if s.opts.update { Engine.update(1) } }
     }
     Engine.save_options(options.write(s.opts))
@@ -427,8 +633,9 @@ fn State.keep_outside(mut s: State) -> bool needs { Engine, Window } {
     if on != s.opts.on { s.opts.on = move on; Engine.save_options(options.write(s.opts)) }
     let vpns: u64 = 0
     let nets = false
-    for l in s.live { if l.engine == ON { if l.lines.is_empty() { vpns += 1 } else { nets = true } } }
-    let tip = if vpns == 0 && nets { "OpenXNode: your networks are set" } else if vpns == 0 { "OpenXNode: off" } else if vpns == 1 { "OpenXNode: 1 VPN is on" } else { "OpenXNode: $vpns VPNs are on" }
+    let dns = false
+    for l in s.live { if s.is_pool(l.id) { continue }; if l.engine == ON && s.only_dns(l.id) { dns = true; continue }; if l.engine == ON { if l.lines.is_empty() { vpns += 1 } else { nets = true } } }
+    let tip = if vpns == 0 && nets { "OpenXNode: your networks are set" } else if vpns == 0 && dns { "OpenXNode: your DNS server is set" } else if vpns == 0 { "OpenXNode: off" } else if vpns == 1 { "OpenXNode: 1 VPN is on" } else { "OpenXNode: $vpns VPNs are on" }
     let any: u32 = if s.vpns_on() > 0 { 1 } else { 0 }
     let whole = "$tip|$any"
     if whole != s.tip { Window.tray(tip, any); s.tip = whole }
@@ -443,7 +650,7 @@ fn State.keep_outside(mut s: State) -> bool needs { Engine, Window } {
 }
 /// A Windows notification for a VPN that changed while the user was looking elsewhere.
 fn State.tell(s: State, old: u32, now: Live) needs { Window } {
-    if !s.opts.notify || old == now.engine { return }
+    if !s.opts.notify || old == now.engine || (s.only_dns(now.id) && now.engine != ERROR) || graph.is_pooled(s.g, now.id) { return }
     if !now.lines.is_empty() {
         if now.engine == RECONNECTING { Window.notify("No network left", now.message) }
         if now.engine == ON && old == RECONNECTING { Window.notify("Network is back", "Its apps use ${and_list(working(now.lines))} again.") }
@@ -485,6 +692,7 @@ fn State.disconnect_all(mut s: State) { s.lent = []; for i in 0..s.g.nodes.len()
 fn State.node_hits(s: State, n: graph.Node) -> Vec<Hit> {
     let out: Vec<Hit> = []
     let .Some(k) = s.look(n.id) else { return out }
+    if s.looks[k].veil > 0.5 { return out }
     let x = s.looks[k].x
     let y = s.looks[k].y
     let h = graph.height(s.g, n)
@@ -501,13 +709,33 @@ fn State.node_hits(s: State, n: graph.Node) -> Vec<Hit> {
             out.push(Hit { x: x + 12.0, y: y + h - 40.0, w: graph.W - 24.0, h: 30.0, act: .AddApp(n.id) })
         }
         .Connect => {
+            out.push(Hit { x: x + 8.0, y: y + h - 73.0, w: graph.W - 16.0, h: 26.0, act: .Auto(n.id) })
             let failed = has_failed(s.connect_state(n.id))
             if failed { out.push(Hit { x: x + 12.0, y: y + h - 41.0, w: HALF, h: 31.0, act: .Again(n.id) }) }
             let left = if failed { graph.W - 12.0 - HALF } else { 12.0 }
             out.push(Hit { x: x + left, y: y + h - 41.0, w: graph.W - 12.0 - left, h: 31.0, act: .Go(n.id) })
         }
         .Hop => s.list_hits(n, x, y, mut out)
-        .Net => out.push(Hit { x: x + 12.0, y: y + 81.0, w: graph.W - 24.0, h: 30.0, act: .Choose(n.id) })
+        .Net => {
+            let help = !s.wifi_help(n).is_empty()
+            if help { out.push(Hit { x: x + 12.0, y: y + 81.0, w: HALF, h: 30.0, act: .Wifi(n.id) }) }
+            let left = if help { graph.W - 12.0 - HALF } else { 12.0 }
+            out.push(Hit { x: x + left, y: y + 81.0, w: graph.W - 12.0 - left, h: 30.0, act: .Choose(n.id) })
+        }
+        .Dns => {
+            if !n.path.is_empty() { out.push(Hit { x: x + 34.0, y: y + 32.0, w: name_box(graph.title(n), graph.W - 42.0), h: 26.0, act: .Rename(n.id) }) }
+            out.push(Hit { x: x + 12.0, y: y + 81.0, w: graph.W - 24.0, h: 30.0, act: .Choose(n.id) })
+        }
+        .Pool => { // its VPNs have no order
+            out.push(Hit { x: x + 8.0, y: y + 9.0, w: name_box(n.name, graph.W - 52.0), h: 26.0, act: .Rename(n.id) })
+            let all = graph.hops(s.g, n.id)
+            for i in 0..all.len() {
+                let top = y + graph.HEAD + i.to_f32() * graph.ROW
+                if has_failed(s.profile_state(all[i])) { out.push(Hit { x: x + graph.W - 80.0, y: top, w: 42.0, h: 30.0, act: .Retry(all[i]) }) }
+                out.push(Hit { x: x + graph.W - 38.0, y: top, w: 30.0, h: 30.0, act: .Unhop(n.id, i) })
+            }
+            out.push(Hit { x: x + 12.0, y: y + h - 41.0, w: graph.W - 24.0, h: 30.0, act: .How(n.id) })
+        }
         .Mix => { s.list_hits(n, x, y, mut out); out.push(Hit { x: x + 12.0, y: y + h - 41.0, w: graph.W - 24.0, h: 30.0, act: .How(n.id) }) }
     }
     out.push(Hit { x, y, w: graph.W, h, act: .Body(n.id) })
@@ -532,6 +760,7 @@ fn State.node_at(s: State, x: f32, y: f32) -> Option<u64> {
     for n in s.g.nodes {
         let .Some(k) = s.look(n.id) else { continue }
         let l = s.looks[k]
+        if l.veil > 0.5 { continue }
         if x < l.x || x >= l.x + graph.W || y < l.y || y >= l.y + graph.height(s.g, n) { continue }
         if n.id == s.selected { return .Some(n.id) }
         found = .Some(n.id) // later ones are in front
@@ -539,24 +768,36 @@ fn State.node_at(s: State, x: f32, y: f32) -> Option<u64> {
     found
 }
 fn State.act_at(s: State, sx: f32, sy: f32) -> Option<Act> {
+    if s.vault is .Some(_) {
+        let at = s.vault_at()
+        let y = at.1 + VAULT_H - 46.0
+        let hits: Vec<Hit> = [Hit { x: at.0 + VAULT_W - 120.0, y, w: 100.0, h: 30.0, act: .VaultGo }, Hit { x: at.0 + VAULT_W - 228.0, y, w: 100.0, h: 30.0, act: .VaultClose }, Hit { x: at.0 + 20.0, y: at.1 + 106.0, w: VAULT_W - 40.0, h: 34.0, act: .VaultField }]
+        return hit_at(hits, sx, sy)
+    }
     if s.panel_open() { return hit_at(s.panel_hits(), sx, sy) }
     if s.menu is .Some(m) {
         if m.closing { return .None }
         if sx < m.x || sx >= m.x + MENU_W || sy < m.y || sy >= m.y + m.height() { return .None }
-        let i = (sy - m.y - 6.0 + m.scroll) / MENU_ROW
-        return if i >= 0.0 && i.to_u64() < m.items.len() { .Some(.Item(i.to_u64())) } else { .None }
+        if m.row_at(sy - m.y) is .Some(i) { return .Some(.Item(i)) }
+        return .None
     }
     if s.over_shelf(sx, sy) { return hit_at(s.shelf_hits(), sx, sy) }
     if sy >= s.h - BAR_H {
         let y = s.h - BAR_H + 7.0
-        if s.library_button() && sx >= s.w - 348.0 && sx < s.w - 272.0 && sy >= y && sy < y + 28.0 { return .Some(.Library) }
-        let bar: Vec<Hit> = [Hit { x: s.w - 266.0, y, w: 66.0, h: 28.0, act: .Add }, Hit { x: s.w - 194.0, y, w: 66.0, h: 28.0, act: .Tidy }, Hit { x: s.w - 122.0, y, w: 66.0, h: 28.0, act: .Fit }, Hit { x: s.w - 50.0, y, w: 38.0, h: 28.0, act: .Settings }]
+        let by = s.bar_shift()
+        if s.library_button() && sx >= s.w - 410.0 - by && sx < s.w - 334.0 - by && sy >= y && sy < y + 28.0 { return .Some(.Library) }
+        if by > 0.0 && sx >= s.w - 266.0 && sx < s.w - 200.0 && sy >= y && sy < y + 28.0 { return .Some(.FoldAll) }
+        let bar: Vec<Hit> = [Hit { x: s.w - 328.0 - by, y, w: 56.0, h: 28.0, act: .Files }, Hit { x: s.w - 266.0 - by, y, w: 66.0, h: 28.0, act: .Add }, Hit { x: s.w - 194.0, y, w: 66.0, h: 28.0, act: .Tidy }, Hit { x: s.w - 122.0, y, w: 66.0, h: 28.0, act: .Fit }, Hit { x: s.w - 50.0, y, w: 38.0, h: 28.0, act: .Settings }]
         return hit_at(bar, sx, sy)
     }
     let p = s.world(sx, sy)
+    let card: Option<Act> = .None // cards lie on everything, and the later ones on the others
+    for g in s.sheets { if g.open <= 0.01 { if hit_at(s.sheet_hits(g), p.0, p.1) is .Some(a) { card = .Some(a) } } }
+    if card is .Some(_) { return card }
     for n in s.g.nodes { if n.id == s.selected { if hit_at(s.node_hits(n), p.0, p.1) is .Some(a) { return .Some(a) } } }
     let found: Option<Act> = .None
     for n in s.g.nodes { if hit_at(s.node_hits(n), p.0, p.1) is .Some(a) { found = .Some(a) } } // later ones are in front
+    if found is .None { for g in s.sheets { if hit_at(s.sheet_hits(g), p.0, p.1) is .Some(a) { found = .Some(a) } } }
     found
 }
 /// The plug near a place on the canvas: its node, and whether it is the right-hand one.
@@ -564,9 +805,10 @@ fn State.plug_at(s: State, x: f32, y: f32, within: f32) -> Option<(u64, bool)> {
     let best = within
     let found: Option<(u64, bool)> = .None
     for n in s.g.nodes {
+        if s.veil(n.id) > 0.3 { continue }
         for side in 0..2u64 {
             let out = side == 1
-            if (out && n.kind == .Connect) || (!out && n.kind == .Net) { continue }
+            if (out && n.kind == .Connect) || (!out && (n.kind == .Net || n.kind == .Dns)) { continue }
             let p = s.plug(n.id, out)
             let d = std.f32.hypot(p.0 - x, p.1 - y)
             if d < best { best = d; found = .Some((n.id, out)) }
@@ -579,6 +821,7 @@ fn State.cable_at(s: State, x: f32, y: f32) -> Option<(u64, f32)> {
     let best: f32 = 9.0 / s.z
     let found: Option<(u64, f32)> = .None
     for i in 0..s.cables.len() {
+        if s.wire_alpha(s.cables[i].wire) < 0.5 { continue }
         let n = rope.nearest(s.cables[i].rope, x, y)
         if n.0 < best { best = n.0; found = .Some((i, n.1)) }
     }
@@ -596,7 +839,8 @@ fn State.pull_out(mut s: State, i: u64, far_end: bool, x: f32, y: f32) {
     s.held = .Some(Held { node: if far_end { w.from } else { w.to }, out: far_end, x, y, was: .Some(w), rope: move r })
     s.drag = .Wire
 }
-fn State.grab(mut s: State, x: f32, y: f32) -> bool {
+/// Takes a plug or a wire in the hand. `over`: there is something else at that place, and a wire that runs behind it stays.
+fn State.grab(mut s: State, x: f32, y: f32, over: bool) -> bool {
     if s.plug_at(x, y, 15.0) is .Some(p) {
         for k in 0..s.cables.len() {
             let i = s.cables.len() - 1 - k
@@ -609,6 +853,7 @@ fn State.grab(mut s: State, x: f32, y: f32) -> bool {
         s.drag = .Wire
         return true
     }
+    if over { return false }
     if s.cable_at(x, y) is .Some(c) { s.pull_out(c.0, c.1 > 0.5, x, y); return true }
     false
 }
@@ -653,6 +898,8 @@ fn State.let_go(mut s: State) needs { Engine } {
             s.pick(id)
             let w = if h.out { graph.Wire { from: h.node, to: id } } else { graph.Wire { from: id, to: h.node } }
             let _ = graph.join(mut s.g, w.from, w.to)
+            graph.go_along(mut s.g, id, h.node)
+            graph.enter_at(mut s.g, id, h.x, h.y) // or else into the open group that it was dropped in
             s.changed()
             s.take_rope(w, h.rope)
             return
@@ -674,9 +921,9 @@ fn State.take_rope(mut s: State, w: graph.Wire, r: rope.Rope) {
 
 fn State.open_menu(mut s: State, sx: f32, sy: f32, node: u64, move items: Vec<Item>) {
     let p = s.world(sx, sy)
-    let m = Menu { x: sx, y: sy, items: move items, node, at_x: p.0, at_y: p.1, most: std.f32.clamp(std.f32.floor((s.h - 28.0) / MENU_ROW), 4.0, 12.0) }
+    let m = Menu { x: sx, y: sy, items: move items, node, at_x: p.0, at_y: p.1, most: std.f32.clamp(std.f32.floor((s.h - BAR_H - 26.0) / MENU_ROW), 4.0, 14.0) }
     m.x = std.f32.clamp(sx, 8.0, std.f32.max(8.0, s.w - MENU_W - 8.0))
-    m.y = std.f32.clamp(sy, 8.0, std.f32.max(8.0, s.h - m.height() - 8.0))
+    m.y = std.f32.clamp(sy, 8.0, std.f32.max(8.0, s.h - BAR_H - m.height() - 6.0)) // never over the bar
     s.menu = .Some(move m)
     s.hover = .None
 }
@@ -687,15 +934,23 @@ fn State.close_menu(mut s: State) {
     }
     s.hover = .None
 }
+/// What most people need, already wired, then the nodes one by one. Those that few need are behind the last item.
 fn State.add_menu(mut s: State, sx: f32, sy: f32) {
     let items: Vec<Item> = [
-        Item { label: "Whole row", hint: "wired", pick: .NewRow }, Item { label: "Profile library", hint: "from GitHub", pick: .Library }
-        Item { label: "VPN profile", pick: .NewNode(.Profile) }
-        Item { label: "Multi-hop", hint: "VPN over VPN", pick: .NewNode(.Hop) }
-        Item { label: "Network", hint: "Wi-Fi, Ethernet", pick: .NewNode(.Net) }, Item { label: "Combine networks", hint: "speed, backup", pick: .NewCombine }
-        Item { label: "Apps", pick: .NewNode(.Apps) }
-        Item { label: "Whole PC", hint: "every app", pick: .NewWhole }, Item { label: "Connect", pick: .NewNode(.Connect) }
-        Item { label: "Tidy up", pick: .Tidy }, Item { label: "Fit everything", hint: "F", pick: .Fit }, Item { label: "Undo", hint: "Ctrl+Z", pick: .Undo }
+        Item { label: "Ready to use", pick: .Caption }
+        Item { label: "VPN for some apps", pick: .NewRow }, Item { label: "VPN for the whole PC", pick: .NewWholeRow }, Item { label: "Find VPN profiles", hint: "library", pick: .Library }
+        Item { label: "Single nodes", pick: .Caption }
+        Item { label: "VPN profile", pick: .NewNode(.Profile) }, Item { label: "Apps", pick: .NewNode(.Apps) }, Item { label: "Connect", pick: .NewNode(.Connect) }
+        Item { label: "Network", hint: "Wi-Fi, cable", pick: .NewNode(.Net) }, Item { label: "DNS server", pick: .NewDns }
+        Item { label: "More nodes", hint: "multi-hop, rotate", pick: .MoreNodes }
+    ]
+    s.open_menu(sx, sy, 0, move items)
+}
+fn State.more_menu(mut s: State, sx: f32, sy: f32) {
+    let items: Vec<Item> = [
+        Item { label: "More nodes", pick: .Caption }
+        Item { label: "Whole PC", hint: "every app", pick: .NewWhole }, Item { label: "Multi-hop", hint: "VPN in a VPN", pick: .NewNode(.Hop) }
+        Item { label: "Rotate VPNs", hint: "changing IP", pick: .NewPool }, Item { label: "Combine networks", hint: "speed, backup", pick: .NewCombine }
     ]
     s.open_menu(sx, sy, 0, move items)
 }
@@ -704,25 +959,32 @@ fn State.node_menu(mut s: State, id: u64, sx: f32, sy: f32) {
     if !s.chosen.contains(id) { s.pick(id) }
     if s.chosen.len() > 1 {
         let n = s.chosen.len()
-        items = [Item { label: "Duplicate $n nodes", pick: .CopyAll }, Item { label: "Unplug their wires", pick: .UnplugAll }, Item { label: "Delete $n nodes", hint: "Del", pick: .DeleteAll }]
+        let profiles = n <= graph.MOST_POOL
+        for c in s.chosen { if graph.kind_of(s.g, c) != .Some(.Profile) { profiles = false } }
+        if profiles { items.push(Item { label: "Rotate these $n VPNs", pick: .PoolAll }) }
+        for more in [Item { label: "Group these $n nodes", hint: "Ctrl+G", pick: .GroupThese }, Item { label: "Duplicate $n nodes", pick: .CopyAll }, Item { label: "Unplug their wires", pick: .UnplugAll }, Item { label: "Delete $n nodes", hint: "Del", pick: .DeleteAll }] { items.push(more.clone()) }
         s.open_menu(sx, sy, id, move items)
         return
     }
     if graph.index_of(s.g, id) is .Some(i) {
         let kind = s.g.nodes[i].kind
-        if kind == .Apps || kind == .Hop || kind == .Mix || (kind == .Profile && !s.g.nodes[i].path.is_empty()) { items.push(Item { label: "Rename", pick: .Rename }) }
+        if kind == .Apps || kind == .Hop || kind == .Mix || kind == .Pool || ((kind == .Profile || kind == .Dns) && !s.g.nodes[i].path.is_empty()) { items.push(Item { label: "Rename", pick: .Rename }) }
     }
     items.push(Item { label: "Duplicate", pick: .Duplicate })
-    if graph.after(s.g, id) != 0 || graph.before(s.g, id) != 0 { items.push(Item { label: "Unplug its wires", pick: .Unplug }) }
-    if graph.index_of(s.g, id) is .Some(i) {
-        let way = graph.way(s.g, id)
-        let vpn = way.is_empty()
-        for p in way { if !graph.is_net(s.g, p) { vpn = true } }
-        if !s.g.nodes[i].all && vpn { for a in s.g.nodes[i].apps { items.push(Item { label: "Desktop shortcut for ${graph.short_name(a)}", icon: a.clone(), pick: .Shortcut(a.clone()) }) } }
-    }
+    if graph.after(s.g, id) != 0 || !graph.inputs(s.g, id).is_empty() { items.push(Item { label: "Unplug its wires", pick: .Unplug }) }
+    if graph.index_of(s.g, id) is .Some(i) { s.shortcut_items(s.g.nodes[i], mut items) }
+    if graph.group_of(s.g, id) is .Some(_) { items.push(Item { label: "Take out of its group", pick: .LeaveGroup }) }
+    else if graph.loose_row(s.g, id).len() > 1 { items.push(Item { label: "Fold this row", hint: "Ctrl+G", pick: .GroupThese }) }
     items.push(Item { label: "Delete", hint: "Del", pick: .Delete })
     if graph.row_of(s.g, id).len() > 1 { items.push(Item { label: "Delete whole row", pick: .AskRow }) }
     s.open_menu(sx, sy, id, move items)
+}
+/// A desktop shortcut for each app of a node that goes through a VPN.
+fn State.shortcut_items(s: State, n: graph.Node, mut items: Vec<Item>) {
+    let way = graph.way(s.g, n.id)
+    let vpn = way.is_empty()
+    for p in way { if !graph.is_net(s.g, p) { vpn = true } }
+    if !n.all && vpn { for a in n.apps { items.push(Item { label: "Desktop shortcut for ${graph.short_name(a)}", icon: a.clone(), pick: .Shortcut(a.clone()) }) } }
 }
 /// Turns "Delete whole row" into the question whether to do it, and says at the bottom what would go.
 fn State.ask_row(mut s: State) {
@@ -730,7 +992,7 @@ fn State.ask_row(mut s: State) {
     let m = open.clone()
     let names: Vec<str> = []
     let on = false
-    let row = graph.row_of(s.g, m.node)
+    let row = s.menu_nodes(m)
     for n in s.g.nodes {
         if !row.contains(n.id) { continue }
         if n.kind == .Connect { on = on || is_active(s.connect_state(n.id)) } else if !graph.title(n).is_empty() { names.push(graph.title(n)) }
@@ -741,6 +1003,8 @@ fn State.ask_row(mut s: State) {
     for i in 0..names.len() { if i > 0 { what.push(if i + 1 == names.len() { " and " } else { ", " }) }; what.push(names[i]) }
     s.note = "$what.${if on { " The VPN turns off." } else { "" }}"
 }
+/// What "Delete" would take along: a group, or a node's row.
+fn State.menu_nodes(s: State, m: Menu) -> Vec<u64> { if graph.group_index(s.g, m.group) is .Some(k) { s.g.groups[k].nodes.clone() } else { graph.row_of(s.g, m.node) } }
 /// Whether a click here would delete a row.
 fn State.on_question(s: State, sx: f32, sy: f32) -> bool {
     let .Some(m) = s.menu else { return false }
@@ -765,13 +1029,25 @@ fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
     if i < m.items.len() { if m.items[i].pick == .AskRow { s.ask_row(); return } }
     s.close_menu()
     if i >= m.items.len() { return }
+    s.adding = if m.node != 0 || m.group != 0 { .Nowhere } else if m.bar { .Bar } else { .At(m.at_x, m.at_y) }
+    let known = s.g.nodes.len()
+    s.choose_item(m, i)
+    s.adding = .Nowhere
+    if m.bar && !s.fitting && s.g.nodes.len() > known { let a = graph.area_from(s.g, known); s.show_area(a) }
+}
+fn State.choose_item(mut s: State, m: Menu, i: u64) needs { Engine, Window } {
     let id = m.node
     match m.items[i].pick {
         .NewNode(kind) => {
-            if kind == .Net { s.mark(); let new = s.new_network(m.at_x, m.at_y); s.pick(new); s.changed() }
+            if kind == .Net { s.mark(); let new = s.new_network(m.at_x, m.at_y); s.place_new(s.g.nodes.len() - 1); s.pick(new); s.changed() }
             else { let _ = s.new_node(kind, m.at_x, m.at_y) }
         }
         .NewCombine => s.new_combine(m.at_x, m.at_y)
+        .NewPool => { let _ = s.new_node(.Pool, m.at_x, m.at_y) }
+        .PoolAll => s.pool_chosen()
+        .NewDns => { let new = s.new_node(.Dns, m.at_x, m.at_y); s.server_menu(new, m.x, m.y) } // a server is all that it needs, so ask at once
+        .Server(name, address) => { if graph.index_of(s.g, id) is .Some(k) { s.mark(); s.g.nodes[k].path = address.clone(); s.g.nodes[k].name = name.clone(); s.changed() } }
+        .TypeServer => s.type_server(id)
         .Library => if !s.shelf.open { s.toggle_shelf() }
         .From(at) => s.show_link(at, [])
         .NewLink => { s.shelf.draft = ""; s.type_link() }
@@ -779,13 +1055,34 @@ fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
         .GetAgain => s.get_all(true)
         .ForgetLink => s.forget_link()
         .RemoveFile(i) => s.remove_row(i)
+        .SaveNow => s.save_now()
+        .SaveCanvas => Engine.pick(KIND_SAVE)
+        .OpenCanvas => Engine.pick(KIND_OPEN)
+        .Earlier(name) => s.go_back(name)
+        .WifiOn => s.turn_on_wifi(id, m.x, m.y)
+        .WifiList => s.show_wifi(id, m.x, m.y)
+        .WifiPage(which) => Engine.wifi_page(which)
+        .Wifi(hex, lock, _) => s.choose_wifi(id, hex, m.items[i].label, lock, m.items[i].hint)
         .Network(name, _) => { if graph.index_of(s.g, id) is .Some(k) { s.mark(); s.g.nodes[k].path = name.clone(); s.changed() } }
         .Use(how) => { if graph.index_of(s.g, id) is .Some(k) { s.mark(); s.g.nodes[k].mode = how; s.changed() } }
+        .Caption => {}
+        .MoreNodes => { // where the first menu was opened
+            let p = (m.at_x * s.z + s.x, m.at_y * s.z + s.y)
+            s.more_menu(m.x, m.y)
+            if s.menu is .Some(n) { let at = s.world(p.0, p.1); s.menu = .Some(Menu { at_x: at.0, at_y: at.1, bar: m.bar, ..n.clone() }) }
+        }
+        .NewWholeRow => {
+            s.mark()
+            let id = graph.add_row(mut s.g, m.at_x, m.at_y)
+            graph.set_all(mut s.g, id, true)
+            s.place_new(s.g.nodes.len() - 3)
+            s.changed()
+        }
         .NewWhole => { let new = s.new_node(.Apps, m.at_x, m.at_y); graph.set_all(mut s.g, new, true); s.changed() }
         .Whole => { s.mark(); graph.set_all(mut s.g, id, true); s.changed() }
-        .NewRow => { s.mark(); let _ = graph.add_row(mut s.g, m.at_x, m.at_y); s.changed() }
-        .Rename => s.rename(id)
-        .Duplicate => s.duplicate([id])
+        .NewRow => { s.mark(); let _ = graph.add_row(mut s.g, m.at_x, m.at_y); s.place_new(s.g.nodes.len() - 3); s.changed() }
+        .Rename => if m.group != 0 { s.rename_sheet(m.group) } else { s.rename(id) }
+        .Duplicate => if m.group != 0 { let these = s.menu_nodes(m); s.duplicate(these) } else { s.duplicate([id]) }
         .CopyAll => { let all = s.chosen.clone(); s.duplicate(all) }
         .UnplugAll => {
             let all = s.chosen.clone()
@@ -796,7 +1093,12 @@ fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
         .DeleteAll => s.delete_chosen()
         .Unplug => { s.mark(); s.g.wires.retain { w => w.from != id && w.to != id }; s.changed() }
         .Delete => s.delete(id)
-        .DeleteRow => s.delete_row(id)
+        .DeleteRow => { let row = s.menu_nodes(m); s.delete_row(row) }
+        .FoldGroup => if graph.group_index(s.g, m.group) is .Some(k) { s.fold_group(m.group, !s.g.groups[k].folded) }
+        .Ungroup => { s.mark(); graph.ungroup(mut s.g, m.group); s.pick(0); s.changed(); s.note = "Ungrouped. Press Ctrl+Z to undo." }
+        .GroupThese => { let these = if s.chosen.len() > 1 { s.chosen.clone() } else { graph.loose_row(s.g, id) }; s.group(these) }
+        .LeaveGroup => { s.mark(); graph.leave(mut s.g, [id]); s.changed() }
+        .FoldAll => s.fold_all()
         .AskRow => {}
         .App(path) => s.add_app(id, path)
         .Shortcut(path) => {
@@ -805,8 +1107,6 @@ fn State.choose(mut s: State, i: u64) needs { Engine, Window } {
         }
         .Browse => { s.picking = id; Engine.pick(KIND_APP) }
         .Cut(w) => { s.mark(); graph.cut(mut s.g, w); s.changed() }
-        .Tidy => s.act(.Tidy, 0.0, 0.0)
-        .Fit => s.act(.Fit, 0.0, 0.0)
         .Undo => s.undo_last()
     }
 }
@@ -818,17 +1118,40 @@ fn State.rename(mut s: State, id: u64) needs { Window } {
     let .Some(k) = s.look(id) else { return }
     s.renaming = id
     Window.view(s.x, s.y, s.z)
-    let profile = s.g.nodes[i].kind == .Profile
+    let profile = s.g.nodes[i].kind == .Profile || s.g.nodes[i].kind == .Dns
     Window.edit(s.looks[k].x + 12.0, s.looks[k].y + (if profile { 33.0 } else { 11.0 }), graph.W - (if profile { 24.0 } else { 60.0 }), 22.0, graph.title(s.g.nodes[i]), 14.0, 40)
+}
+/// The button of a Connect node.
+fn State.go(mut s: State, id: u64) {
+    let engine = s.connect_state(id)
+    if engine == STOPPING { return }
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    if is_active(engine) { s.g.nodes[i].on = false } else { graph.switch_on(mut s.g, id) }
+    s.lent.retain { other => other != id } // the user has it now
+    if !s.g.nodes[i].on { return }
+    s.runs.retain { r => graph.connect_of(r.id) != id } // forget failed tries
+    let ids: Vec<u64> = []
+    let any = false
+    for v in graph.sessions(s.g, ids).0 { if v.connect == id { any = true } }
+    if !any { s.switch_off(id, "Nothing to connect yet. It needs apps, and a VPN profile, a network or a DNS server wired into them.") }
 }
 fn State.act(mut s: State, act: Act, sx: f32, sy: f32) needs { Engine, Window } {
     s.note = ""
     match act {
+        .Group(id) => {
+            if graph.group_index(s.g, id) is .Some(k) { if !s.group_is_chosen(k) { s.chosen = s.g.groups[k].nodes.clone() }; s.selected = graph.first_of(s.g, k) }
+            s.drag = .Group(id)
+            s.moved = false
+        }
+        .GroupPower(id) => s.switch_group(id)
+        .GroupMore(id) => s.group_menu(id, sx, sy)
+        .GroupName(id) => s.rename_sheet(id)
+        .FoldAll => s.fold_all()
         .Body(id) => { if s.chosen.contains(id) { s.selected = id } else { s.pick(id) }; s.drag = .Node(id); s.moved = false }
         .More(id) => s.node_menu(id, sx, sy)
         .Rename(id) => { s.pick(id); s.rename(id) }
         .How(id) => { s.pick(id); s.mode_menu(id, sx, sy) }
-        .Choose(id) => { s.pick(id); if graph.kind_of(s.g, id) == .Some(.Net) { s.network_menu(id, sx, sy) } else if s.can_choose(id) { s.picking = id; Engine.pick(KIND_PROFILE) } }
+        .Choose(id) => { s.pick(id); if graph.kind_of(s.g, id) == .Some(.Net) { s.network_menu(id, sx, sy) } else if graph.kind_of(s.g, id) == .Some(.Dns) { s.server_menu(id, sx, sy) } else if s.can_choose(id) { s.picking = id; Engine.pick(KIND_PROFILE) } }
         .AddApp(id) => { s.pick(id); s.app_menu(id, sx, sy) }
         .RemoveApp(id, n) => {
             if graph.index_of(s.g, id) is .Some(i) {
@@ -844,24 +1167,28 @@ fn State.act(mut s: State, act: Act, sx: f32, sy: f32) needs { Engine, Window } 
             let all = graph.hops(s.g, id)
             if i < all.len() { s.mark(); graph.cut(mut s.g, graph.Wire { from: all[i], to: id }); s.changed() }
         }
-        .Again(id) => { s.pick(id); s.try_again(id) }
-        .Go(id) => {
+        .Again(id) => { s.pick(id); s.try_again(id, 0) }
+        .Auto(id) => {
             s.pick(id)
-            let engine = s.connect_state(id)
-            if engine == STOPPING { return }
             let .Some(i) = graph.index_of(s.g, id) else { return }
-            s.g.nodes[i].on = !is_active(engine)
-            s.lent.retain { other => other != id } // the user has it now
-            if s.g.nodes[i].on {
-                s.runs.retain { r => graph.connect_of(r.id) != id } // forget failed tries
-                let ids: Vec<u64> = []
-                let any = false
-                for v in graph.sessions(s.g, ids).0 { if v.connect == id { any = true } }
-                if !any { s.switch_off(id, "Nothing to connect yet. It needs apps, and a VPN profile or a network wired into them.") }
-            }
+            s.mark()
+            s.g.nodes[i].auto = !s.g.nodes[i].auto
+            s.changed()
+            if !s.g.nodes[i].auto { s.note = "This one only connects when you press Connect." }
+            else { s.note = if s.startup == 0 { "It connects by itself whenever OpenXNode opens. To have that after signing in, turn on Start with Windows in Settings." } else { "It connects by itself whenever OpenXNode opens." } }
         }
+        .Retry(id) => s.try_again(0, id)
+        .Wifi(id) => {
+            s.pick(id)
+            if graph.index_of(s.g, id) is .Some(i) { if s.wifi_help(s.g.nodes[i]) == "Turn on" { s.turn_on_wifi(id, sx, sy) } else { s.show_wifi(id, sx, sy) } }
+        }
+        .Go(id) => { s.pick(id); s.go(id) }
         .Item(i) => s.choose(i)
-        .Add => s.add_menu(s.w - 266.0, s.h - BAR_H - 8.0)
+        .Add => { s.add_menu(s.w - 266.0 - s.bar_shift(), s.h - BAR_H - 8.0); if s.menu is .Some(m) { s.menu = .Some(Menu { bar: true, ..m.clone() }) } }
+        .Files => s.file_menu(s.w - 328.0 - s.bar_shift(), s.h - BAR_H - 8.0)
+        .VaultGo => s.vault_go()
+        .VaultField => s.type_password()
+        .VaultClose => s.close_vault()
         .Tidy => { s.mark(); graph.tidy(mut s.g); s.fitting = true; s.changed() }
         .Fit => { s.fitting = true; s.fit() }
         .Library => s.toggle_shelf()
@@ -884,6 +1211,7 @@ fn State.press(mut s: State, e: Event) needs { Engine, Window } {
     s.down_x = sx
     s.down_y = sy
     s.moved = false
+    if s.vault is .Some(_) { if s.act_at(sx, sy) is .Some(a) { s.act(a, sx, sy) }; return }
     if s.panel_open() {
         let at = s.panel_at()
         if s.act_at(sx, sy) is .Some(a) { s.act(a, sx, sy) }
@@ -906,8 +1234,12 @@ fn State.press(mut s: State, e: Event) needs { Engine, Window } {
         let p = s.world(sx, sy)
         let adding = e.w & (WITH_CTRL | WITH_SHIFT) != 0
         if e.w & WITH_SPACE != 0 { s.drag = .Pan; s.panning = 3; return }
-        if s.grab(p.0, p.1) { s.note = ""; return }
-        if adding { if s.node_at(p.0, p.1) is .Some(id) { s.also(id); return } }
+        if s.grab(p.0, p.1, act is .Some(_)) { s.note = ""; return }
+        if adding {
+            if s.node_at(p.0, p.1) is .Some(id) { s.also(id); return }
+            if s.group_at(p.0, p.1) is .Some(id) { s.also_group(id); return }
+        }
+        if act is .Some(a) { if a is .Group(_) && e.kind == EV_DOUBLE { return } } // its first click was enough
         if act is .None {
             if e.kind == EV_DOUBLE { s.add_menu(sx, sy); return }
             s.note = ""
@@ -935,7 +1267,10 @@ fn State.drag_nodes(mut s: State, dx: f32, dy: f32) {
         if !s.chosen.contains(id) { continue }
         s.g.nodes[i].x = s.g.nodes[i].x + dx
         s.g.nodes[i].y = s.g.nodes[i].y + dy
-        if s.look(id) is .Some(k) { s.looks[k].x = s.g.nodes[i].x; s.looks[k].y = s.g.nodes[i].y }
+        if s.look(id) is .Some(k) { s.looks[k].x = s.g.nodes[i].x; s.looks[k].y = s.g.nodes[i].y; s.looks[k].vx = 0.0; s.looks[k].vy = 0.0 }
+    }
+    for i in 0..s.sheets.len() { // a group that moves as a whole
+        if graph.group_index(s.g, s.sheets[i].id) is .Some(k) { if s.group_is_chosen(k) { s.sheets[i].x = s.sheets[i].x + dx; s.sheets[i].y = s.sheets[i].y + dy } }
     }
 }
 /// Returns true if the picture has to change.
@@ -948,7 +1283,7 @@ fn State.move_to(mut s: State, sx: f32, sy: f32) -> bool needs { Window } {
     if !s.moved && !(s.drag is .None) && !(s.drag is .Wire) { // a click with a shaky hand is still a click
         if std.f32.hypot(sx - s.down_x, sy - s.down_y) < 5.0 { return false }
         s.moved = true
-        if s.drag is .Node(_) { s.mark() }
+        if s.drag is .Node(_) || s.drag is .Group(_) { s.mark() }
         if !(s.drag is .Box) && !(s.drag is .Take(_)) { s.fitting = false; Window.cursor(2) }
     }
     match s.drag {
@@ -960,13 +1295,14 @@ fn State.move_to(mut s: State, sx: f32, sy: f32) -> bool needs { Window } {
             s.y = s.to_y
         }
         .Node(_) => s.drag_nodes(dx / s.z, dy / s.z)
+        .Group(_) => s.drag_nodes(dx / s.z, dy / s.z)
         .Box => s.box_select()
         .Take(_) => {}
         .Wire => { let p = s.world(sx, sy); s.hold_at(p.0, p.1) }
         .None => {
             let p = s.world(sx, sy)
             let over = s.act_at(sx, sy)
-            let on_canvas = s.menu is .None && !s.panel_open() && sy < s.h - BAR_H && !s.over_shelf(sx, sy)
+            let on_canvas = s.menu is .None && !s.covered() && sy < s.h - BAR_H && !s.over_shelf(sx, sy)
             let on_wire = on_canvas && (s.plug_at(p.0, p.1, 15.0) is .Some(_) || (over is .None && s.cable_at(p.0, p.1) is .Some(_)))
             s.hover = if on_wire { .None } else { over }
             let hand = on_wire
@@ -979,11 +1315,13 @@ fn State.move_to(mut s: State, sx: f32, sy: f32) -> bool needs { Window } {
 }
 fn State.release(mut s: State) needs { Engine, Window } {
     let was_node: u64 = 0
+    let was_group: u64 = 0
     let was_wire = false
     let was_any = !(s.drag is .None)
     if s.drag is .Box && s.moved && s.chosen.is_empty() { s.note = "Drag with the right mouse button to move the canvas." } // as the left one did at first
     match s.drag {
         .Node(id) => was_node = id
+        .Group(id) => was_group = id
         .Wire => was_wire = true
         .Take(i) => { // a click puts it below the others, and a drag where it was let go
             let p = s.world(s.last_x, s.last_y)
@@ -993,8 +1331,14 @@ fn State.release(mut s: State) needs { Engine, Window } {
     }
     s.drag = .None
     s.panning = 0
-    if was_node != 0 && s.moved {
+    if was_group != 0 {
+        if graph.group_index(s.g, was_group) is .Some(k) {
+            if s.moved { let first = graph.first_of(s.g, k); s.settle(first); s.changed() } else { s.fold_group(was_group, !s.g.groups[k].folded) }
+        }
+    } else if was_node != 0 && s.moved {
         s.settle(was_node)
+        let these = s.chosen.clone()
+        graph.adopt(mut s.g, these)
         s.changed()
     } else if was_node != 0 { s.pick(was_node) } // a click on one of several selects just that one
     if was_wire { s.let_go() }
@@ -1006,10 +1350,19 @@ fn State.right_click(mut s: State, sx: f32, sy: f32) {
     s.menu = .None
     let p = s.world(sx, sy)
     if s.node_at(p.0, p.1) is .Some(id) { s.node_menu(id, sx, sy); return }
+    if s.group_at(p.0, p.1) is .Some(id) { s.group_menu(id, sx, sy); return }
     if s.cable_at(p.0, p.1) is .Some(c) {
         let cut: Vec<Item> = [Item { label: "Unplug this wire", pick: .Cut(s.cables[c.0].wire) }]
         s.open_menu(sx, sy, 0, move cut)
-    } else { s.add_menu(sx, sy) }
+    } else {
+        s.add_menu(sx, sy)
+        if s.menu is .Some(m) {
+            let items = m.items.clone()
+            if s.bar_shift() <= 0.0 && (graph.can_fold(s.g) || !s.g.groups.is_empty()) { items.push(Item { label: if graph.can_fold(s.g) { "Fold all rows" } else { "Unfold all rows" }, hint: "Ctrl+G", pick: .FoldAll }) }
+            if !s.undo.is_empty() { items.push(Item { label: "Undo", hint: "Ctrl+Z", pick: .Undo }) }
+            if items.len() > m.items.len() { s.open_menu(sx, sy, 0, move items) }
+        }
+    }
 }
 
 /// Returns true if the picture may have changed.
@@ -1020,14 +1373,14 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
     s.shelf.spent = false
     if spent && e.kind == EV_DOWN && s.over_shelf(sx, sy) { return true }
     match e.kind {
-        EV_SIZE => { s.w = e.w.to_f32(); s.h = e.h.to_f32(); if s.fitting { s.fit(); s.x = s.to_x; s.y = s.to_y; s.z = s.to_z } else { s.keep_in_view() } }
+        EV_SIZE => { s.w = e.w.to_f32(); s.h = e.h.to_f32(); if s.fitting { s.fit(); s.x = s.to_x; s.y = s.to_y; s.z = s.to_z; s.vx = 0.0; s.vy = 0.0; s.vz = 0.0 } else { s.keep_in_view() } }
         EV_DOWN => s.press(e)
         EV_DOUBLE => s.press(e)
         EV_MOVE => return s.move_to(sx, sy)
         EV_UP => s.release()
         EV_LEAVE => s.hover = .None
         EV_GRAB => {
-            if s.panel_open() || !(s.drag is .None) || sy >= s.h - BAR_H || s.over_shelf(sx, sy) { return false }
+            if s.covered() || !(s.drag is .None) || sy >= s.h - BAR_H || s.over_shelf(sx, sy) { return false }
             s.close_menu()
             s.last_x = sx
             s.last_y = sy
@@ -1044,13 +1397,14 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             if click && e.amount == 2 { s.right_click(sx, sy) }
         }
         EV_WHEEL => {
+            if s.vault is .Some(_) { return false }
             if s.panel is .Some(p) {
                 let most = std.f32.max(PANEL_HEAD + ROWS.to_f32() * ROW_H + PANEL_FOOT - s.panel_at().3, 0.0)
                 s.panel = .Some(Panel { scroll: std.f32.clamp(p.scroll - e.amount.to_f32() * 0.4, 0.0, most), ..p })
                 return true
             }
             if s.menu is .Some(m) {
-                let most = std.f32.max(m.items.len().to_f32() * MENU_ROW + 12.0 - m.height(), 0.0)
+                let most = std.f32.max(m.top_of(m.items.len()) + 12.0 - m.height(), 0.0)
                 let to = std.f32.clamp(m.scroll_to - e.amount.to_f32() * 0.8, 0.0, most)
                 s.menu = .Some(Menu { scroll_to: to, ..m.clone() })
                 return true
@@ -1060,8 +1414,9 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             if e.w != 0 { s.to_x += e.amount.to_f32() * 0.7 } else { s.to_y += e.amount.to_f32() * 0.7 }
             s.keep_in_view()
         }
-        EV_ZOOM => { if s.panel_open() || s.over_shelf(sx, sy) { return false }; s.zoom_at(sx, sy, std.f32.exp(e.amount.to_f32() * 0.0011)); s.keep_in_view() }
+        EV_ZOOM => { if s.covered() || s.over_shelf(sx, sy) { return false }; s.zoom_at(sx, sy, std.f32.exp(e.amount.to_f32() * 0.0011)); s.keep_in_view() }
         EV_KEY => {
+            if s.vault is .Some(_) { if e.amount == 27 { s.close_vault() }; return true }
             if s.panel_open() { if e.amount == 27 { s.close_settings() }; return true }
             if e.amount == 188 && e.w != 0 { s.open_settings() } // Ctrl+comma
             if e.amount == 27 {
@@ -1072,6 +1427,10 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             }
             if e.amount == 46 { s.delete_chosen() }
             if e.amount == 65 && e.w != 0 { s.pick_all() } // Ctrl+A
+            if e.amount == 83 && e.w != 0 { s.close_menu(); s.save_now() } // Ctrl+S
+            if e.amount == 71 && e.w != 0 && e.h == 0 { s.close_menu(); s.group_chosen() } // Ctrl+G, once for as long as it is down
+            if e.amount == 67 && e.w != 0 { s.copy_chosen() }
+            if e.amount == 86 && e.w != 0 { s.close_menu(); s.paste() }
             if e.amount == 90 && e.w != 0 { s.undo_last() }
             if e.amount == 70 { s.act(.Fit, 0.0, 0.0) }
         }
@@ -1096,6 +1455,8 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
             if n == 0 { return false }
             let files: Vec<str> = []
             for f in text_of(buf, n).split("\n") { files.push(f.clone()) }
+            s.close_vault()
+            if files.len() == 1 && std.text.lower(files[0]).ends_with(saved.ENDING) { let one = files[0].clone(); s.open_canvas(one); return true }
             if files.len() == 1 && !graph.is_profile(files[0]) && Engine.files(files[0], 0, mut buf) > 0 { // a folder with profiles
                 if !s.shelf.open { s.toggle_shelf() }
                 s.add_link(files[0])
@@ -1112,8 +1473,30 @@ fn State.on(mut s: State, e: Event) -> bool needs { Engine, Window } {
         EV_EDITED => {
             let buf = Vec.filled<u8>(1024, 0)
             let n = Window.edited(mut buf)
+            if s.vault is .Some(_) {
+                let typed = text_of(buf, n)
+                openxnode.win.blank(move buf)
+                s.vault_typed(typed, e.amount)
+                std.text.zeroize(mut typed)
+                return true
+            }
+            if s.wifi.typing {
+                s.wifi.typing = false
+                let password = text_of(buf, n)
+                openxnode.win.blank(move buf)
+                if e.amount == 1 { s.join_wifi(password) } else { s.note = "" } // a click elsewhere is no yes
+                std.text.zeroize(mut password)
+                return true
+            }
             if s.shelf.typing != 0 { s.typed(text_of(buf, n), match e.amount { 0 => 2, 1 => 1, _ => 3 }); return true }
             let name = text_of(buf, n).trim().clone()
+            if s.typing_at != 0 { if e.amount != 0 { s.server_typed(name) } else { s.typing_at = 0 }; return true }
+            if s.renaming_group != 0 {
+                let id = s.renaming_group
+                s.renaming_group = 0
+                if e.amount != 0 { s.mark(); graph.rename_group(mut s.g, id, name); s.changed() }
+                return true
+            }
             if e.amount != 0 {
                 s.mark()
                 graph.rename(mut s.g, s.renaming, name)
@@ -1131,9 +1514,10 @@ pub fn main() -> u8 {
         if Engine.boot() != 0 { return 0 }
         if Window.open("OpenXNode", 980, 620) == 0 { return 1 }
         Window.take_files()
-        let buf = Vec.filled<u8>(262_144, 0)
+        let buf = Vec.filled<u8>(1_048_576, 0)
         let n = Engine.load(mut buf)
-        let s = State { g: graph.read(text_of(buf, n)) }
+        let unread = n > buf.len()
+        let s = State { g: graph.read(if unread { "" } else { text_of(buf, n) }) }
         n = Engine.load_options(mut buf)
         s.opts = options.read(text_of(buf, n))
         s.motion = s.opts.motion && Window.motion() != 0
@@ -1145,11 +1529,17 @@ pub fn main() -> u8 {
         s.left = Engine.leftover() != 0
         Engine.guard(if s.opts.guard { 1 } else { 0 })
         if s.left && !s.opts.on.is_empty() { s.once = false } // the user's own VPNs come first
-        if (s.opts.reconnect && !s.once) || s.opts.resume || s.left {
-            for i in 0..s.g.nodes.len() { if s.g.nodes[i].kind == .Connect && s.opts.on.contains(s.g.nodes[i].id) { s.g.nodes[i].on = true } }
+        if s.opts.reconnect { // the setting from before: what was on last time gets its check mark
+            s.opts.reconnect = false
+            for i in 0..s.g.nodes.len() { if s.g.nodes[i].kind == .Connect && s.opts.on.contains(s.g.nodes[i].id) { s.g.nodes[i].auto = true } }
+            let _ = Engine.save(graph.write(s.g))
+            Engine.save_options(options.write(s.opts))
         }
+        s.switch_on_first()
         if s.left && !s.opts.resume { s.note = "OpenXNode ended unexpectedly last time. Your apps stayed offline since then." }
         if s.opts.resume { s.opts.resume = false; Engine.save_options(options.write(s.opts)) }
+        if !s.g.kept.is_empty() { s.note = "Some nodes on this canvas are from a newer OpenXNode. They are kept, but this version can't show them." }
+        if unread { s.note = "Your canvas couldn't be read. It is kept as settings.txt.unread in %APPDATA%\\OpenXNode." }
         match Engine.updated() { 1 => s.note = "OpenXNode is now version ${s.version}.", 2 => s.note = "The update couldn't be installed. This is still version ${s.version}.", _ => {} }
         s.sync()
         s.fit()

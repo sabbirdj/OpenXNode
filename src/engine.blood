@@ -4,6 +4,9 @@ namespace openxnode.win
 
 shareable extern service Desk {
     fn open_file(how: u64) -> i32 = "GetOpenFileNameW"
+    fn save_file(how: u64) -> i32 = "GetSaveFileNameW"
+    fn local_time(at: u64) = "GetLocalTime"
+    fn random(zero: u64, at: u64, size: u32, how: u32) -> i32 = "BCryptGenRandom"
     fn std_handle(which: u32) -> u64 = "GetStdHandle"
     fn each_window(called: u64, arg: u64) -> i32 = "EnumWindows"
     fn is_visible(w: u64) -> i32 = "IsWindowVisible"
@@ -20,10 +23,15 @@ shareable extern service Desk {
     @c_symbol("engine_on_window") fn on_window() -> std.ffi.CFn<u64>
     @c_symbol("engine_pick_main") fn pick_main() -> std.ffi.CFn<u64>
     @c_symbol("engine_boot_main") fn boot_main() -> std.ffi.CFn<u64>
+    @c_symbol("engine_ask_main") fn ask_main() -> std.ffi.CFn<u64>
 }
 
 /// For each kind of picker: whether one is open, and the path it gave.
-const PICKS: u64 = ENGINE + 0x100
+const PICKS: u64 = ENGINE + 0x14000
+const IS_APP: u64 = ENGINE + 0x13FF0
+const APP_MARK: u64 = 0x4F70656E584E6F64
+/// A profile, a program, a canvas to open, and where to save one.
+const PICK_KINDS: u32 = 4
 const PICK_SIZE: u64 = 0x700
 const P_BUSY: u64 = 0
 const P_PATH: u64 = 8
@@ -118,6 +126,8 @@ pub fn at_quit(hold: u32) {
         for i in 0..MAX_VPNS { if alive(i) { w32(session(i) + S_SWAP, 0); let _ = Run.set_event(r64(session(i) + S_STOP)) } }
         for i in 0..MAX_VPNS { if r64(session(i) + S_THREAD) != 0 { let _ = Api.wait(r64(session(i) + S_THREAD), 60000) } }
         guard_update()
+        let end = Api.tick() + 10000 // rules that stayed would keep the apps offline from now on
+        while hold == 0 && r32(G_PROBLEM) != 0 && Api.tick() < end { Api.sleep(300); guard_update() }
     }
 }
 @export("at_set_apps")
@@ -152,7 +162,11 @@ pub fn at_message(id: u64, mut out: [u8]) -> u64 {
         let text = get_text(session(slot) + S_MESSAGE)
         let on = r32(session(slot) + S_STATE) == ST_ON
         Api.unlock_shared(ENGINE_LOCK)
-        if on && guard_on() && r32(G_PROBLEM) != 0 && !is_net(slot.to_i32()) { text.push(". The kill switch only works while OpenXNode is open (error ${r32(G_PROBLEM)})") }
+        if on && guard_on() && (r32(G_PROBLEM) != 0 || r32(G_FULL) != 0) && !is_open(slot.to_i32()) {
+            let at = text.find("\t") ?? text.len() // each VPN of a node that rotates them comes after that
+            let why = if r32(G_PROBLEM) != 0 { "error ${r32(G_PROBLEM)}" } else { "too many programs" }
+            text = "${text[0..at]}. The kill switch only works while OpenXNode is open ($why)${text[at..]}"
+        }
         hand_over(text, mut out)
     }
 }
@@ -166,32 +180,42 @@ pub fn at_count(id: u64, which: u32) -> u64 {
     }
 }
 
-/// This PC's networks, one on each line: name, what it is, how well it works, and its speed in bits a second.
+/// This PC's networks, one on each line: name, what it is, how well it works, its speed in bits a second, and for Wi-Fi whether
+/// it is switched on.
 @export("at_networks")
 pub fn at_networks(mut out: [u8]) -> u64 {
-    provide { std.Unsafe, Api, Net } {
+    provide { std.Unsafe } { provide { Api, Net, Setup, Wlan } {
+        ready()
+        look_at_wifi()
         let all: str = ""
-        for n in list_networks() { all.push("${n.name}\t${n.what}\t${if n.address != 0 { 1u32 } else { 0 }}\t${n.speed}\n") }
+        for n in list_networks() { all.push("${n.name}\t${n.what}\t${if n.address != 0 { 1u32 } else { 0 }}\t${n.speed}\t${n.radio}\n") }
         hand_over(all, mut out)
-    }
+    } }
 }
 
 // ---- choosing files ----
 
-/// Windows keeps a lot loaded after showing a file picker, so a second copy of this program shows it ("--pick0" or
-/// "--pick1"), prints the choice and exits.
-fn show_picker(app: bool) needs { std.Unsafe, Api, Desk } {
+/// Windows keeps a lot loaded after showing a file picker, so a second copy of this program shows it ("--pick0" to
+/// "--pick3"), prints the choice and exits.
+fn show_picker(kind: u64) needs { std.Unsafe, Api, Desk } {
     let m = alloc(8192) // the picker's settings, then the path it gives
-    let kinds = wide_list(if app { ["Programs (*.exe)", "*.exe"] } else { ["OpenVPN profiles (*.ovpn;*.conf)", "*.ovpn;*.conf", "All files", "*.*"] })
-    let title = wide(if app { "Choose an app" } else { "Choose an OpenVPN profile" })
+    let kinds = wide_list(if kind == 1 { ["Programs (*.exe)", "*.exe"] } else if kind >= 2 { ["OpenXNode (*.xnode)", "*.xnode"] } else { ["OpenVPN profiles (*.ovpn;*.conf)", "*.ovpn;*.conf", "All files", "*.*"] })
+    let title = wide(match kind { 0 => "Choose an OpenVPN profile", 1 => "Choose an app", 2 => "Open a canvas", _ => "Save the canvas as a file" })
     w32(m, 152)
     w64(m + 24, addr_of16(kinds.view_of()))
     w64(m + 48, m + 512)
     w32(m + 56, 2048)
     w64(m + 88, addr_of16(title.view_of()))
-    w32(m + 96, 0x180C)
+    w32(m + 96, if kind == 3 { 0x80E } else { 0x180C }) // for a new one, ask before it replaces another
+    let ending = wide("xnode")
+    if kind == 3 {
+        let name = wide("My canvas")
+        let _ = Api.copy(m + 512, addr_of16(name.view_of()), name.len() * 2)
+        keep(name)
+        w64(m + 104, addr_of16(ending.view_of()))
+    }
     let _ = Api.com_start(0, 2)
-    if Desk.open_file(m) != 0 {
+    if (if kind == 3 { Desk.save_file(m) } else { Desk.open_file(m) }) != 0 {
         let data = std.bytes.of_str(text_at(m + 512))
         let put: u32 = 0
         let _ = Api.write_file(Desk.std_handle(0xFFFFFFF5), addr_of(data.view_of()), data.len().to_u32(), mut put, 0)
@@ -199,6 +223,7 @@ fn show_picker(app: bool) needs { std.Unsafe, Api, Desk } {
     }
     keep(kinds)
     keep(title)
+    keep(ending)
     free(m)
 }
 /// Texts one after the other, each with a 0 at the end, and another 0 after the last.
@@ -247,7 +272,7 @@ pub fn engine_pick_main(kind: u64) -> u32 {
 pub fn at_pick(kind: u32) {
     provide { std.Unsafe, Api, Desk } {
         ready()
-        if kind > 1 { return }
+        if kind >= PICK_KINDS { return }
         let at = PICKS + kind.to_u64() * PICK_SIZE
         Api.lock(ENGINE_LOCK)
         let busy = r32(at + P_BUSY) != 0
@@ -263,13 +288,58 @@ pub fn at_pick(kind: u32) {
 pub fn at_picked(kind: u32, mut out: [u8]) -> u64 {
     provide { std.Unsafe, Api } {
         ready()
-        if kind > 1 { return 0 }
+        if kind >= PICK_KINDS { return 0 }
         let at = PICKS + kind.to_u64() * PICK_SIZE + P_PATH
         Api.lock(ENGINE_LOCK)
         let path = get_text(at)
         w64(at, 0)
         Api.unlock(ENGINE_LOCK)
         hand_over(path, mut out)
+    }
+}
+
+// ---- asking the user ----
+
+/// How the question goes: 0 nothing was asked, 1 it is open, 2 yes, 3 no. And its text.
+const QUESTION: u64 = ENGINE + 0x12000
+const MOST_QUESTION: u64 = 3000
+@c_fn("engine_ask_main")
+pub fn engine_ask_main(unused: u64) -> u32 {
+    provide { std.Unsafe, Api, Desk } {
+        // Yes or No, with No already chosen, in front of everything. Programs with fewer rights can't press its buttons.
+        let yes = Desk.message_box(0, wide(get_text(QUESTION + 16)), wide("OpenXNode"), 0x50134) == 6
+        Api.lock(ENGINE_LOCK)
+        w32(QUESTION, if yes { 2 } else { 3 })
+        Api.unlock(ENGINE_LOCK)
+    }
+    0
+}
+/// Asks something, without waiting for the answer. Returns 0 if a question is open already.
+@export("at_ask_user")
+pub fn at_ask_user(text: [u8]) -> u32 {
+    provide { std.Unsafe, Api, Desk } {
+        ready()
+        Api.lock(ENGINE_LOCK)
+        let busy = r32(QUESTION) == 1
+        if !busy { w32(QUESTION, 1); put_text(QUESTION + 16, MOST_QUESTION, std.text.from_utf8_lossy(text)) }
+        Api.unlock(ENGINE_LOCK)
+        if busy { return 0 }
+        let t = Api.create_thread(0, 0, Desk.ask_main().raw(), 0, 0, 0)
+        if t != 0 { let _ = Api.close_handle(t); return 1 }
+        w32(QUESTION, 0)
+        0
+    }
+}
+/// The answer, as QUESTION has it. Yes and no are given only once.
+@export("at_told")
+pub fn at_told() -> u32 {
+    provide { std.Unsafe, Api } {
+        ready()
+        Api.lock(ENGINE_LOCK)
+        let v = r32(QUESTION)
+        if v > 1 { w32(QUESTION, 0) }
+        Api.unlock(ENGINE_LOCK)
+        v
     }
 }
 
@@ -318,33 +388,181 @@ fn give(data: Vec<u8>, mut out: [u8]) -> u64 {
     for i in 0..data.len() { out[i] = data[i] }
     data.len()
 }
-/// Where the canvas and the choices are kept. Tests put their own folder here.
+/// Where the canvas and the choices are kept. A copy of the app for trying things out puts its own folder here.
 const TEST_DATA: str = ""
+/// The user's folder, but only for the app itself, which says so in `at_boot`. Whatever else calls these functions, such as the
+/// tests, gets a folder of its own and can never touch a real canvas.
+fn data_root() -> str needs { std.Unsafe, Api } {
+    if !TEST_DATA.is_empty() { return TEST_DATA }
+    ready()
+    if r64(IS_APP) == APP_MARK { return "${folder(APPDATA)}\\OpenXNode" }
+    "${parent(my_path())}\\OpenXNode-tests"
+}
 fn data_file(name: str) -> str needs { std.Unsafe, Api } {
-    let at: str = if TEST_DATA.is_empty() { "${folder(APPDATA)}\\OpenXNode" } else { TEST_DATA }
+    let at = data_root()
     let _ = Api.create_folder(wide(at), 0)
     "$at\\$name"
 }
+/// %APPDATA%\OpenXNode, made if missing, but only when it is a real folder. If it has become a reparse point, a
+/// program without administrator rights could have aimed this elevated write somewhere else.
+fn data_root_ok() -> bool needs { std.Unsafe, Api } {
+    let at = data_root()
+    let _ = Api.create_folder(wide(at), 0)
+    let how = Api.attributes(wide(at))
+    how != 0xFFFFFFFF && how & 0x10 != 0 && how & 0x400 == 0
+}
+/// How large a file is, also while another program has it open. 0: it is empty, or not there.
+fn size_of(path: str) -> u64 needs { std.Unsafe, Api } {
+    let f = Api.create_file(wide(path), 0x80, 7, 0, 3, 0, 0)
+    if f == INVALID { return 0 }
+    let size: u64 = 0
+    if Api.file_size(f, mut size) == 0 { size = 0 }
+    let _ = Api.close_handle(f)
+    size
+}
+/// Writes to a .part file, waits until that is on the disk, and then puts it in the old one's place in one step. So a
+/// power cut leaves the old file or the new one, never half of one.
+fn write_file_safe(path: str, data: [u8]) -> bool needs { std.Unsafe, Api } {
+    let part = "$path.part"
+    let f = Api.create_file(wide(part), 0x40000000, 0, 0, 2, 0, 0)
+    if f == INVALID { return false }
+    let put: u32 = 0
+    let ok = Api.write_file(f, addr_of(data), data.len().to_u32(), mut put, 0) != 0 && put.to_u64() == data.len() && Api.flush_file(f) != 0
+    let _ = Api.close_handle(f)
+    if !ok || Api.move_file(wide(part), wide(path), 1) == 0 { let _ = delete(part); return false }
+    true
+}
+// ---- earlier canvases ----
+
+/// Copies of the canvas from before a change, "canvas-20261231-001530.txt", so that no mistake costs everything.
+const MOST_EARLIER: u64 = 30
+/// How old the newest copy has to be before a change makes another one, in minutes.
+const COPY_AFTER: u64 = 10
+
+/// The time here as "20261231-001530".
+fn time_text() -> str needs { std.Unsafe, Api, Desk } {
+    let m = alloc(16)
+    Desk.local_time(m)
+    let out: str = ""
+    for i in [0u64, 2, 6, 8, 10, 12] { // year, month, day, hour, minute, second
+        let v = r16(m + i).to_u64()
+        if i == 8 { out.push("-") }
+        out.push(if i != 0 && v < 10 { "0$v" } else { "$v" })
+    }
+    free(m)
+    out
+}
+/// Whether a text is one of those, such as "20261231-001530". Anyone can put other files beside the copies.
+fn is_time(t: str) -> bool {
+    if t.len() != 15 { return false }
+    for i in 0..15u64 { if i == 8 { if t.byte(i) != '-' { return false } } else if !std.text.is_ascii_digit(t.byte(i)) { return false } }
+    true
+}
+/// Minutes since the year began, more or less: enough to tell whether two of those are close.
+fn rough_minutes(t: str) -> u64 {
+    if !is_time(t) { return 0 }
+    let n = std.num.parse_u64("${t[0..8]}${t[9..15]}") ?? 0
+    ((n / 10_000_000_000 * 12 + n / 100_000_000 % 100) * 31 + n / 1_000_000 % 100) * 1440 + n / 10_000 % 100 * 60 + n / 100 % 100
+}
+/// Whether a file has the name of a copy, "canvas-20261231-001530.txt".
+fn is_copy(name: str) -> bool { name.len() == 26 && name.starts_with("canvas-") && name.ends_with(".txt") && is_time(name[7..22].clone()) }
+/// The names of the copies, the oldest first.
+fn earlier_names() -> Vec<str> needs { std.Unsafe, Api, Files } {
+    let out: Vec<str> = []
+    let m = alloc(700)
+    let find = Files.first(wide(data_file("earlier\\canvas-*.txt")), m)
+    if find != INVALID {
+        loop {
+            let name = text_at(m + 44)
+            if is_copy(name) { let at = out.len(); while at > 0 && out[at - 1] > name { at -= 1 }; let _ = try out.insert(at, name) }
+            if Files.next(find, m) == 0 { break }
+        }
+        let _ = Files.end(find)
+    }
+    free(m)
+    out
+}
+/// Keeps a copy of a canvas, unless it is the same as the newest one. `always`: also if that one is from just now.
+fn keep_copy(data: Vec<u8>, always: bool) needs { std.Unsafe, Api, Desk, Files } {
+    if !std.text.from_utf8_lossy(data.view_of()).contains("\nnode=") || !data_root_ok() { return }
+    let at = data_file("earlier")
+    let _ = Api.create_folder(wide(at), 0)
+    let how = Api.attributes(wide(at))
+    if how == 0xFFFFFFFF || how & 0x10 == 0 || how & 0x400 != 0 { return }
+    let names = earlier_names()
+    let now = time_text()
+    if !names.is_empty() {
+        let last = names[names.len() - 1]
+        if read_all("$at\\$last", 1_048_576) == data { return }
+        if !always && rough_minutes(now) < rough_minutes(last[7..22].clone()) + COPY_AFTER && rough_minutes(now) >= rough_minutes(last[7..22].clone()) { return }
+    }
+    if !write_file_safe("$at\\canvas-$now.txt", data.view_of()) { return }
+    if names.len() >= MOST_EARLIER { for i in 0..names.len() + 1 - MOST_EARLIER { let _ = delete("$at\\${names[i]}") } }
+}
+/// The earlier canvases, the newest first, one on each line. "old" is the one from before the app was called OpenXNode.
+@export("at_earlier")
+pub fn at_earlier(mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Files } {
+        let names = earlier_names()
+        let all: str = ""
+        for i in 0..names.len() { all.push("${names[names.len() - 1 - i][7..22]}\n") }
+        if r64(IS_APP) == APP_MARK && TEST_DATA.is_empty() && exists("${folder(APPDATA)}\\AppTunnel\\settings.txt") { all.push("old\n") }
+        hand_over(all, mut out)
+    }
+}
+@export("at_earlier_read")
+pub fn at_earlier_read(name: [u8], mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api } {
+        let which = std.text.from_utf8_lossy(name)
+        if which == "old" { return give(read_all("${folder(APPDATA)}\\AppTunnel\\settings.txt", out.len()), mut out) }
+        if rough_minutes(which) == 0 { return 0 }
+        give(read_all(data_file("earlier\\canvas-$which.txt"), out.len()), mut out)
+    }
+}
+/// Keeps a copy of a canvas that is about to be replaced as a whole.
+@export("at_keep")
+pub fn at_keep(text: [u8]) { provide { std.Unsafe, Api, Desk, Files } { let data: Vec<u8> = []; data.push_bytes(text); keep_copy(data, true) } }
+/// Writes a file that the user chose the place of. 0: that didn't work.
+@export("at_write")
+pub fn at_write(path: [u8], data: [u8]) -> u32 { provide { std.Unsafe, Api } { if write_file_safe(std.text.from_utf8_lossy(path), data) { 1 } else { 0 } } }
+/// Fills `out` with bytes that nobody can guess. 0: Windows has none.
+@export("at_random")
+pub fn at_random(mut out: [u8]) -> u32 { provide { std.Unsafe, Api, Desk } { if Desk.random(0, addr_of(out), out.len().to_u32(), 2) == 0 { 1 } else { 0 } } }
+
+/// Gives the canvas, or INVALID if there is one that can't be read. That is kept under another name. If there is none any
+/// more, the newest copy takes its place.
 @export("at_load")
 pub fn at_load(mut out: [u8]) -> u64 {
-    provide { std.Unsafe, Api } {
+    provide { std.Unsafe, Api, Desk, Files } {
         let path = data_file("settings.txt")
+        if !exists(path) || size_of(path) == 0 {
+            let names = earlier_names()
+            if !names.is_empty() { let _ = Api.copy_file(wide(data_file("earlier\\${names[names.len() - 1]}")), wide(path), 0) }
+        }
         // The app was called AppTunnel at first. Its canvas is copied over once, and the old file is left alone.
         if !exists(path) { let _ = Api.copy_file(wide("${folder(APPDATA)}\\AppTunnel\\settings.txt"), wide(path), 1) }
         let data = read_all(path, out.len())
+        for _ in 0..10u64 { // a backup program or a virus scanner may have it open
+            if !data.is_empty() || size_of(path) == 0 { break }
+            Api.sleep(200)
+            data = read_all(path, out.len())
+        }
+        // The app goes on with an empty canvas then, and would save that over it.
+        if data.is_empty() && size_of(path) > 0 { let _ = Api.move_file(wide(path), wide("$path.unread"), 1); return INVALID }
         if !data.is_empty() && !std.text.from_utf8_lossy(data.view_of()).starts_with("graph=") { // from before there were nodes: keep a copy
             let _ = Api.copy_file(wide(path), wide("$path.old"), 0)
         }
+        keep_copy(data, true)
         give(data, mut out)
     }
 }
 @export("at_save")
-pub fn at_save(text: [u8]) { provide { std.Unsafe, Api } { let _ = write_all(data_file("settings.txt"), text) } }
+pub fn at_save(text: [u8]) -> u32 { provide { std.Unsafe, Api, Desk, Files } { keep_copy(read_all(data_file("settings.txt"), 1_048_576), false); if data_root_ok() && write_file_safe(data_file("settings.txt"), text) { 1 } else { 0 } } }
 /// The choices in the Settings panel.
 @export("at_load_options")
 pub fn at_load_options(mut out: [u8]) -> u64 { provide { std.Unsafe, Api } { give(read_all(data_file("options.txt"), out.len()), mut out) } }
 @export("at_save_options")
-pub fn at_save_options(text: [u8]) { provide { std.Unsafe, Api } { let _ = write_all(data_file("options.txt"), text) } }
+pub fn at_save_options(text: [u8]) { provide { std.Unsafe, Api } { if data_root_ok() { let _ = write_file_safe(data_file("options.txt"), text) } } }
 
 // ---- starting the app ----
 
@@ -359,9 +577,12 @@ pub fn at_once() -> u32 { provide { std.Unsafe, Api } { if asked(" --once") { 1 
 @c_fn("engine_boot_main")
 pub fn engine_boot_main(unused: u64) -> u32 {
     provide { std.Unsafe } { provide { Api, Com, Task, Run, Http } {
-        if asked(" --once") { allow_shortcuts() }
+        // OpenVPN runs as administrator and inherits this process's environment. Clear the OpenSSL variables that
+        // could make it load a DLL or config from elsewhere; this app itself never uses OpenSSL.
+        for v in ["OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"] { let w = wide(v); let _ = Api.set_env(w, 0); keep(w) }
         clean_adapters()
-        w32(CLEANING, 0)
+        w32(CLEANING, 0) // the first VPN waits for this, so it comes before everything that can wait
+        if asked(" --once") { allow_shortcuts() }
         clean_update()
     } }
     0
@@ -382,7 +603,8 @@ fn is_administrator() -> bool needs { std.Unsafe, Api, Task } {
 pub fn at_boot() -> u32 {
     provide { std.Unsafe } { provide { Api, Task, Desk, Http, Log, Pipe, Wall } {
         ready()
-        if asked("\" --pick") { show_picker(asked("\" --pick1")); return 1 }
+        w64(IS_APP, APP_MARK)
+        for kind in 0..PICK_KINDS.to_u64() { if asked("\" --pick$kind") { show_picker(kind); return 1 } }
         let tray = asked(" --tray")
         let once = asked(" --once")
         if !is_administrator() {
@@ -404,6 +626,13 @@ pub fn at_boot() -> u32 {
                 let _ = Desk.allow_front(pid)
                 let _ = Desk.post(w, Desk.named_message(wide("OpenXNode.show")), 0, 0)
             }
+            return 1
+        }
+        // The adapters, the driver and the kill switch are there only once, so two users would take them from each other.
+        let _ = Desk.new_mutex(0, 0, wide("Global\\OpenXNode.engine"))
+        let other = Api.get_last_error()
+        if other == 183 || other == 5 {
+            if !tray || once { let _ = Desk.message_box(0, wide("Another user of this PC has OpenXNode open. Only one can use it at a time."), wide("OpenXNode"), 0x10030) }
             return 1
         }
         let updated = asked(" --updated")

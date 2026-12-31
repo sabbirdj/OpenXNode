@@ -17,7 +17,7 @@ test "what a node says about its networks is read back" {
     assert network_kind("networks=one|Wi-Fi 2") == ONE && network_kind("networks=steady|A|B") == STEADY
     assert network_kind("client\nremote x 1\n") == 0 && network_kind("networks=|x") == 0 && network_kind("") == 0
     assert network_names("networks=speed|Ethernet|Wi-Fi 2\n") == ["Ethernet", "Wi-Fi 2"]
-    assert network_names("networks=one").is_empty() && network_names("networks=speed|1|2|3|4|5|6|7|8|9").len() == 8
+    assert network_names("networks=one").is_empty() && network_names("networks=speed|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17").len() == 16
 }
 
 test "phones and Wi-Fi are told apart from cables" {
@@ -224,7 +224,7 @@ test "a network that gets used is asked more often from then on" {
 test "a server that can't be reached over one network is tried over the other" {
     provide { std.Unsafe } { provide { Api, Net, Fake, Setup, Run } {
         fresh()
-        assert open_sockets() && open_door()
+        assert open_relay_here()
         // Two addresses of this PC stand in for the networks. The first one's adapter doesn't exist.
         w32(vpn(1) + V_KIND, SPEED)
         let _ = route_set_line(1, 0, HERE, 9999, 0)
@@ -263,4 +263,14 @@ test "a server that can't be reached over one network is tried over the other" {
         assert Api.wait(relay, 5000) == 0 && r32(line_at(1, 1) + L_OPEN) == 0
         free(m)
     } }
+}
+
+test "the best speed of a line fades by half in ten minutes, also of a slow one" {
+    for start in [40000u32, 2000, 700, 90] {
+        let rate = start
+        let at: u64 = 1_000_000
+        while at < 1_600_000 { rate = faded_rate(rate, at, at + 1140); at += 1140 } // never exactly a second apart
+        assert rate > start * 4 / 10 && rate < start * 62 / 100
+    }
+    assert faded_rate(0, 1, 30001) == 0 && faded_rate(1, 29000, 30000) == 0 && faded_rate(1, 30000, 59999) == 1 && faded_rate(700, 59999, 60000) == 676
 }

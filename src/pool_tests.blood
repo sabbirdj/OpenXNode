@@ -1,0 +1,96 @@
+namespace openxnode.win
+
+/// Two sessions that are up with an address each, as members of a third one.
+fn pretend_members(ids: [u64; 2], addresses: [u32; 2]) needs { std.Unsafe, Api, Net } {
+    for i in 0..2u64 {
+        w64(session(i + 8) + S_ID, ids[i])
+        w32(session(i + 8) + S_STATE, if addresses[i] != 0 { ST_ON } else { ST_CONNECTING })
+        route_set_dns(i + 8, 0x08080808)
+        route_set_vpn(i + 8, addresses[i], 1)
+    }
+}
+
+test "several VPNs behind one node take turns, or keep to their sites" {
+    provide { std.Unsafe } { provide { Api, Net, Fake, Divert, Log } {
+        fresh()
+        assert network_kind("networks=vpns-each|1|2") == OF_VPNS | TURNS && pool_members("networks=vpns-site|700|701|x\n") == [700, 701]
+        w32(vpn(3) + V_KIND, OF_VPNS | TURNS)
+        vpn_apps(3, "C:\\x.exe")
+        pretend_members([700, 701], [HERE, 0x0200007F])
+        assert pool_look(3, [700, 701]) == (2, 0) && r32(vpn(3) + V_ADDRESS) == HERE && r32(vpn(3) + V_DNS) == 0x08080808
+        let a = line_for(3, FAR)
+        let b = line_for(3, FAR)
+        assert a != b && a + b == 1 && line_for(3, FAR) == a // the next one every time
+        // A port's datagrams stay together, or calls and games would break.
+        let p = line_for_port(3, 5000, FAR)
+        assert line_for_port(3, 5000, FAR) == p && line_for_port(3, 5000, CABLE) == p && line_for_port(3, 5001, FAR) != p
+        // One per site.
+        w32(vpn(3) + V_KIND, OF_VPNS | STEADY)
+        let one = line_for(3, 0x04030201)
+        let two = line_for(3, 0x08070605)
+        assert one != two && line_for(3, 0x04030201) == one && line_for(3, 0x08070605) == two
+        // One fails: the other does everything. Both: nothing gets out.
+        pretend_members([700, 701], [0, 0x0200007F])
+        assert pool_look(3, [700, 701]) == (1, 0) && line_for(3, 0x04030201) == 1 && line_for(3, 0x08070605) == 1 && r32(vpn(3) + V_ADDRESS) == 0x0200007F
+        pretend_members([700, 701], [0, 0])
+        w32(session(8) + S_STATE, ST_BLOCKED)
+        assert pool_look(3, [700, 701]) == (0, 1) && r32(vpn(3) + V_ADDRESS) == 0 && line_for(3, FAR) == -1
+        // One whose session is gone is no way out either.
+        assert pool_look(3, [700, 999]) == (0, 2)
+        for i in 0..2u64 { w64(session(i + 8) + S_ID, 0); w32(session(i + 8) + S_STATE, ST_OFF) }
+        vpn_apps(3, "")
+        w32(vpn(3) + V_KIND, 0)
+        fresh()
+    } }
+}
+
+test "the kill switch counts several VPNs as a VPN, and networks not" {
+    provide { std.Unsafe } { provide { Api, Net } {
+        ready()
+        vpn_apps(3, "C:\\pooled.exe")
+        w32(vpn(3) + V_KIND, SPEED)
+        assert is_open(3) && !wanted_rules().contains("pooled")
+        w32(vpn(3) + V_KIND, OF_VPNS | TURNS)
+        assert !is_open(3) && is_net(3) && wanted_rules().contains("+C:\\pooled.exe\n")
+        vpn_apps(3, "")
+        w32(vpn(3) + V_KIND, 0)
+    } }
+}
+
+test "what the node says about its VPNs is short enough" {
+    provide { std.Unsafe } { provide { Api, Net } {
+        ready()
+        let members: Vec<u64> = []
+        let bytes: Vec<u64> = []
+        for i in 0..15u64 { members.push(999_999_000_000_999_985 + i); bytes.push(0) }
+        let text = pool_text(members, "", mut bytes, 1000)
+        assert text.starts_with("\t999999000000999985|0|0\t") && text.len() + 15 * 9 <= 511
+    } }
+}
+
+test "nothing is tried again for an app that has hung up" {
+    provide { std.Unsafe } { provide { Api, Net, Fake } {
+        fresh()
+        w32(vpn(3) + V_KIND, OF_VPNS | TURNS)
+        let _ = route_set_line(3, 0, HERE, 1, 0)
+        let _ = route_set_line(3, 1, 0x0200007F, 1, 0)
+        route_lines_set(3)
+        let c = alloc(C_DATA + 2 * BUF)
+        w64(c, INVALID)
+        w32(c + C_SLOT, 3)
+        put_net16(c + C_SERVER_PORT, 9)
+        w32(c + C_SERVER, HERE)
+        assert reach(c) && r32(c + C_LINE) == 0
+        w32(c + C_EOF, 1)
+        assert !next_line(c) && r32(c + C_LINE) == 0
+        w32(c + C_EOF, 0)
+        assert next_line(c) && r32(c + C_LINE) == 1 // it still waits, so the other one gets its chance
+        w32(c + C_CONNECTING, 0)
+        assert !next_line(c)
+        drop_conn(c, true)
+        for i in 0..2u64 { let _ = route_set_line(3, i, 0, 0, 0) }
+        route_lines_set(3)
+        w32(vpn(3) + V_KIND, 0)
+        fresh()
+    } }
+}

@@ -9,7 +9,7 @@ const SHELF_ROW: f32 = 32.0
 const SHELF_FOOT: f32 = 50.0
 /// So many are downloaded at the same time, and none may be larger than this.
 const AT_ONCE: u64 = 6
-const MOST_PROFILE: u32 = 262144
+const MOST_PROFILE: u32 = 1_048_576
 const NO_JOB: u32 = 99
 
 /// What can be clicked in the panel.
@@ -76,7 +76,7 @@ fn State.trail_names(s: State) -> Vec<str> {
 fn State.list_folder(s: State) -> str {
     let .Some(l) = s.link() else { return s.shelf.root.clone() }
     if l.kind != .Here { return "${s.shelf.root}\\${library.shelf_of(l, s.trail_names())}" }
-    let at = l.text.clone()
+    let at = if l.text.ends_with("\\") { l.text[0..l.text.len() - 1].clone() } else { l.text.clone() } // a drive
     for t in s.shelf.trail { at.push("\\${t.name}") }
     at
 }
@@ -163,6 +163,7 @@ fn State.take_list(mut s: State, move list: library.Listing) needs { Engine } {
         let n = Engine.files(s.list_folder(), 0, mut buf)
         for e in library.read_folder(text_of(buf, n)).entries { have.push(std.text.lower(e.file)) }
     }
+    s.follow(list)
     s.shelf.list = move list
     let marks: Vec<Mark> = []
     for i in 0..s.shelf.list.entries.len() {
@@ -172,6 +173,17 @@ fn State.take_list(mut s: State, move list: library.Listing) needs { Engine } {
     s.shelf.marks = move marks
     for w in s.shelf.queue { s.set_mark(w.to, if w.job == NO_JOB { .Waits } else { .Loads }) }
     s.filter()
+}
+/// Another list takes the place of the one that is shown. What the user has in the hand comes from the old one, and so does an
+/// open menu, so both have to mean the same things in the new one.
+fn State.follow(mut s: State, list: library.Listing) {
+    if s.drag is .Take(i) {
+        s.drag = .None
+        if i < s.shelf.list.entries.len() { for k in 0..list.entries.len() { if !list.entries[k].folder && list.entries[k].file == s.shelf.list.entries[i].file { s.drag = .Take(k); break } } }
+    }
+    let about = false
+    if s.menu is .Some(m) { for it in m.items { if it.pick is .RemoveFile(_) { about = true } } }
+    if about { s.close_menu() }
 }
 fn State.set_mark(mut s: State, to: str, mark: Mark) {
     if !s.from_web() { return }
@@ -228,12 +240,23 @@ fn State.shelf_poll(mut s: State) -> bool needs { Engine } {
         if s.shelf.queue[i].job != NO_JOB { continue }
         let job = s.free_job()
         if job == NO_JOB { break }
-        if Engine.fetch(job, s.shelf.queue[i].url, 0, MOST_PROFILE) == 0 { break }
+        if Engine.fetch(job, s.shelf.queue[i].url, 0, MOST_PROFILE) == 0 { // such as an address that is far too long
+            let to = s.shelf.queue[i].to.clone()
+            s.shelf.refused += 1
+            s.shelf.queue[i].url = ""
+            s.set_mark(to, .Bad)
+            s.say_shelf("${s.shelf.queue[i].name} can't be downloaded.", true)
+            news = true
+            continue
+        }
         s.shelf.queue[i].job = job
         s.set_mark(s.shelf.queue[i].to.clone(), .Loads)
         running += 1
         news = true
     }
+    let left = s.shelf.queue.len()
+    s.shelf.queue.retain { w => !w.url.is_empty() }
+    if s.shelf.queue.len() < left { s.sum_up() }
     news
 }
 fn State.see_list(mut s: State) needs { Engine } {
@@ -263,6 +286,7 @@ fn State.see_profile(mut s: State, i: u64) -> bool needs { Engine } {
     let job = s.shelf.queue[i].job
     let code = Engine.fetched(job) - 2
     let text = taken(job)
+    s.shelf.queue[i].job = NO_JOB // its job is free again now; stop_getting must not park it on the stale list
     let to = s.shelf.queue[i].to.clone()
     if code == 403 || code == 429 || code == 0 { // the same will happen to the rest
         s.stop_getting()
@@ -296,7 +320,10 @@ fn State.sum_up(mut s: State) {
 /// Forgets the downloads that are waiting. Those that are running end by themselves.
 fn State.stop_getting(mut s: State) {
     for i in 0..s.shelf.queue.len() {
+        if s.shelf.queue[i].url.is_empty() { continue } // done a moment ago, and its mark says how it went
         s.set_mark(s.shelf.queue[i].to.clone(), .New)
+        // A finished download has had its job set back to NO_JOB, so only the ones still running are drained here.
+        // Parking an already-free job here would leave the list waiting on it for ever (shelf_busy never clears).
         if s.shelf.queue[i].job != NO_JOB { s.shelf.stale.push(s.shelf.queue[i].job) }
     }
     s.shelf.queue = []
@@ -336,17 +363,15 @@ fn State.put_profile(mut s: State, path: str, then: Then) needs { Engine } {
     let x = (s.left() + s.w) / 2.0
     let spot = s.world(x, 60.0)
     let below: f32 = -1_000_000.0
-    for n in s.g.nodes { if n.kind == .Profile && n.y > below { below = n.y; spot = (n.x + graph.W / 2.0, n.y + 20.0) } } // below the other profiles
-    if graph.index_of(s.g, s.selected) is .Some(k) { if s.g.nodes[k].kind == .Profile && s.g.nodes[k].path.is_empty() { spot = (s.g.nodes[k].x + graph.W / 2.0, s.g.nodes[k].y + 20.0) } }
+    for n in s.g.nodes { if n.kind == .Profile && n.y > below && graph.group_of(s.g, n.id) is .None { below = n.y; spot = (n.x + graph.W / 2.0, n.y + 20.0) } } // below the other profiles
+    if !s.g.groups.is_empty() { let b = s.bounds(); spot = (b.0 + graph.W / 2.0, b.3 + 44.0) } // groups may be anywhere, and it belongs to none
+    if graph.index_of(s.g, s.selected) is .Some(k) { if s.g.nodes[k].kind == .Profile && s.g.nodes[k].path.is_empty() && !graph.is_hidden(s.g, s.selected) { spot = (s.g.nodes[k].x + graph.W / 2.0, s.g.nodes[k].y + 20.0) } }
     if then is .UseAt(a, b) { spot = (a, b) }
     s.mark()
     let files: Vec<str> = [path.clone()]
     let d = graph.drop_files(mut s.g, files, spot.0, spot.1)
     if !d.added.is_empty() { s.pick(d.added[0]); s.changed() } else if d.known != 0 { s.pick(d.known) }
-    if s.fitting { s.fit() } else if graph.index_of(s.g, s.selected) is .Some(k) { // bring it into view
-        let end = s.to_y + (s.g.nodes[k].y + graph.height(s.g, s.g.nodes[k])) * s.to_z
-        if end > s.h - BAR_H - 16.0 { s.to_y -= end - (s.h - BAR_H - 16.0) }
-    }
+    if s.fitting { s.fit() } else { let id = s.selected; s.show_node(id) }
     s.note = s.drop_note(d, graph.DroppedApps {}, [])
 }
 /// Whether a node on the canvas uses this file.

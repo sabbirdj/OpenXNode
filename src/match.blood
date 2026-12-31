@@ -3,7 +3,9 @@ namespace openxnode.win
 
 pub const MAX_VPNS: u64 = 16
 pub const NO_VPN: i32 = -1
-const MAX_APPS: u64 = 64
+/// The most apps on one VPN. `SETS` has no room for more, and the kill switch takes its apps from there as well, so any
+/// beyond it would use the normal internet. graph.MOST_APPS is the same number: the canvas never sends more.
+const MAX_APPS: u64 = 112
 
 // What is where in this file's part of the shared memory.
 const MATCH_LOCK: u64 = MATCH
@@ -193,18 +195,47 @@ fn is_helper(set: u64, pid: u32, born: u64, path: u64) -> bool needs { std.Unsaf
     yes
 }
 
+/// Whether a process has ended. One that Windows won't let us look at is still there.
+fn has_ended(pid: u32) -> bool needs { std.Unsafe, Api } {
+    let h = Api.open_process(0x1000, 0, pid)
+    if h == 0 { return Api.get_last_error() == 87 }
+    // Someone may still hold on to one that has ended. Then it has a time when it did.
+    let born: u64 = 0
+    let ended: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    let ok = Api.process_times(h, mut born, mut ended, mut a, mut b) != 0
+    let _ = Api.close_handle(h)
+    ok && ended != 0
+}
+/// The VPN of a process that can't be asked any more. A program may send its last packet and be gone before anyone looks. Then
+/// what was found out before counts. If that is nothing, nobody can tell whose the packet is, so while any app belongs to a
+/// VPN it doesn't get out. `born`: when it started, if Windows still knew that. Its number may have been another one's before.
+fn of_gone(pid: u32, born: u64) -> i32 needs { std.Unsafe, Api } {
+    let known = KNOWN + (pid.to_u64() >> 2 & (KNOWN_COUNT - 1)) * 16
+    Api.lock(MATCH_LOCK)
+    let slot = if r32(known) == pid && (born == 0 || r64(known + 8) == born) { r32(known + 4).to_i32() } else { NOWHERE }
+    let any = false
+    for s in 0..MAX_VPNS { if r64(SETS + s * SET_SIZE) > 0 && !is_open(s.to_i32()) { any = true } }
+    Api.unlock(MATCH_LOCK)
+    if slot == KEPT_OUT { return NO_VPN }
+    if slot != NOWHERE && slot != NO_VPN { return slot }
+    if slot == NOWHERE && any && whole_slot() == NO_VPN && (born != 0 || has_ended(pid)) { return NOWHERE }
+    whole_slot()
+}
 /// The VPN that a process belongs to, or -1.
 pub fn vpn_of(pid: u32) -> i32 needs { std.Unsafe, Api } {
         for s in 0..MAX_VPNS { if pid != 0 && r32(VPN_PID + s * 4) == pid { return way_out(s) } }
         // Windows itself, this program's updates, and whoever is gone already only go with the whole PC.
         if pid <= 4 || pid == Api.my_pid() { return whole_slot() }
         let born = process(pid, 0, 0)
-        if born == 0 { return whole_slot() }
+        if born == 0 { return of_gone(pid, 0) }
         let known = KNOWN + (pid.to_u64() >> 2 & (KNOWN_COUNT - 1)) * 16
         Api.lock(MATCH_LOCK)
         if r32(known) != pid || r64(known + 8) != born {
             let slot = NO_VPN
             let path = alloc(2048)
+            let was = born
             born = process(pid, path, 1024)
             if born != 0 {
                 for s in 0..OUT + 1 {
@@ -221,6 +252,7 @@ pub fn vpn_of(pid: u32) -> i32 needs { std.Unsafe, Api } {
             }
             if slot >= 0 { note_helper(slot.to_u64(), path) }
             free(path)
+            if born == 0 { Api.unlock(MATCH_LOCK); return of_gone(pid, was) } // it is just ending: Windows has it, but not its path
             w32(known, pid)
             w32(known + 4, slot.to_u32())
             w64(known + 8, born)

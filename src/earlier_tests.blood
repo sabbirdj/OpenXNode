@@ -1,0 +1,77 @@
+namespace openxnode.win
+
+fn canvas(n: u64) -> Vec<u8> { let s = "graph=1\nnode=$n profile 0 0\npath=\n"; let out: Vec<u8> = []; for i in 0..s.len() { out.push(s.byte(i)) }; out }
+fn forget_copies() needs { std.Unsafe, Api, Files } { for n in earlier_names() { let _ = delete(data_file("earlier\\$n")) } }
+
+test "a canvas is copied before it changes, and comes back if it is gone" {
+    provide { std.Unsafe, Api, Desk, Files } {
+        ready()
+        assert r64(IS_APP) != APP_MARK // these are the tests' own files
+        forget_copies()
+        let _ = delete(data_file("settings.txt"))
+        let one = canvas(1)
+        let two = canvas(2)
+        let three = canvas(3)
+        assert at_save(one.view_of()) == 1 && earlier_names().is_empty() // there was nothing before
+        assert at_save(two.view_of()) == 1 && earlier_names().len() == 1
+        assert at_save(three.view_of()) == 1 && earlier_names().len() == 1 // the first copy is from just now
+        let buf = Vec.filled<u8>(1000, 0)
+        let n = at_earlier(mut buf)
+        let name = std.text.from_utf8_lossy(buf.view_of()[0..n]).split("\n")[0].clone()
+        assert name.len() == 15 && rough_minutes(name) != 0
+        let which = std.bytes.of_str(name)
+        n = at_earlier_read(which.view_of(), mut buf)
+        assert buf.view_of()[0..n] == one.view_of()
+        // Whatever deletes the canvas, the newest copy takes its place.
+        assert delete(data_file("settings.txt"))
+        n = at_load(mut buf)
+        assert buf.view_of()[0..n] == one.view_of() && exists(data_file("settings.txt"))
+        // Only names of that kind lead anywhere.
+        for bad in ["..\\settings", "", "20261231-00153", "xxxxxxxx-xxxxxx"] { let b = std.bytes.of_str(bad); assert at_earlier_read(b.view_of(), mut buf) == 0 }
+        forget_copies()
+        let _ = delete(data_file("settings.txt"))
+    }
+}
+
+test "only the newest copies are kept" {
+    provide { std.Unsafe, Api, Desk, Files } {
+        ready()
+        forget_copies()
+        let _ = Api.create_folder(wide(data_file("earlier")), 0)
+        for i in 10..45u64 { assert write_all(data_file("earlier\\canvas-20250101-0000$i.txt"), canvas(i).view_of()) }
+        keep_copy(canvas(99), true)
+        let names = earlier_names()
+        assert names.len() == MOST_EARLIER && names[names.len() - 1] > "canvas-2026" && names[0] == "canvas-20250101-000016.txt"
+        keep_copy(canvas(99), true) // the same again
+        assert earlier_names().len() == MOST_EARLIER
+        // An empty canvas is nothing to keep.
+        let empty = std.bytes.of_str("graph=1\n")
+        at_keep(empty.view_of())
+        assert earlier_names()[MOST_EARLIER - 1] == names[MOST_EARLIER - 1]
+        forget_copies()
+    }
+}
+
+test "a file with another name beside the copies is left alone" {
+    provide { std.Unsafe, Api, Desk, Files } {
+        ready()
+        forget_copies()
+        let _ = Api.create_folder(wide(data_file("earlier")), 0)
+        let odd = ["canvas-2026123\u{e9}001530.txt", "canvas-2026-old-copy-1.txt", "canvas-\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}1.txt"]
+        for o in odd { assert o.len() == 26 && !is_copy(o) && write_all(data_file("earlier\\$o"), canvas(5).view_of()) }
+        assert earlier_names().is_empty()
+        keep_copy(canvas(1), false)
+        keep_copy(canvas(2), false) // from just now
+        assert earlier_names().len() == 1 && is_copy(earlier_names()[0])
+        let buf = Vec.filled<u8>(1000, 0)
+        assert at_earlier(mut buf) == 16
+        for o in odd { assert exists(data_file("earlier\\$o")) && delete(data_file("earlier\\$o")) }
+        forget_copies()
+    }
+}
+
+test "the time in a copy's name can be compared" {
+    assert rough_minutes("20261231-001530") + 10 == rough_minutes("20261231-002500") && rough_minutes("20270101-000000") > rough_minutes("20261231-235959")
+    assert rough_minutes("") == 0 && rough_minutes("20261231001530") == 0
+    assert rough_minutes("2026123\u{e9}001530") == 0 && rough_minutes("20261231-00153x") == 0 && rough_minutes("20261231\u{e9}01530") == 0
+}

@@ -5,7 +5,7 @@
 advapi32.dll
     CloseServiceHandle CloseTrace ControlService ControlTraceW ConvertSidToStringSidW
     ConvertStringSecurityDescriptorToSecurityDescriptorW CredDeleteW CredEnumerateW CredFree EnableTraceEx2
-    EventRegister EventUnregister EventWrite GetTokenInformation OpenProcessToken OpenSCManagerW OpenServiceW
+    EventRegister EventUnregister EventWrite GetKernelObjectSecurity GetTokenInformation OpenProcessToken OpenSCManagerW OpenServiceW
     OpenTraceW ProcessTrace QueryServiceConfigW QueryServiceStatus QueryServiceStatusEx RegCloseKey RegCreateKeyExW
     RegDeleteTreeW RegGetValueW RegOpenKeyExW RegQueryValueExW RegSetValueExW StartTraceW
 
@@ -28,7 +28,7 @@ api-ms-win-crt-string-l1-1-0.dll
     strlen
 
 comdlg32.dll
-    GetOpenFileNameW
+    GetOpenFileNameW GetSaveFileNameW
 
 credui.dll
     CredUIConfirmCredentialsW CredUIPromptForCredentialsW
@@ -57,9 +57,12 @@ iphlpapi.dll
     GetExtendedTcpTable GetExtendedUdpTable GetIfEntry2 GetIpInterfaceEntry GetUnicastIpAddressEntry
     InitializeIpForwardEntry InitializeIpInterfaceEntry InitializeUnicastIpAddressEntry SendARP SetIpInterfaceEntry
 
+bcrypt.dll
+    BCryptDecrypt BCryptDestroyKey BCryptEncrypt BCryptGenRandom BCryptGenerateSymmetricKey BCryptHash
+
 kernel32.dll
-    AcquireSRWLockExclusive AcquireSRWLockShared AssignProcessToJobObject AttachConsole CallNamedPipeW CloseHandle
-    CompareStringOrdinal ConnectNamedPipe CopyFileW CreateDirectoryW CreateEventW CreateFileW CreateJobObjectW
+    AcquireSRWLockExclusive AcquireSRWLockShared AssignProcessToJobObject AttachConsole CloseHandle
+    GetLocalTime CompareStringOrdinal ConnectNamedPipe CopyFileW CreateDirectoryW CreateEventW CreateFileW CreateJobObjectW
     CreateMutexW CreateNamedPipeW CreatePipe CreateProcessW CreateThread CreateToolhelp32Snapshot
     CreateWaitableTimerExW DeleteFileW DeleteProcThreadAttributeList DisconnectNamedPipe FindClose FindFirstFileW
     FindNextFileW FindResourceW FlsAlloc FlsSetValue FlushFileBuffers FreeLibrary GetCommandLineW GetCurrentProcess
@@ -69,16 +72,20 @@ kernel32.dll
     GetSystemDirectoryW GetSystemInfo GetSystemTimePreciseAsFileTime GetTickCount64 GetWindowsDirectoryW HeapAlloc
     HeapFree InitializeProcThreadAttributeList LoadLibraryExA LoadLibraryExW LoadResource LocalFree LockResource
     MoveFileExW MultiByteToWideChar OpenProcess Process32FirstW Process32NextW ProcessIdToSessionId
-    QueryFullProcessImageNameW QueryPerformanceCounter QueryPerformanceFrequency ReadFile ReleaseSRWLockExclusive
+    PeekNamedPipe QueryFullProcessImageNameW QueryPerformanceCounter QueryPerformanceFrequency ReadFile ReleaseSRWLockExclusive
     ReleaseSRWLockShared RemoveDirectoryW ResetEvent ResumeThread RtlCaptureStackBackTrace RtlLookupFunctionEntry
     SearchPathW SetDefaultDllDirectories SetErrorMode SetEvent SetHandleInformation SetInformationJobObject
-    SetLastError SetThreadPriority SetThreadStackGuarantee SetUnhandledExceptionFilter SetWaitableTimer
+    SetEnvironmentVariableW SetLastError SetNamedPipeHandleState SetThreadPriority SetThreadStackGuarantee SetUnhandledExceptionFilter SetWaitableTimer
     SizeofResource Sleep SleepConditionVariableSRW TerminateProcess TlsAlloc TlsGetValue TlsSetValue
+    TransactNamedPipe
     UpdateProcThreadAttribute VirtualAlloc VirtualFree WaitForMultipleObjects WaitForSingleObject WaitNamedPipeW
     WakeAllConditionVariable WideCharToMultiByte WriteFile
 
 msimg32.dll
     AlphaBlend
+
+normaliz.dll
+    IdnToAscii
 
 ntdll.dll
     __chkstk
@@ -118,7 +125,7 @@ version.dll
 
 winhttp.dll
     WinHttpCloseHandle WinHttpConnect WinHttpOpen WinHttpOpenRequest WinHttpQueryHeaders WinHttpReadData
-    WinHttpReceiveResponse WinHttpSendRequest WinHttpSetTimeouts
+    WinHttpReceiveResponse WinHttpSendRequest WinHttpSetOption WinHttpSetTimeouts
 
 ws2_32.dll
     WSAGetLastError WSAIoctl WSAPoll WSAStartup accept bind closesocket connect getsockname ioctlsocket listen recv

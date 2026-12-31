@@ -37,10 +37,12 @@ const C_TRIED: u64 = 100
 const C_SERVER: u64 = 104
 const C_SERVER_PORT: u64 = 108
 const C_SINCE: u64 = 112
-const C_DATA: u64 = 120
+const C_HEARD: u64 = 120 // when something last came in, from either side
+const C_DATA: u64 = 128
+/// How long a connection may be silent after one side has ended it, in ms. Some programs never end theirs.
+const HALF_OPEN: u64 = 600000
 /// How long a server may take to answer before another network gets a chance, in ms.
 const PATIENCE: u64 = 3000
-
 fn conn_socket(c: u64, side: u64) -> u64 needs { std.Unsafe } { r64(c + side * 8) }
 fn waiting(c: u64, side: u64) -> u64 needs { std.Unsafe } { r64(c + C_WAITING + side * 16 + 8) }
 
@@ -60,6 +62,7 @@ fn give_up_port(c: u64) needs { std.Unsafe } {
     let own = OWN_TCP + r16(c + C_OWN).to_u64() * 8
     w64(own, r64(own) | OVER)
     w16(c + C_OWN, 0)
+    if r32(c + C_SLOT).to_i32() >= NOWHERE { return } // to a DNS server without a VPN, which is no line
     let open = line_at(r32(c + C_SLOT).to_i32(), r32(c + C_LINE).to_i32()) + L_OPEN
     if r32(open) > 0 { w32(open, r32(open) - 1) }
 }
@@ -76,7 +79,7 @@ fn reach(c: u64) -> bool needs { std.Unsafe, Api, Net } {
     if !bind_to_vpn(b, slot, line) || !no_waiting(b) { return false }
     Api.lock(FLOW_LOCK)
     w16(c + C_OWN, claim(b, OWN_TCP))
-    if r16(c + C_OWN) != 0 { let open = line_at(slot, line) + L_OPEN; w32(open, r32(open) + 1) }
+    if r16(c + C_OWN) != 0 && slot < NOWHERE { let open = line_at(slot, line) + L_OPEN; w32(open, r32(open) + 1) }
     Api.unlock(FLOW_LOCK)
     if r16(c + C_OWN) == 0 { return false }
     let m = alloc(24) // where to, then "yes"
@@ -88,10 +91,11 @@ fn reach(c: u64) -> bool needs { std.Unsafe, Api, Net } {
     let _ = Net.set_option(b, 6, 1, m + 16, 4)
     Net.connect(b, m, 16) == 0 || Net.error() == WOULD_BLOCK
 }
-/// Tries the server over another network, as long as nothing has been sent yet. False if there is none left.
+/// Tries the server over another line, as long as nothing has been sent yet. False if there is none left, or if the app has
+/// hung up meanwhile.
 fn next_line(c: u64) -> bool needs { std.Unsafe, Api, Net } {
     let slot = r32(c + C_SLOT).to_i32()
-    if !is_net(slot) || r32(c + C_CONNECTING) == 0 { return false }
+    if !is_net(slot) || r32(c + C_CONNECTING) == 0 || r32(c + C_EOF) != 0 { return false }
     loop {
         w32(c + C_TRIED, r32(c + C_TRIED) | (1 << r32(c + C_LINE)))
         let line = best_line(slot, r32(c + C_TRIED))
@@ -169,10 +173,11 @@ fn conn_read(c: u64, side: u64) needs { std.Unsafe, Api, Net } {
     let n = Net.recv(conn_socket(c, side), data + at + len, room.to_i32(), 0)
     if n > 0 {
         w64(w + 8, len + n.to_u64())
+        w64(c + C_HEARD, Api.tick())
         let slot = r32(c + C_SLOT).to_i32()
-        if !is_net(slot) { add64(vpn(slot) + V_BYTES, n.to_u64()) } else if side == 1 { w64(line_at(slot, r32(c + C_LINE).to_i32()) + L_HEARD, Api.tick()) }
+        if !is_open(slot) { add64(vpn(slot) + V_BYTES, n.to_u64()) } else if side == 1 { w64(line_at(slot, r32(c + C_LINE).to_i32()) + L_HEARD, Api.tick()) }
     }
-    else if n == 0 { w32(c + C_EOF + side * 4, 1) }
+    else if n == 0 { w32(c + C_EOF + side * 4, 1); w64(c + C_HEARD, Api.tick()) }
     else if Net.error() != WOULD_BLOCK { w32(c + C_DEAD, 1) }
 }
 /// Gives a side what waits for it.
@@ -222,6 +227,8 @@ fn ping_reply(a: u64) needs { std.Unsafe, Api, Net, Divert } {
         deliver(REPLY, got.to_u32(), r32(a + A_INDEX), r32(a + A_SUB), false)
     }
 }
+/// An answer was too long for a datagram, so Windows asks again over TCP. That goes the same way. `rule`: plus 1.
+fn cut_short(slot: i32, rule: i32) needs { std.Unsafe, Api } { w32(DNS_TCP_SLOT, slot.to_u32()); w32(DNS_TCP_RULE, rule.to_u32()); w64(DNS_TCP_UNTIL, Api.tick() + 5000) }
 /// Hands answers that came in on a VPN socket back to its app.
 fn udp_reply(a: u64) needs { std.Unsafe, Api, Net, Divert } {
     if r32(a + A_PING) != 0 { ping_reply(a); return }
@@ -236,8 +243,8 @@ fn udp_reply(a: u64) needs { std.Unsafe, Api, Net, Divert } {
         let n = got.to_u64()
         if r32(a + A_DNS) != 0 {
             if r32(from + 4) != r32(a + A_SERVER) || r16(from + 2) != 0x3500 || n < 12 { continue }
-            if r8(REPLY + head + 2) & 2 != 0 { w32(DNS_TCP_SLOT, r32(a + A_SLOT)); w64(DNS_TCP_UNTIL, Api.tick() + 5000) } // cut short: Windows asks again over TCP
-            w32(v + V_DNS_WAITING, 0)
+            if r8(REPLY + head + 2) & 2 != 0 { cut_short(if r32(a + A_SLOT).to_i32() >= DIRECT { NO_VPN } else { r32(a + A_SLOT).to_i32() }, r32(a + A_RULE).to_i32()) }
+            w32((if r32(a + A_RULE) != 0 { vpn(direct(r32(a + A_RULE).to_i32() - 1)) } else { v }) + V_DNS_WAITING, 0)
             if v6 {
                 ip6_head(REPLY, UDP + n, 17, a + A_THEM, a + A_ME)
                 let u = REPLY + IP6
@@ -358,9 +365,10 @@ pub fn relay_main(unused: u64) -> u32 {
                 let c = r64(CONNS + i * 8)
                 if r32(c + C_CONNECTING) != 0 && age(now, r64(c + C_SINCE)) > PATIENCE {
                     w64(c + C_SINCE, now)
-                    if !next_line(c) && r16(c + C_OWN) == 0 { w32(c + C_DEAD, 1) }
+                    if !next_line(c) && (r16(c + C_OWN) == 0 || r32(c + C_EOF) != 0) { w32(c + C_DEAD, 1) } // nobody waits for it any more
                 }
-                let dead = r32(c + C_DEAD) != 0
+                let half = (r32(c + C_EOF) != 0) != (r32(c + C_EOF + 4) != 0)
+                let dead = r32(c + C_DEAD) != 0 || (half && age(now, r64(c + C_HEARD)) > HALF_OPEN)
                 let done = r32(c + C_EOF) != 0 && r32(c + C_EOF + 4) != 0 && waiting(c, 0) == 0 && waiting(c, 1) == 0
                 if dead || done { drop_conn(take_conn(i), dead) } else { i += 1 }
             }

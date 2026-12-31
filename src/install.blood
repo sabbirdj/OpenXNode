@@ -309,7 +309,7 @@ pub fn openvpn_needed() -> u32 needs { std.Unsafe, Api, Installer, Http } {
     2
 }
 /// OpenXNode is still installed if this fails: REMARK then says what to do.
-fn add_openvpn(needed: u32) needs { std.Unsafe, Api, Installer, Run } {
+fn add_openvpn(needed: u32) needs { std.Unsafe, Api, Installer, Run, Cng } {
     let problem: str = ""
     if is_test() { problem = "OpenVPN could not be downloaded." } else {
         // Only administrators can write in this folder, so nobody can swap the file after it is checked.
@@ -317,9 +317,7 @@ fn add_openvpn(needed: u32) needs { std.Unsafe, Api, Installer, Run } {
         step("Downloading OpenVPN from openvpn.net", 700)
         if Installer.download(0, wide(OPENVPN_URL), wide(msi), 0, 0) != 0 { problem = "OpenVPN could not be downloaded." } else {
             let data = read_all(msi, 200_000_000)
-            let h = std.crypto.Sha256.new()
-            h.update(data.view_of())
-            if std.enc.hex_32(h.finish()) != OPENVPN_SHA256 { problem = "The OpenVPN download was not the expected file, so it was not used." } else {
+            if sha256(data.view_of()) != .Some(OPENVPN_SHA256) { problem = "The OpenVPN download was not the expected file, so it was not used." } else {
                 step("Installing OpenVPN", 850)
                 // A new install gets only what OpenXNode needs. An older one is updated with the parts it already has.
                 let parts = if needed == 1 { " ADDLOCAL=OpenVPN,Drivers,Drivers.TAPWindows6" } else { "" }
@@ -349,7 +347,7 @@ fn set_number(k: u64, name: str, value: u32) needs { std.Unsafe, Api, Installer 
 /// This Setup's version, such as "1.2.3".
 pub fn setup_version() -> str needs { std.Unsafe, Api, Http } { let v = file_version(my_path()); "${v >> 32}.${v >> 16 & 0xFFFF}.${v & 0xFFFF}" }
 
-fn install() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk } {
+fn install() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk, Cng } {
     let vpn = openvpn_needed()
     if !close_app() { return give_up("OpenXNode is still closing. Wait a moment, then run Setup again.") }
     step("Copying files", 500)
@@ -415,10 +413,34 @@ fn stop_our_driver() needs { std.Unsafe, Api, Installer } {
     }
     let _ = Installer.close_service(all)
 }
+fn is_link(path: str) -> bool needs { std.Unsafe, Api } { let how = Api.attributes(wide(path)); how != 0xFFFFFFFF && how & 0x400 != 0 }
+/// Deletes a folder and everything in it. If it or a folder in it only leads to another place, just that link goes.
+fn remove_tree(path: str) needs { std.Unsafe, Api, Installer } {
+    if is_link(path) { let _ = Installer.remove_folder(wide(path)); return }
+    let m = alloc(700)
+    let find = Installer.first(wide("$path\\*"), m)
+    if find != INVALID {
+        loop {
+            let name = text_at(m + 44)
+            let how = r32(m)
+            if name != "." && name != ".." {
+                let child = "$path\\$name"
+                if how & 0x10 != 0 { remove_tree(child) } else { let _ = delete(child) }
+            }
+            if Installer.next(find, m) == 0 { break }
+        }
+        let _ = Installer.end_search(find)
+    }
+    free(m)
+    let _ = Installer.remove_folder(wide(path))
+}
 fn forget_settings() needs { std.Unsafe, Api, Installer } {
     let at = place(APPDATA, "AppData")
-    if !at.is_empty() {
-        for name in ["settings.txt", "settings.txt.old", "options.txt"] { let _ = delete("$at\\OpenXNode\\$name") }
+    if !at.is_empty() && is_link("$at\\OpenXNode") { let _ = Installer.remove_folder(wide("$at\\OpenXNode")) }
+    else if !at.is_empty() {
+        remove_tree("$at\\OpenXNode\\earlier")
+        remove_tree("$at\\OpenXNode\\library") // the saved profiles hold private keys, and some a password
+        for name in ["settings.txt", "settings.txt.part", "settings.txt.old", "settings.txt.unread", "options.txt", "options.txt.part"] { let _ = delete("$at\\OpenXNode\\$name") }
         let _ = Installer.remove_folder(wide("$at\\OpenXNode"))
     }
     if is_test() { return }
@@ -461,7 +483,7 @@ fn uninstall() -> bool needs { std.Unsafe, Api, Com, Installer, Run, Desk, Wall 
     true
 }
 /// Installs or removes, on the thread that calls it.
-pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk, Wall } {
+pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, Desk, Wall, Cng } {
     let _ = Api.com_start(0, 2)
     let ok = if is_on(REMOVING) { uninstall() } else { install() }
     Api.com_end()
@@ -469,7 +491,7 @@ pub fn setup_now() -> bool needs { std.Unsafe, Api, Com, Installer, Http, Run, D
 }
 @c_fn("install_main")
 pub fn install_main(unused: u64) -> u32 {
-    provide { std.Unsafe } { provide { Api, Com, Installer, Http, Run, Desk, Wall } {
+    provide { std.Unsafe } { provide { Api, Com, Installer, Http, Run, Desk, Wall, Cng } {
         let began = Api.tick()
         let ok = setup_now()
         w32(I_PROGRESS, 1000)

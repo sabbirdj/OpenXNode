@@ -1,0 +1,418 @@
+/// Groups on the canvas. Folded, one is a card with the icons of its apps, its name and a switch. When it opens, that card
+/// grows into a frame, and its nodes come out of it as the edge passes them.
+namespace openxnode
+
+/// Where a group is drawn, on its way to where it belongs. `open`: 0 is folded, and 1 shows everything in it. What begins
+/// with a `v` is how fast that changes.
+@derive(Copy) struct Sheet { id: u64, x: f32, y: f32, w: f32, h: f32, open: f32, vx: f32 = 0.0, vy: f32 = 0.0, vw: f32 = 0.0, vh: f32 = 0.0, vo: f32 = 0.0, alpha: f32 = 1.0, edge: Rgb, phase: f32 = 0.0 }
+/// The inside of an open group, a little darker than its nodes.
+const SHEET: u32 = 0x151518
+/// The cards with a group's icons and name have these numbers.
+const SHEETS: u64 = 8_000_000
+const STRIP_W: f32 = 196.0
+const STRIP_H: f32 = 40.0
+const TILE: f32 = 26.0
+/// How fast things move: while a group opens or folds, and otherwise. Then everything up and down is a little faster, so that
+/// a group is high enough for its nodes by the time its edge gets to them.
+const CALM: f32 = 11.0
+const CALM_DOWN: f32 = 18.0
+const BRISK: f32 = 26.0
+
+/// A move that begins and ends softly: where something is after `dt` seconds, and how fast it goes then. All that moves at
+/// the same pace gets there together, so that a group and the rows below it never touch on the way.
+fn glide(at: f32, speed: f32, to: f32, pace: f32, dt: f32) -> (f32, f32) {
+    let off = at - to
+    let push = (speed + pace * off) * dt
+    let fade = std.f32.exp(-pace * dt)
+    (to + (off + push) * fade, (speed - pace * push) * fade)
+}
+
+// ---- finding ----
+
+fn State.sheet(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.sheets.len() { if s.sheets[i].id == id { return .Some(i) } }
+    .None
+}
+/// The sheet of the group that a node is in.
+fn State.sheet_of(s: State, node: u64) -> Option<Sheet> {
+    let .Some(k) = graph.group_of(s.g, node) else { return .None }
+    if s.sheet(s.g.groups[k].id) is .Some(i) { .Some(s.sheets[i]) } else { .None }
+}
+fn State.veil(s: State, node: u64) -> f32 { if s.look(node) is .Some(i) { s.looks[i].veil } else { 0.0 } }
+/// Where a node is drawn: a little closer to its group's name while it comes out or goes in.
+fn State.shown_at(s: State, i: u64) -> (f32, f32) { (s.looks[i].x - s.looks[i].veil * 30.0, s.looks[i].y - s.looks[i].veil * 22.0) }
+/// Whether some group is on its way.
+fn State.folding(s: State) -> bool {
+    for p in s.sheets {
+        let .Some(k) = graph.group_index(s.g, p.id) else { continue }
+        if std.f32.abs(p.open - (if s.g.groups[k].folded { 0.0 } else { 1.0 })) > 0.002 { return true }
+    }
+    false
+}
+/// Whether a wire runs inside one group.
+fn State.is_inside(s: State, w: graph.Wire) -> bool { let k = graph.group_of(s.g, w.from); k is .Some(_) && k == graph.group_of(s.g, w.to) }
+/// Where the two ends of a wire are.
+fn State.ends(s: State, w: graph.Wire) -> ((f32, f32), (f32, f32)) { if s.is_inside(w) { (s.own_plug(w.from, true), s.own_plug(w.to, false)) } else { (s.plug(w.from, true), s.plug(w.to, false)) } }
+/// How much of a wire shows. One inside a group goes with its nodes, and one between two folded groups shows once either opens.
+fn State.wire_alpha(s: State, w: graph.Wire) -> f32 {
+    let a = s.veil(w.from)
+    let b = s.veil(w.to)
+    if a <= 0.0 && b <= 0.0 { return 1.0 }
+    1.0 - (if s.is_inside(w) { std.f32.max(a, b) } else { a * b })
+}
+/// The Connect nodes of a group.
+fn State.switches(s: State, k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in s.g.nodes { if n.kind == .Connect && s.g.groups[k].nodes.contains(n.id) { out.push(n.id) } }
+    out
+}
+/// The most telling state among them, and how much goes through all of them.
+fn State.group_state(s: State, k: u64) -> (u32, f32) {
+    let best: u32 = OFF
+    let speed: f32 = 0.0
+    let all = s.switches(k)
+    for c in all { let e = s.connect_state(c); if rank(e) > rank(best) { best = e } }
+    for l in s.live { if l.engine == ON && all.contains(graph.connect_of(l.id)) { for r in s.runs { if r.id == l.id && !r.apps.is_empty() { speed += l.speed } } } }
+    (best, speed)
+}
+fn State.group_is_chosen(s: State, k: u64) -> bool {
+    for id in s.g.groups[k].nodes { if !s.chosen.contains(id) && graph.index_of(s.g, id) is .Some(_) { return false } }
+    true
+}
+/// Keeps the groups off each other when one has grown, such as by another app. Those that were only moved stay where the user
+/// put them.
+fn State.make_room(mut s: State) {
+    for k in 0..s.g.groups.len() {
+        if s.g.groups[k].folded { continue }
+        let id = s.g.groups[k].id
+        let now = graph.frame(s.g, k)
+        for f in s.frames { if f.0 == id && (now.w > f.1 + 0.5 || now.h > f.2 + 0.5) { graph.make_room(mut s.g, k); break } }
+    }
+    s.measure()
+}
+fn State.measure(mut s: State) {
+    s.frames = []
+    for k in 0..s.g.groups.len() { let a = graph.frame(s.g, k); s.frames.push((s.g.groups[k].id, a.w, a.h)) }
+}
+/// The group whose card or top is at a place on the canvas.
+fn State.group_at(s: State, x: f32, y: f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for p in s.sheets { if x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + graph.GROUP_H { found = .Some(p.id) } }
+    found
+}
+fn State.sheet_hits(s: State, p: Sheet) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(k) = graph.group_index(s.g, p.id) else { return out }
+    let end = p.x + p.w
+    if p.open > 0.5 { out.push(Hit { x: end - 104.0, y: p.y + 9.0, w: 32.0, h: 34.0, act: .GroupMore(p.id) }) }
+    if !s.switches(k).is_empty() { out.push(Hit { x: end - 71.0, y: p.y + 9.0, w: 34.0, h: 34.0, act: .GroupPower(p.id) }) }
+    if p.open > 0.9 { let at = s.strip_text(k); out.push(Hit { x: p.x + 10.0 + at, y: p.y + 12.0, w: name_box(graph.group_title(s.g, k), STRIP_W - at), h: 28.0, act: .GroupName(p.id) }) }
+    out.push(Hit { x: p.x, y: p.y, w: p.w, h: graph.GROUP_H, act: .Group(p.id) })
+    out
+}
+
+// ---- keeping step ----
+
+/// Gives new groups a sheet, and lets go of old ones.
+fn State.sync_sheets(mut s: State) {
+    let all: Vec<Sheet> = []
+    for p in s.sheets { if graph.group_index(s.g, p.id) is .Some(_) { all.push(p) } else { s.gone.push(p) } }
+    for k in 0..s.g.groups.len() {
+        let id = s.g.groups[k].id
+        if s.sheet(id) is .Some(_) { continue }
+        let folded = s.g.groups[k].folded
+        let a = graph.spot(s.g, k)
+        let p = Sheet { id, x: a.x, y: a.y, w: a.w, h: a.h, open: if folded { 0.0 } else { 1.0 }, alpha: if s.motion { 0.0 } else { 1.0 }, edge: rgb(EDGE) }
+        if s.motion && folded && s.all_shown(k) { // its nodes are still to be seen, so it closes around them
+            let l: f32 = 1_000_000.0
+            let t: f32 = 1_000_000.0
+            for n in s.g.groups[k].nodes { if s.look(n) is .Some(i) { l = std.f32.min(l, s.looks[i].x); t = std.f32.min(t, s.looks[i].y) } }
+            let full = graph.frame(s.g, k)
+            p.x = l - 18.0
+            p.y = t - graph.GROUP_H
+            p.w = full.w
+            p.h = full.h
+            p.open = 1.0
+        }
+        all.push(p)
+    }
+    s.sheets = move all
+    s.set_veils(0.0)
+}
+fn State.all_shown(s: State, k: u64) -> bool {
+    for n in s.g.groups[k].nodes { if s.look(n) is .Some(i) { if s.looks[i].alpha < 1.0 || s.looks[i].veil > 0.5 { return false } } else { return false } }
+    true
+}
+/// How much of each node its group hides: whatever the edge hasn't passed yet.
+fn State.set_veils(mut s: State, dt: f32) {
+    for i in 0..s.looks.len() {
+        let id = s.looks[i].id
+        let was = s.looks[i].veil
+        let .Some(p) = s.sheet_of(id) else { s.looks[i].veil = if s.motion { std.f32.max(was - dt * 6.0, 0.0) } else { 0.0 }; continue }
+        let folded = graph.is_hidden(s.g, id)
+        if folded && p.open < 0.004 { s.looks[i].veil = 1.0; continue }
+        if !folded && p.open > 0.996 { s.looks[i].veil = 0.0; continue }
+        let .Some(n) = graph.index_of(s.g, id) else { continue }
+        let tall = graph.height(s.g, s.g.nodes[n])
+        let across = std.f32.clamp((p.x + p.w - s.looks[i].x - graph.W * 0.6) / (graph.W * 0.4), 0.0, 1.0)
+        let down = std.f32.clamp((p.y + p.h - s.looks[i].y - tall * 0.65) / (tall * 0.35), 0.0, 1.0)
+        let seen = across * down
+        s.looks[i].veil = 1.0 - seen * seen * (3.0 - 2.0 * seen)
+    }
+}
+/// Moves the groups on by `dt` seconds. Gives what `advance` does.
+fn State.move_sheets(mut s: State, pace: f32, down: f32, calm: f32, dt: f32) -> u32 {
+    let busy: u32 = 0
+    for i in 0..s.sheets.len() {
+        let p = s.sheets[i]
+        let .Some(k) = graph.group_index(s.g, p.id) else { continue }
+        let to = graph.spot(s.g, k)
+        let open: f32 = if s.g.groups[k].folded { 0.0 } else { 1.0 }
+        let far = std.f32.abs(p.x - to.x) + std.f32.abs(p.y - to.y) + std.f32.abs(p.w - to.w) + std.f32.abs(p.h - to.h) + std.f32.abs(p.open - open) * 200.0
+        let fast = std.f32.abs(p.vx) + std.f32.abs(p.vy) + std.f32.abs(p.vw) + std.f32.abs(p.vh)
+        if s.motion && (far > 0.3 || fast > 4.0) {
+            let x = glide(p.x, p.vx, to.x, pace, dt)
+            let y = glide(p.y, p.vy, to.y, down, dt)
+            let w = glide(p.w, p.vw, to.w, pace, dt)
+            let h = glide(p.h, p.vh, to.h, down, dt)
+            let o = glide(p.open, p.vo, open, pace, dt)
+            p = Sheet { x: x.0, vx: x.1, y: y.0, vy: y.1, w: w.0, vw: w.1, h: h.0, vh: h.1, open: std.f32.clamp(o.0, 0.0, 1.0), vo: o.1, ..p }
+            busy = 2
+        } else { p = Sheet { x: to.x, y: to.y, w: to.w, h: to.h, open, vx: 0.0, vy: 0.0, vw: 0.0, vh: 0.0, vo: 0.0, ..p } }
+        if p.alpha < 1.0 { p.alpha = std.f32.min(p.alpha + (if s.motion { dt * 6.0 } else { 1.0 }), 1.0); busy = 2 }
+        let now = s.group_state(k)
+        let plain = if now.0 == OFF { EDGE } else { mix(EDGE, state_color(now.0), 0.55 - 0.3 * open) }
+        let want = rgb(if s.group_is_chosen(k) { mix(plain, 0xFFFFFF, 0.5) } else { plain })
+        if p.edge.far(want) { p.edge = toward(p.edge, want, calm); busy = 2 } else { p.edge = want }
+        if s.motion {
+            if is_turning(now.0) { p.phase = std.f32.fract(p.phase + dt * 0.9); busy = std.num.max(busy, 1) }
+            else if now.0 == ON && now.1 > 300.0 { p.phase = std.f32.fract(p.phase + dt * (0.12 + 0.085 * std.f32.ln(now.1 / 300.0))); busy = std.num.max(busy, 1) }
+        }
+        s.sheets[i] = p
+    }
+    for i in 0..s.gone.len() { s.gone[i].alpha = s.gone[i].alpha - (if s.motion { dt * 6.0 } else { 1.0 }); busy = 2 }
+    s.gone.retain { p => p.alpha > 0.0 }
+    for l in s.looks { if l.veil > 0.0 && l.veil < 1.0 { busy = 2 } }
+    s.set_veils(dt)
+    busy
+}
+fn is_turning(engine: u32) -> bool { engine == CONNECTING || engine == STOPPING || engine == RECONNECTING }
+
+// ---- drawing ----
+
+fn faded(color: u32, alpha: f32) -> u32 { std.num.max((std.f32.clamp(alpha, 0.0, 1.0) * 255.0).to_u32(), 1) << 24 | (color & 0xFFFFFF) }
+/// How many icons the card has room for, and where its name begins.
+fn State.strip_text(s: State, k: u64) -> f32 {
+    let apps = graph.group_apps(s.g, k)
+    let n = std.num.clamp(apps.1.len() + (if apps.0 { 1 } else { 0 }), 1, 3)
+    4.0 + TILE + (n - 1).to_f32() * 17.0 + 10.0
+}
+/// Icons that lie on each other like cards in a hand. More than three: the last one says how many.
+fn State.strip_icons(s: State, k: u64, fill: u32) needs { Window } {
+    let apps = graph.group_apps(s.g, k)
+    let all: Vec<str> = if apps.0 { ["*"] } else { [] }
+    for a in apps.1 { all.push(a.clone()) }
+    let y = (STRIP_H - TILE) / 2.0
+    if all.is_empty() { // no apps yet: what it begins with
+        Window.box(4.0, y, TILE, TILE, 7.0, BUTTON, 0, 0.0)
+        let kind = graph.Kind.Connect
+        for id in s.g.groups[k].nodes { if kind == .Connect { kind = graph.kind_of(s.g, id) ?? .Connect } }
+        sign(.NewNode(kind), 8.0, y + 4.0, MUTED, BUTTON)
+        return
+    }
+    let shown = std.num.min(all.len(), 3)
+    for i in 0..shown {
+        let x = 4.0 + i.to_f32() * 17.0
+        if i > 0 { Window.box(x - 2.5, y - 2.5, TILE + 5.0, TILE + 5.0, 9.0, fill, 0, 0.0) }
+        if i == 2 && all.len() > 3 {
+            Window.box(x, y, TILE, TILE, 7.0, HOVER, 0, 0.0)
+            Window.text(x, y - 0.5, TILE, TILE, "+${all.len() - 2}", 11.0, 600, TEXT, 1)
+        } else if all[i] == "*" { screen(x + 3.0, y + 3.0) }
+        else if Window.icon(x, y, TILE, all[i]) == 0 { letter_tile(x, y, TILE, graph.short_name(all[i])) }
+    }
+}
+/// A part of a circle, from one share of the way around to another. 0 is at the top.
+fn arc(x: f32, y: f32, r: f32, from: f32, to: f32, color: u32, width: f32) needs { Window } {
+    let p: Vec<f32> = []
+    for i in 0..13u64 { let t = (from + (to - from) * i.to_f32() / 12.0) * 6.2831853; p.push(x + std.f32.sin(t) * r); p.push(y - std.f32.cos(t) * r) }
+    Window.wire(p, color, width, 0.0, 0.0)
+}
+/// The round switch of a group. It turns while it connects, and a light runs around it with the traffic.
+fn draw_switch(x: f32, y: f32, now: (u32, f32), glow: f32, phase: f32, fill: u32, alpha: f32, moving: bool) needs { Window } {
+    let engine = now.0
+    let color = if engine == OFF { mix(MUTED, TEXT, glow) } else { mix(state_color(engine), 0xFFFFFF, 0.25 + glow * 0.3) }
+    let back = if engine == OFF { mix(BUTTON, HOVER, glow) } else { mix(fill, state_color(engine), 0.2 + glow * 0.15) }
+    Window.dot(x, y, 13.0, faded(back, alpha))
+    power(x - 9.0, y - 9.0, faded(color, alpha))
+    if is_turning(engine) {
+        arc(x, y, 15.6, 0.0, 1.0, faded(mix(fill, state_color(engine), 0.25), alpha), 1.6)
+        arc(x, y, 15.6, phase, phase + 0.28, faded(state_color(engine), alpha), 2.0)
+    } else if engine == ON {
+        arc(x, y, 15.6, 0.0, 1.0, faded(mix(fill, GREEN, 0.4), alpha), 1.4)
+        if now.1 > 300.0 && moving {
+            for i in 0..5u64 { // the light and its tail
+                let t = (phase - i.to_f32() * 0.022) * 6.2831853
+                Window.dot(x + std.f32.sin(t) * 15.6, y - std.f32.cos(t) * 15.6, 2.4 - i.to_f32() * 0.3, faded(mix(0xDDFFE9, GREEN, i.to_f32() / 5.0), alpha * (1.0 - i.to_f32() * 0.17)))
+            }
+        }
+    }
+}
+/// ">" for a folded group. It turns down as the group opens.
+fn chevron(x: f32, y: f32, open: f32, color: u32) needs { Window } {
+    let a = open * 1.5707963
+    let c = std.f32.cos(a)
+    let d = std.f32.sin(a)
+    let p: Vec<f32> = []
+    for at in [(-2.2f32, -4.6f32), (2.4, 0.0), (-2.2, 4.6)] { p.push(x + at.0 * c - at.1 * d); p.push(y + at.0 * d + at.1 * c) }
+    line(p[0], p[1], p[2], p[3], color)
+    line(p[2], p[3], p[4], p[5], color)
+}
+/// One that isn't a group any more. A new one may have its number already.
+fn draw_gone(p: Sheet) needs { Window } { if p.alpha >= 0.01 { Window.box(p.x, p.y, p.w, p.h, 14.0, faded(SHEET, p.alpha * 0.7), faded(p.edge.hex(), p.alpha), 1.0) } }
+fn State.draw_sheet(s: State, p: Sheet) needs { Window } {
+    if p.alpha < 0.01 { return }
+    let .Some(k) = graph.group_index(s.g, p.id) else { return }
+    // In steps, so that the card with the name isn't redrawn for changes nobody can see.
+    let hot = steps_of(s.glow(.Group(p.id))).to_f32() / 12.0
+    let fill = mix(mix(NODE, SHEET, steps_of(p.open).to_f32() / 12.0), HOVER, hot * (0.4 - 0.25 * steps_of(p.open).to_f32() / 12.0))
+    Window.box(p.x, p.y, p.w, p.h, 14.0, faded(fill, p.alpha), faded(p.edge.hex(), p.alpha), if s.group_is_chosen(k) { 1.6 } else { 1.0 })
+    let title = graph.group_title(s.g, k)
+    let typing = s.renaming_group == p.id
+    let lit = s.glow(.GroupName(p.id))
+    let look: str = "g|${(s.z * 1000.0).to_u64()}|$title|$typing|${steps_of(lit)}|$fill"
+    let apps = graph.group_apps(s.g, k)
+    look.push("|${apps.0}")
+    for a in apps.1 { look.push("|$a") }
+    if Window.card(SHEETS + p.id, look, STRIP_W, STRIP_H, fill) != 0 {
+        s.strip_icons(k, fill)
+        let at = s.strip_text(k)
+        if !typing {
+            if lit > 0.0 { Window.box(at - 6.0, 6.0, name_box(title, STRIP_W - at + 6.0), 28.0, 6.0, mix(fill, HOVER, lit * 0.7), 0, 0.0) }
+            Window.text(at, 0.0, STRIP_W - at, STRIP_H - 1.0, title, 14.0, 600, mix(TEXT, 0xFFFFFF, std.f32.max(hot, lit)), 0)
+        }
+        Window.card_end()
+    }
+    Window.put(SHEETS + p.id, p.x + 10.0, p.y + 6.0, 6.0, p.alpha, 0, 0.0)
+    let y = p.y + graph.GROUP_H / 2.0
+    let end = p.x + p.w
+    chevron(end - 21.0, y, p.open, faded(mix(MUTED, TEXT, hot), p.alpha))
+    if !s.switches(k).is_empty() { draw_switch(end - 54.0, y, s.group_state(k), s.glow(.GroupPower(p.id)), p.phase, fill, p.alpha, s.motion) }
+    if p.open > 0.05 {
+        let v = s.glow(.GroupMore(p.id))
+        if v > 0.0 { Window.box(end - 102.0, y - 12.0, 28.0, 24.0, 6.0, faded(HOVER, v * 0.8 * p.open), 0, 0.0) }
+        for i in 0..3u64 { Window.dot(end - 94.0 + i.to_f32() * 6.0, y, 1.5, faded(mix(MUTED, TEXT, v), p.open * p.alpha)) }
+    }
+}
+/// Where wires from elsewhere end at a folded group.
+fn State.draw_ends(s: State) needs { Window } {
+    for c in s.cables {
+        let alpha = s.wire_alpha(c.wire)
+        if alpha < 0.3 || s.is_inside(c.wire) { continue }
+        for out in [true, false] {
+            let id = if out { c.wire.from } else { c.wire.to }
+            if s.veil(id) < 0.6 { continue }
+            let at = s.plug(id, out)
+            Window.dot(at.0, at.1, 5.6, faded(BG, alpha))
+            Window.dot(at.0, at.1, 4.0, faded(c.color.hex(), alpha))
+        }
+    }
+}
+
+// ---- doing ----
+
+/// Opens a group, or folds it.
+fn State.fold_group(mut s: State, id: u64, folded: bool) needs { Engine } {
+    graph.fold(mut s.g, id, folded)
+    s.pick(0)
+    s.changed()
+    if folded || s.fitting { return }
+    if graph.group_index(s.g, id) is .Some(k) { let a = graph.spot(s.g, k); s.show_area(a) }
+}
+/// Moves the canvas as little as it takes to see something. If it is too large for that, its beginning counts.
+fn State.show_area(mut s: State, a: graph.Area) {
+    let right = (a.x + a.w) * s.to_z + s.to_x - (s.w - 20.0)
+    if right > 0.0 { s.to_x -= right }
+    let left = s.left() + 20.0 - (a.x * s.to_z + s.to_x)
+    if left > 0.0 { s.to_x += left }
+    let low = (a.y + a.h) * s.to_z + s.to_y - (s.h - BAR_H - 20.0)
+    if low > 0.0 { s.to_y -= low }
+    let high = 20.0 - (a.y * s.to_z + s.to_y)
+    if high > 0.0 { s.to_y += high }
+}
+/// The same for a node, or for the card that it is in.
+fn State.show_node(mut s: State, id: u64) {
+    let .Some(i) = graph.index_of(s.g, id) else { return }
+    let n = s.g.nodes[i]
+    let a = graph.Area { x: n.x, y: n.y, w: graph.W, h: graph.height(s.g, n) }
+    if graph.group_of(s.g, id) is .Some(k) { if s.g.groups[k].folded { a = graph.spot(s.g, k) } }
+    s.show_area(a)
+}
+/// The button in the bar: every row becomes a card, or all of them open again.
+fn State.fold_all(mut s: State) needs { Engine } {
+    let folded = graph.can_fold(s.g)
+    if !folded && s.g.groups.is_empty() { s.note = "There is no row to fold yet. Wire some nodes together first."; return }
+    s.mark()
+    graph.fold_all(mut s.g, folded)
+    s.pick(0)
+    s.fitting = true
+    s.changed()
+    if folded { s.note = "Click a card to open it. Its round switch connects it." }
+}
+/// Makes a folded group of some nodes.
+fn State.group(mut s: State, ids: Vec<u64>) needs { Engine } {
+    if ids.is_empty() { return }
+    s.mark()
+    let id = graph.make_group(mut s.g, ids)
+    graph.fold(mut s.g, id, true)
+    s.pick(0)
+    s.changed()
+    s.note = "Click the card to open it. Its round switch connects it."
+}
+/// Ctrl+G: the selected nodes, or the row of the only one. With nothing selected it is the button in the bar.
+fn State.group_chosen(mut s: State) needs { Engine } {
+    let all = s.chosen.clone()
+    if all.is_empty() { s.fold_all(); return }
+    for k in 0..s.g.groups.len() { // a group already: that one folds
+        let mine = s.g.groups[k].nodes.clone()
+        let id = s.g.groups[k].id
+        if mine.contains(all[0]) && (all.len() == 1 || (all.len() == mine.len() && s.group_is_chosen(k))) { s.fold_group(id, !s.g.groups[k].folded); return }
+    }
+    if all.len() == 1 { all = graph.loose_row(s.g, all[0]) }
+    s.group(all)
+}
+/// Adds a group to the selection, or takes it out.
+fn State.also_group(mut s: State, id: u64) {
+    let .Some(k) = graph.group_index(s.g, id) else { return }
+    let mine = s.g.groups[k].nodes.clone()
+    let had = s.group_is_chosen(k)
+    s.chosen.retain { c => !mine.contains(c) }
+    if !had { for n in mine { s.chosen.push(n) } }
+    s.selected = if s.chosen.is_empty() { 0 } else { s.chosen[s.chosen.len() - 1] }
+}
+/// The switch of a group stands for those of all its Connect nodes.
+fn State.switch_group(mut s: State, id: u64) needs { Engine } {
+    let .Some(k) = graph.group_index(s.g, id) else { return }
+    let engine = s.group_state(k).0
+    if engine == STOPPING { return }
+    let on = is_active(engine)
+    for c in s.switches(k) { if is_active(s.connect_state(c)) == on { s.go(c) } }
+}
+fn State.rename_sheet(mut s: State, id: u64) needs { Window } {
+    let .Some(k) = graph.group_index(s.g, id) else { return }
+    let .Some(i) = s.sheet(id) else { return }
+    s.renaming_group = id
+    let at = s.strip_text(k)
+    Window.view(s.x, s.y, s.z)
+    Window.edit(s.sheets[i].x + 8.0 + at, s.sheets[i].y + 15.0, STRIP_W - at, 22.0, graph.group_title(s.g, k), 14.0, 40)
+}
+fn State.group_menu(mut s: State, id: u64, sx: f32, sy: f32) {
+    let .Some(k) = graph.group_index(s.g, id) else { return }
+    s.chosen = s.g.groups[k].nodes.clone()
+    s.selected = graph.first_of(s.g, k)
+    let items: Vec<Item> = [Item { label: if s.g.groups[k].folded { "Open" } else { "Fold" }, hint: "click", pick: .FoldGroup }, Item { label: "Rename", pick: .Rename }, Item { label: "Duplicate", pick: .Duplicate }]
+    for n in s.g.nodes { if n.kind == .Apps && s.chosen.contains(n.id) { s.shortcut_items(n, mut items) } }
+    items.push(Item { label: "Ungroup", hint: "keeps its nodes", pick: .Ungroup })
+    items.push(Item { label: "Delete with its nodes", pick: .AskRow })
+    s.open_menu(sx, sy, 0, move items)
+    if s.menu is .Some(m) { s.menu = .Some(Menu { group: id, ..m.clone() }) }
+}

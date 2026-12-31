@@ -49,6 +49,22 @@ test "PATH in Windows' settings keeps every letter" {
     }
 }
 
+test "removing the library takes all of it, and nothing that a link leads to" {
+    provide { std.Unsafe, Api, Installer, Run } {
+        let at = "${env("TEMP")}\\openxnode-tree-${Api.my_pid()}"
+        for folder in ["", "\\outside", "\\library", "\\library\\a.b", "\\library\\a.b\\sub"] { let _ = Api.create_folder(wide("$at$folder"), 0) }
+        for file in ["outside\\keep.txt", "library\\links.txt", "library\\a.b\\x.ovpn", "library\\a.b\\sub\\y.ovpn"] { assert write_all("$at\\$file", std.bytes.of_str("x").view_of()) }
+        assert run_hidden("cmd.exe", "/d /c mklink /J \"$at\\library\\link\" \"$at\\outside\"", 10000) == .Some(0)
+        remove_tree("$at\\library")
+        assert !exists("$at\\library") && exists("$at\\outside\\keep.txt")
+        assert run_hidden("cmd.exe", "/d /c mklink /J \"$at\\library\" \"$at\\outside\"", 10000) == .Some(0) // the folder itself is one
+        remove_tree("$at\\library")
+        assert !exists("$at\\library") && exists("$at\\outside\\keep.txt")
+        remove_tree(at)
+        assert !exists(at)
+    }
+}
+
 test "arguments reach a program the way they were typed" {
     provide { std.Unsafe, Api } {
         for a in ["plain", "a b", "", "c:\\dir\\", "c:\\my dir\\", "say \"hi\"", "end\\\\\"", "tab\there"] {

@@ -1,0 +1,564 @@
+namespace openxnode
+
+/// Two rows, 1 2 3 and 4 5 6, drawn and at rest.
+fn rows_at_rest() -> State {
+    let g = graph.Graph {}
+    for i in 0..2u64 { let _ = graph.add_row(mut g, 0.0, i.to_f32() * 240.0) }
+    g.nodes[1].apps = ["C:\\a\\one.exe"]
+    g.nodes[4].apps = ["C:\\a\\two.exe", "C:\\a\\three.exe"]
+    let s = State { g: move g }
+    s.sync()
+    s.fit()
+    rest(mut s)
+    s
+}
+fn rest(mut s: State) { for _ in 0..600u64 { if s.advance(1.0 / 60.0) != 2 { return } } }
+/// Where a place on the canvas is on the screen.
+fn State.on_screen(s: State, x: f32, y: f32) -> (f32, f32) { (x * s.z + s.x, y * s.z + s.y) }
+fn click(mut s: State, x: f32, y: f32) needs { Engine, Window } {
+    s.press(Event { kind: EV_DOWN, x: x.to_i32(), y: y.to_i32() })
+    s.release()
+}
+
+test "a glide begins and ends softly, and everything on it arrives together" {
+    let a = (0.0f32, 0.0f32)
+    let b = (50.0f32, 0.0f32)
+    let last: f32 = 0.0
+    let steps: Vec<f32> = []
+    for _ in 0..60u64 {
+        a = glide(a.0, a.1, 100.0, CALM, 1.0 / 60.0)
+        b = glide(b.0, b.1, 60.0, CALM, 1.0 / 60.0)
+        assert std.f32.abs(a.0 / 100.0 - (b.0 - 50.0) / 10.0) < 0.001 && a.0 >= last && a.0 <= 100.001
+        steps.push(a.0 - last)
+        last = a.0
+    }
+    assert steps[0] < steps[3] && steps[3] > steps[20] && last > 99.5
+    // Slow pictures lead to the same place, and never past it.
+    let slow = (0.0f32, 0.0f32)
+    for _ in 0..20u64 { slow = glide(slow.0, slow.1, 100.0, CALM, 0.05); assert slow.0 <= 100.001 }
+    assert std.f32.abs(slow.0 - last) < 0.1
+}
+
+test "a click folds a row into its card, and another one opens it again" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        s.group([1, 2, 3])
+        assert s.g.groups.len() == 1 && s.g.groups[0].folded && s.sheets.len() == 1 && s.sheets[0].open == 1.0 && s.veil(2) < 0.01 // it starts as it was
+        rest(mut s)
+        let p = s.sheets[0]
+        assert p.open == 0.0 && p.w == graph.GROUP_W && p.h == graph.GROUP_H && s.veil(1) == 1.0 && s.veil(4) == 0.0
+        // The hidden nodes can't be hit, and the card can.
+        for i in 0..3 { let n = s.g.nodes[i]; let at = s.on_screen(n.x + 100.0, n.y + 100.0); assert s.act_at(at.0, at.1) != .Some(.Body(n.id)) }
+        let at = s.on_screen(p.x + 120.0, p.y + 20.0)
+        assert s.act_at(at.0, at.1) == .Some(.Group(1)) && s.node_at(p.x + 120.0, p.y + 60.0) is .None
+        let switch_at = s.on_screen(p.x + p.w - 54.0, p.y + 26.0)
+        assert s.act_at(switch_at.0, switch_at.1) == .Some(.GroupPower(1))
+        click(mut s, at.0, at.1)
+        assert !s.g.groups[0].folded && s.chosen.is_empty()
+        // The second half of a double-click doesn't close it again.
+        s.press(Event { kind: EV_DOUBLE, x: at.0.to_i32(), y: at.1.to_i32() })
+        s.release()
+        assert !s.g.groups[0].folded
+        rest(mut s)
+        assert s.sheets[0].open == 1.0 && s.veil(1) == 0.0 && s.sheets[0].w > 800.0
+        let top = s.on_screen(s.sheets[0].x + 400.0, s.sheets[0].y + 26.0)
+        assert s.act_at(top.0, top.1) == .Some(.Group(1))
+        click(mut s, top.0, top.1)
+        assert s.g.groups[0].folded
+    }
+}
+
+test "a group and what is below it never touch on the way" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.fold_all()
+        s.motion = false
+        let _ = s.advance(0.02)
+        s.motion = true
+        for open in [true, false, true] {
+            s.fold_group(1, !open)
+            let last = s.sheets[0].h
+            let seen: u64 = 0
+            for _ in 0..200u64 {
+                let _ = s.advance(1.0 / 60.0) // it goes on for longer, because the wires still swing
+                let a = s.sheets[0]
+                if a.open == (if open { 1.0 } else { 0.0 }) && a.vh == 0.0 { break }
+                let b = s.sheets[1]
+                assert b.y - (a.y + a.h) > 19.0 && b.y - (a.y + a.h) < 21.0
+                if open { assert a.h >= last - 0.01 } else { assert a.h <= last + 0.01 }
+                last = a.h
+                seen += 1
+            }
+            assert seen > 15 && seen < 90 // a moment, and no more
+        }
+    }
+}
+
+test "nodes come out as the edge passes them, the near ones first" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.fold_all()
+        rest(mut s)
+        s.fold_group(1, false)
+        let first: u64 = 0
+        let last: u64 = 0
+        for i in 1..200u64 {
+            let _ = s.advance(1.0 / 60.0)
+            if first == 0 && s.veil(1) < 0.5 { first = i }
+            if last == 0 && s.veil(3) < 0.5 { last = i }
+            assert s.veil(3) >= s.veil(1) - 0.001
+        }
+        assert first > 0 && last > first && s.veil(1) == 0.0 && s.veil(3) == 0.0
+        assert s.wire_alpha(graph.Wire { from: 1, to: 2 }) == 1.0 && s.wire_alpha(graph.Wire { from: 4, to: 5 }) == 0.0
+    }
+}
+
+test "a wire from elsewhere ends at the card, and one between two cards is out of sight" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        assert graph.join(mut s.g, 1, 5) // the first profile feeds both rows
+        s.changed()
+        s.group([1, 2, 3])
+        rest(mut s)
+        let w = graph.Wire { from: 1, to: 5 }
+        let p = s.sheets[0]
+        let at = s.plug(1, true)
+        assert s.wire_alpha(w) == 1.0 && at.0 == p.x + p.w && at.1 == p.y + 26.0
+        s.group([5, 6])
+        rest(mut s)
+        assert s.wire_alpha(w) == 0.0 && s.wire_alpha(graph.Wire { from: 1, to: 2 }) == 0.0 && s.cable_at(at.0 + 30.0, at.1) is .None
+        // Nothing hidden can be picked up.
+        assert s.plug_at(s.g.nodes[0].x, s.g.nodes[0].y + graph.PLUG_Y, 15.0) is .None
+        let first = s.g.groups[0].id
+        s.fold_group(first, false)
+        rest(mut s)
+        assert s.wire_alpha(w) == 1.0
+    }
+}
+
+test "a card is dragged with everything in it" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        s.fold_all()
+        rest(mut s)
+        let was = s.g.nodes[0].x
+        let p = s.sheets[0]
+        let at = s.on_screen(p.x + 100.0, p.y + 20.0)
+        s.press(Event { kind: EV_DOWN, x: at.0.to_i32(), y: at.1.to_i32() })
+        for i in 1..11 { let _ = s.move_to(at.0 + i.to_f32() * 12.0, at.1) }
+        assert std.f32.abs(s.sheets[0].x - (p.x + 120.0 / s.z)) < 2.0 && s.g.groups[0].folded
+        s.release()
+        assert s.g.groups[0].folded && s.g.nodes[0].x > was + 100.0 && s.g.nodes[2].x - s.g.nodes[0].x == graph.STEP_X * 2.0
+        s.undo_last()
+        assert s.g.nodes[0].x == was
+    }
+}
+
+test "the switch of a card stands for its Connect nodes" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.g.nodes[0].path = "C:\\v.ovpn"
+        s.group([1, 2, 3])
+        let k: u64 = 0
+        s.switch_group(1)
+        assert s.g.nodes[2].on && s.note != "" // and the engine hears of it as from the node itself
+        s.live = [Live { id: graph.session_id(3, 1), engine: ON }]
+        assert s.group_state(k).0 == ON
+        s.switch_group(1)
+        assert !s.g.nodes[2].on
+        s.live = [Live { id: graph.session_id(3, 1), engine: STOPPING }]
+        s.switch_group(1)
+        assert !s.g.nodes[2].on
+        // One without a Connect node has no switch.
+        s.live = []
+        let id = graph.make_group(mut s.g, [4, 5])
+        s.sync()
+        if graph.group_index(s.g, id) is .Some(i) { assert s.switches(i).is_empty() } else { assert false }
+        if s.sheet(id) is .Some(i) { for h in s.sheet_hits(s.sheets[i]) { assert h.act != .GroupPower(id) } } else { assert false }
+    }
+}
+
+test "the button in the bar folds every row, and then opens them" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        assert s.act_at(s.w - 230.0, s.h - 20.0) == .Some(.FoldAll)
+        s.act(.FoldAll, 0.0, 0.0)
+        assert s.g.groups.len() == 2 && s.g.groups[0].folded && s.g.groups[1].folded && s.fitting
+        rest(mut s)
+        let b = s.bounds()
+        assert b.2 - b.0 == graph.GROUP_W && b.3 - b.1 == graph.GROUP_H * 2.0 + 20.0 && s.z == 1.0
+        s.act(.FoldAll, 0.0, 0.0)
+        assert !s.g.groups[0].folded && !s.g.groups[1].folded
+        s.undo_last()
+        assert s.g.groups[0].folded
+        s.undo_last()
+        assert s.g.groups.is_empty()
+        rest(mut s)
+        assert s.sheets.is_empty() && s.gone.is_empty() && s.veil(1) == 0.0
+        // A low window has it in the canvas's menu.
+        s.w = 560.0
+        assert s.act_at(s.w - 230.0, s.h - 20.0) == .Some(.Add)
+        s.right_click(20.0, 20.0)
+        if s.menu is .Some(m) { let any = false; for i in m.items { if i.pick == .FoldAll { any = true } }; assert any } else { assert false }
+    }
+}
+
+test "a rectangle and Ctrl take a folded group as a whole" {
+    let s = rows_at_rest()
+    let id = graph.make_group(mut s.g, [1, 2, 3])
+    graph.fold(mut s.g, id, true)
+    s.sync()
+    let p = graph.spot(s.g, 0)
+    s.start_box(p.x - 10.0, p.y - 10.0, false)
+    let at = s.on_screen(p.x + 20.0, p.y + 20.0)
+    s.x = s.to_x
+    s.last_x = at.0
+    s.last_y = at.1
+    s.box_select()
+    assert s.chosen == [1, 2, 3]
+    s.drag = .None
+    s.also_group(id)
+    assert s.chosen.is_empty()
+    s.also_group(id)
+    s.also(4)
+    assert s.chosen == [1, 2, 3, 4] && s.selected == 4
+}
+
+test "a group's menu renames, copies, ungroups and deletes it" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        s.group([4, 5, 6])
+        s.group_menu(1, 100.0, 100.0)
+        let find = (Pick.FoldGroup, Pick.AskRow)
+        if s.menu is .Some(m) { assert m.group == 1 && m.items[0].pick == find.0 && m.items[0].label == "Open" && m.items[m.items.len() - 1].pick == find.1 } else { assert false }
+        s.ask_row()
+        assert s.note.contains("deletes") && !s.note.contains("One")
+        if s.menu is .Some(m) { let last = m.items.len() - 1; assert m.items[last].label == "Click again to delete 3 nodes"; s.choose(last) } else { assert false }
+        assert s.g.nodes.len() == 3 && s.g.groups.is_empty()
+        s.undo_last()
+        assert s.g.nodes.len() == 6 && s.g.groups.len() == 1
+        s.group_menu(1, 100.0, 100.0)
+        s.choose(2) // Duplicate
+        assert s.g.nodes.len() == 9 && s.g.groups.len() == 2 && s.g.groups[1].folded
+        s.group_menu(1, 100.0, 100.0)
+        if s.menu is .Some(m) { for i in 0..m.items.len() { if m.items[i].pick == .Ungroup { s.choose(i); break } } }
+        assert s.g.groups.len() == 1 && s.g.groups[0].id == 2 && !graph.is_hidden(s.g, 4)
+    }
+}
+
+test "Ctrl+G groups what is selected, and folds or opens a group that is" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.pick(2)
+        s.group_chosen() // one node stands for its row
+        assert s.g.groups.len() == 1 && s.g.groups[0].nodes == [1, 2, 3] && s.g.groups[0].folded
+        s.pick(2)
+        s.group_chosen()
+        assert !s.g.groups[0].folded
+        s.chosen = [3, 6]
+        s.group_chosen()
+        assert s.g.groups.len() == 2 && s.g.groups[1].nodes == [3, 6] && s.g.groups[0].nodes == [1, 2]
+        s.pick(0)
+        s.group_chosen() // nothing selected: every row
+        assert !graph.can_fold(s.g)
+    }
+}
+
+test "a node put down in an open group joins it, and a wire that grows one takes it along" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        let id = graph.make_group(mut s.g, [1, 2, 3])
+        s.changed()
+        let a = graph.frame(s.g, 0)
+        s.adding = .At(a.x + 240.0, a.y + 100.0) // a menu that was opened there
+        let new = s.new_node(.Dns, a.x + 240.0, a.y + 100.0)
+        assert graph.group_of(s.g, new) == .Some(0)
+        s.adding = .At(a.x + 5000.0, a.y)
+        let out = s.new_node(.Dns, a.x + 5000.0, a.y)
+        s.adding = .Nowhere
+        assert graph.group_of(s.g, out) is .None
+        s.held = .Some(Held { node: 1, out: false, x: -400.0, y: 900.0, rope: rope.new(0.0, 0.0, 1.0, 1.0), dragged: 100.0 })
+        s.let_go()
+        let net = graph.before(s.g, 1)
+        assert net != 0 && graph.group_of(s.g, net) == .Some(0) && id == 1
+    }
+}
+
+test "a window that gets another size while a group opens shows the canvas where it belongs" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        s.fold_all()
+        rest(mut s)
+        s.fold_group(1, false)
+        for _ in 0..5u64 { let _ = s.advance(1.0 / 60.0) }
+        let _ = s.on(Event { kind: EV_SIZE, w: 1200, h: 800 })
+        for _ in 0..5u64 { let _ = s.advance(1.0 / 60.0); assert s.x == s.to_x && s.y == s.to_y && s.z == s.to_z }
+    }
+}
+
+test "without animations a group is folded at once" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.motion = false
+        s.fold_all()
+        assert s.sheets[0].open == 0.0 && s.veil(2) == 1.0 && s.sheets[0].alpha == 1.0
+        s.fold_group(1, false)
+        let _ = s.advance(0.016)
+        assert s.sheets[0].open == 1.0 && s.veil(2) == 0.0 && s.sheets[0].h > 200.0
+    }
+}
+
+test "a canvas opens with its groups folded, and shows nothing of what is in them" {
+    let g = graph.read("graph=1\ngroup=1 1 1,2 Work\nnode=1 apps 0 0\nname=Apps 1\napp=C:\\x.exe\nnode=2 connect 306 0\nwire=1 2\n")
+    let s = State { g: move g }
+    s.sync()
+    assert s.sheets[0].open == 0.0 && s.veil(1) == 1.0 && s.veil(2) == 1.0
+    let _ = s.advance(0.016)
+    assert s.veil(1) == 1.0 && s.sheets[0].w == graph.GROUP_W
+}
+
+/// Whether any group lies on another one, or on a node that isn't in it.
+fn touching(g: graph.Graph) -> bool {
+    let all: Vec<graph.Area> = []
+    for k in 0..g.groups.len() { all.push(graph.spot(g, k)) }
+    for n in g.nodes { if graph.group_of(g, n.id) is .None { all.push(graph.Area { x: n.x, y: n.y, w: graph.W, h: graph.height(g, n) }) } }
+    for i in 0..all.len() { for j in 0..i { let a = all[i]; let b = all[j]; if a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h { return true } } }
+    false
+}
+
+test "a group that gets taller pushes the ones below it down, and one that is only moved stays there" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.fold_all()
+        s.fold_all() // both open
+        assert !touching(s.g)
+        let second = graph.spot(s.g, 1).y
+        for i in 0..6u64 { s.add_app(2, "C:\\more$i.exe") }
+        assert s.g.nodes[1].apps.len() == 7 && !touching(s.g) && graph.spot(s.g, 1).y > second
+        // Undo puts back exactly what was there.
+        let was = graph.write(s.g)
+        s.add_app(2, "C:\\one more.exe")
+        s.undo_last()
+        assert graph.write(s.g) == was
+        // Also as the first thing after a start.
+        let fresh = State { g: graph.read(was) }
+        fresh.sync()
+        for i in 0..5u64 { fresh.add_app(2, "C:\\also$i.exe") }
+        assert fresh.g.nodes[1].apps.len() == 12 && !touching(fresh.g)
+        // The user may put a card where they like.
+        s.fold_group(2, true)
+        let ids = s.g.groups[1].nodes.clone()
+        for i in 0..s.g.nodes.len() { if ids.contains(s.g.nodes[i].id) { s.g.nodes[i].y = s.g.nodes[i].y - 100.0 } }
+        let there = graph.spot(s.g, 1).y
+        s.changed()
+        assert graph.spot(s.g, 1).y == there
+    }
+}
+
+test "a program dropped on a card selects all of it, so that Del never deletes what nobody sees" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.group([1, 2, 3])
+        s.pick(2)
+        assert s.chosen == [1, 2, 3] && s.group_is_chosen(0)
+        s.pick(5)
+        assert s.chosen == [5]
+        // Part of a folded group is never selected, wherever that came from.
+        s.chosen = [2, 5]
+        s.sync()
+        assert s.chosen == [5]
+    }
+}
+
+test "the bar's menu puts things where there is room, and one on the canvas into the group under it" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        s.fold_all()
+        s.fold_all()
+        rest(mut s)
+        for pick in 0..6u64 {
+            let known = s.g.nodes.len()
+            s.act(.Add, 0.0, 0.0)
+            let at: u64 = 0
+            if s.menu is .Some(m) { assert m.bar; for i in 0..m.items.len() { let p = m.items[i].pick; if (pick == 0 && p == .NewRow) || (pick == 1 && p == .NewWholeRow) || (pick == 2 && p == .NewNode(.Profile)) || (pick == 3 && p == .NewNode(.Apps)) || (pick == 4 && p == .NewNode(.Net)) || (pick == 5 && p == .NewDns) { at = i } } } else { assert false }
+            assert at != 0
+            s.choose(at)
+            s.menu = .None
+            assert s.g.nodes.len() > known && s.adding is .Nowhere
+            for i in known..s.g.nodes.len() { assert graph.group_of(s.g, s.g.nodes[i].id) is .None }
+            assert !touching(s.g)
+        }
+        // The same on the canvas, inside the first group.
+        let known = s.g.nodes.len()
+        let a = graph.frame(s.g, 0)
+        let at = s.on_screen(a.x + 250.0, a.y + a.h - 10.0)
+        s.add_menu(at.0, at.1)
+        if s.menu is .Some(m) { assert !m.bar; for i in 0..m.items.len() { if m.items[i].pick == .NewRow { s.choose(i); break } } }
+        assert s.g.nodes.len() == known + 3 && !touching(s.g)
+        for i in known..known + 3 { assert graph.group_of(s.g, s.g.nodes[i].id) == .Some(0) }
+    }
+}
+
+test "profiles of a group that take turns do so inside it" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        let extra = graph.add(mut s.g, .Profile, 0.0, 130.0)
+        let _ = graph.make_group(mut s.g, [1, 2, 3, extra])
+        s.chosen = [1, extra]
+        s.pool_chosen()
+        let pool = graph.before(s.g, 2)
+        assert graph.kind_of(s.g, pool) == .Some(.Pool) && graph.group_of(s.g, pool) == .Some(0)
+        // One of a group and one of none: then it is in none.
+        s.chosen = [1, 4]
+        s.pool_chosen()
+        assert graph.group_of(s.g, s.g.nodes[s.g.nodes.len() - 1].id) is .None
+    }
+}
+
+test "a profile from the library belongs to no group, and lies on none" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.fold_all()
+        s.fold_all()
+        let f = graph.frame(s.g, 0)
+        s.x = (s.left() + s.w) / 2.0 - (f.x + 260.0) * s.z // the middle of the window shows the first group
+        s.y = 60.0 - (f.y + 150.0) * s.z
+        s.put_profile("C:\\v\\new.ovpn", .Use)
+        let last = s.g.nodes[s.g.nodes.len() - 1]
+        assert last.path == "C:\\v\\new.ovpn" && graph.group_of(s.g, last.id) is .None && !touching(s.g)
+        // Dragged into one, it does.
+        let a = graph.frame(s.g, 0)
+        s.put_profile("C:\\v\\other.ovpn", .UseAt(a.x + 260.0, a.y + 200.0))
+        assert graph.group_of(s.g, s.g.nodes[s.g.nodes.len() - 1].id) == .Some(0) && !touching(s.g)
+    }
+}
+
+test "nodes that are dragged together join a group together, or not at all" {
+    let s = rows_at_rest()
+    let _ = graph.make_group(mut s.g, [1, 2, 3])
+    let a = graph.frame(s.g, 0)
+    let one = graph.add(mut s.g, .Dns, a.x + 240.0, a.y + 60.0)
+    let two = graph.add(mut s.g, .Dns, a.x - 600.0, a.y + 60.0)
+    graph.adopt(mut s.g, [one, two])
+    assert graph.group_of(s.g, one) is .None && graph.group_of(s.g, two) is .None
+    graph.adopt(mut s.g, [one, 1])
+    assert graph.group_of(s.g, one) == .Some(0)
+}
+
+test "a group with nodes of a newer version can be selected and moved like any other" {
+    let g = graph.read("graph=1\ngroup=1 1 9,1,2 \nnode=1 apps 0 0\nname=x\nnode=2 connect 306 0\nnode=9 magic 600 0\n")
+    let s = State { g: move g }
+    s.sync()
+    assert s.g.groups.len() == 1 && graph.first_of(s.g, 0) == 1
+    s.also_group(1)
+    s.sync()
+    assert s.group_is_chosen(0) && s.chosen == [1, 2]
+    let x = s.sheets[0].x
+    s.drag_nodes(24.0, 0.0)
+    assert s.sheets[0].x == x + 24.0
+}
+
+test "copies of nodes in an open group are in it too, and a copied group lies beside the first" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        let id = graph.make_group(mut s.g, [1, 2, 3])
+        s.duplicate([1])
+        let copy = s.chosen[0]
+        assert s.chosen.len() == 1 && graph.group_of(s.g, copy) == .Some(0) && !touching(s.g)
+        // Pasted where the mouse is: inside, and then outside.
+        s.pick(5)
+        s.copy_chosen()
+        let a = graph.frame(s.g, 0)
+        let at = s.on_screen(a.x + 40.0, a.y + a.h - 6.0)
+        s.last_x = at.0
+        s.last_y = at.1
+        s.paste()
+        assert graph.group_of(s.g, s.chosen[0]) == .Some(0) && !touching(s.g)
+        s.last_x = -1.0
+        s.pick(4)
+        s.copy_chosen()
+        s.paste()
+        assert graph.group_of(s.g, s.chosen[0]) is .None
+        // The whole group, open and then folded.
+        for folded in [false, true] {
+            graph.fold(mut s.g, id, folded)
+            let k = graph.group_index(s.g, id) ?? 9
+            let ids = s.g.groups[k].nodes.clone()
+            let first = graph.spot(s.g, k)
+            s.duplicate(ids)
+            let made = s.g.groups.len() - 1
+            assert s.group_is_chosen(made) && s.g.groups[made].folded == folded
+            let second = graph.spot(s.g, made)
+            assert second.y >= first.y + first.h && graph.spot(s.g, k).y == first.y
+        }
+    }
+}
+
+test "a wire from outside that is let go in an open group grows a node of that group" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        let _ = graph.make_group(mut s.g, [1, 2, 3])
+        let dns = graph.add(mut s.g, .Dns, -900.0, 0.0)
+        s.sync()
+        let a = graph.frame(s.g, 0)
+        let from = s.plug(dns, true)
+        s.held = .Some(Held { node: dns, out: true, x: a.x + 40.0, y: a.y + a.h - 6.0, rope: rope.new(from.0, from.1, a.x, a.y), dragged: 500.0 })
+        s.let_go()
+        let new = graph.after(s.g, dns)
+        assert graph.kind_of(s.g, new) == .Some(.Apps) && graph.group_of(s.g, new) == .Some(0) && graph.group_of(s.g, dns) is .None
+    }
+}
+
+test "of two cards on each other, a click is for the one that is seen" {
+    let s = rows_at_rest()
+    let one = graph.make_group(mut s.g, [1, 2, 3])
+    let two = graph.make_group(mut s.g, [4, 5, 6])
+    for id in [one, two] { graph.fold(mut s.g, id, true) }
+    let first = graph.spot(s.g, 0)
+    let second = graph.spot(s.g, 1)
+    for i in 0..s.g.nodes.len() { if s.g.groups[1].nodes.contains(s.g.nodes[i].id) { s.g.nodes[i].x = s.g.nodes[i].x + first.x - second.x; s.g.nodes[i].y = s.g.nodes[i].y + first.y - second.y } }
+    s.sync()
+    s.motion = false
+    let _ = s.advance(0.016)
+    let at = s.on_screen(first.x + 120.0, first.y + 4.0)
+    assert s.act_at(at.0, at.1) == .Some(.Group(two))
+}
+
+test "Ctrl+G folds once, however long it is held" {
+    provide { Engine, Window } {
+        let s = rows_at_rest()
+        let _ = s.on(Event { kind: EV_KEY, amount: 71, w: 1 })
+        let folded = s.g.groups.len()
+        assert folded > 1 && s.g.groups[0].folded
+        for _ in 0..5u64 { let _ = s.on(Event { kind: EV_KEY, amount: 71, w: 1, h: 1 }) }
+        assert s.g.groups.len() == folded && s.g.groups[0].folded
+        let _ = s.on(Event { kind: EV_KEY, amount: 71, w: 1 })
+        assert !s.g.groups[0].folded
+    }
+}
+
+test "a profile from the library comes into view, wherever the canvas was" {
+    provide { Engine } {
+        let s = rows_at_rest()
+        s.fold_all()
+        s.fitting = false
+        for path in ["C:\\v\\fresh.ovpn", "C:\\v\\second.ovpn"] {
+            s.to_x = -3000.0
+            s.to_y = 2000.0
+            s.x = s.to_x
+            s.y = s.to_y
+            s.put_profile(path, .Use)
+            let .Some(i) = graph.index_of(s.g, s.selected) else { assert false; return }
+            let n = s.g.nodes[i]
+            assert n.path == path
+            assert n.x * s.to_z + s.to_x >= 0.0 && (n.x + graph.W) * s.to_z + s.to_x <= s.w
+            assert n.y * s.to_z + s.to_y >= 0.0 && (n.y + graph.height(s.g, n)) * s.to_z + s.to_y <= s.h - BAR_H
+        }
+        // One that is in a folded card already: the card comes into view.
+        s.group([s.selected])
+        s.to_x = -3000.0
+        s.put_profile("C:\\v\\second.ovpn", .Use)
+        let a = graph.spot(s.g, s.g.groups.len() - 1)
+        assert s.group_is_chosen(s.g.groups.len() - 1) && a.x * s.to_z + s.to_x >= 0.0 && (a.x + a.w) * s.to_z + s.to_x <= s.w
+    }
+}

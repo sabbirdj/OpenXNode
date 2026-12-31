@@ -3,12 +3,13 @@
 namespace openxnode.win
 
 pub shareable extern service Opener {
-    fn call_pipe(@ptr name: [u16], from: u64, n: u32, to: u64, cap: u32, mut got: u32, ms: u32) -> i32 = "CallNamedPipeW"
+    fn pipe_mode(pipe: u64, mut mode: u32, most: u64, ms: u64) -> i32 = "SetNamedPipeHandleState"
+    fn transact(pipe: u64, from: u64, n: u32, to: u64, cap: u32, mut got: u32, overlapped: u64) -> i32 = "TransactNamedPipe"
+    fn object_owner(object: u64, what: u32, to: u64, cap: u32, mut need: u32) -> i32 = "GetKernelObjectSecurity"
     fn wait_pipe(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW"
     fn pipe_owner(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
     fn file_type(file: u64) -> u32 = "GetFileType"
     fn attach_console(pid: u32) -> i32 = "AttachConsole"
-    fn console_mode(file: u64, mut mode: u32) -> i32 = "GetConsoleMode"
     fn full_path(@ptr path: [u16], cap: u32, to: u64, part: u64) -> u32 = "GetFullPathNameW"
     fn search(folders: u64, @ptr name: [u16], ending: u64, cap: u32, to: u64, part: u64) -> u32 = "SearchPathW"
     fn setting(root: u64, @ptr key: [u16], name: u64, kinds: u32, mut kind: u32, to: u64, mut size: u32) -> i32 = "RegGetValueW"
@@ -51,14 +52,43 @@ fn stopped() -> bool needs { std.Unsafe } { r32(O_STOP) != 0 }
 
 // ---- talking to the app ----
 
+/// Whether a pipe belongs to the administrators group, S-1-5-32-544. A program without administrator rights can't make one
+/// that does.
+fn of_administrators(pipe: u64) -> bool needs { std.Unsafe, Api, Opener } {
+    let m = alloc(1024)
+    defer free(m)
+    let need: u32 = 0
+    if Opener.object_owner(pipe, 1, m, 1000, mut need) == 0 || r32(m + 4) == 0 || r32(m + 4) > 900 { return false }
+    let owner = m + r32(m + 4).to_u64()
+    r64(owner) == 0x0500000000000201 && r64(owner + 8) == 0x0000022000000020
+}
+/// A line to the app, or INVALID. Any program could make a pipe with this name and say that a VPN is on, so whose it is
+/// counts.
+fn app_line(ms: u64) -> u64 needs { std.Unsafe, Api, Session, Opener } {
+    let end = Api.tick() + ms
+    loop {
+        let p = Api.create_file(wide(pipe_name()), 0x12019B, 0, 0, 3, 0, 0)
+        if p != INVALID {
+            if of_administrators(p) { return p }
+            let _ = Api.close_handle(p)
+            return INVALID
+        }
+        if Api.get_last_error() != 231 || Api.tick() >= end { return INVALID } // 231: all of its lines are busy
+        let _ = Opener.wait_pipe(wide(pipe_name()), 500)
+    }
+}
 /// One question, one answer. Nothing while the app isn't there.
 pub fn ask_app(what: str, path: str, extra: str) -> Option<str> needs { std.Unsafe, Api, Session, Opener } {
+    let p = app_line(2000)
+    if p == INVALID { return .None }
     let text = std.bytes.of_str("$what\n$path\n$extra")
     let m = alloc(8192)
     defer free(m)
     let got: u32 = 0
-    let ok = Opener.call_pipe(wide(pipe_name()), addr_of(text.view_of()), text.len().to_u32(), m, 8191, mut got, 2000) != 0
+    let whole: u32 = 2 // each message by itself
+    let ok = Opener.pipe_mode(p, mut whole, 0, 0) != 0 && Opener.transact(p, addr_of(text.view_of()), text.len().to_u32(), m, 8191, mut got, 0) != 0
     keep(text)
+    let _ = Api.close_handle(p)
     if !ok { return .None }
     let out: Vec<u8> = []
     for i in 0..got.to_u64() { out.push(r8(m + i)) }
@@ -121,7 +151,7 @@ fn choose_profile(title: str) -> str needs { std.Unsafe, Api, Desk, Run, Opener 
 }
 /// Lets the app open its sign-in window in front.
 fn let_app_in_front() needs { std.Unsafe, Api, Session, Opener, Desk } {
-    let p = Api.create_file(wide(pipe_name()), 0xC0000000, 0, 0, 3, 0, 0)
+    let p = app_line(2000)
     if p == INVALID { return }
     let pid: u32 = 0
     if Opener.pipe_owner(p, mut pid) != 0 { let _ = Desk.allow_front(pid) }
@@ -139,7 +169,10 @@ fn open_through() -> u32 needs { std.Unsafe, Api, Com, Task, Session, Opener, De
     while !stopped() {
         let answer = ask_app(if first { "run" } else { "look" }, program, if first { file.clone() } else { "" }) ?? ""
         if answer.is_empty() {
-            if !app_is_there() { if !start_app() { return if stopped() { CANCELLED } else { FAILED } } } // it closed in the meantime
+            if !app_is_there() { // it closed in the meantime, and the new one knows nothing of this yet
+                if !start_app() { return if stopped() { CANCELLED } else { FAILED } }
+                first = true
+            }
             lost += 1
             if lost > 20 { note("OpenXNode stopped answering.", ""); return FAILED }
             Api.sleep(250)
@@ -272,7 +305,6 @@ pub fn quoted(a: str) -> str {
 /// Prints to the terminal that this was typed in, or to a file or pipe. False if there is neither.
 pub fn print(text: str) -> bool needs { std.Unsafe, Api, Desk, Opener } {
     let out = Desk.std_handle(0xFFFFFFF5)
-    let put: u32 = 0
     if out == 0 || out == INVALID || Opener.file_type(out) == 0 {
         // The first time, this joins the terminal; after that it is still joined.
         if Opener.attach_console(0xFFFFFFFF) == 0 && Api.get_last_error() != 5 { return false }

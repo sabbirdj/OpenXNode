@@ -1,0 +1,80 @@
+/// Encryption and fingerprints of files, done by Windows itself. Blood has functions for both too, but nobody independent has
+/// checked those yet.
+namespace openxnode.win
+
+shareable extern service Cng {
+    fn hash(kind: u64, secret: u64, secret_len: u32, @ptr data: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
+    fn new_key(kind: u64, mut key: u64, room: u64, room_len: u32, @ptr secret: [u8], len: u32, flags: u32) -> i32 = "BCryptGenerateSymmetricKey"
+    fn end_key(key: u64) -> i32 = "BCryptDestroyKey"
+    fn encrypt(key: u64, @ptr data: [u8], len: u32, how: u64, chain: u64, chain_len: u32, @ptr mut out: [u8], out_len: u32, mut got: u32, flags: u32) -> i32 = "BCryptEncrypt"
+    fn decrypt(key: u64, @ptr data: [u8], len: u32, how: u64, chain: u64, chain_len: u32, @ptr mut out: [u8], out_len: u32, mut got: u32, flags: u32) -> i32 = "BCryptDecrypt"
+}
+// Windows' numbers for the two methods, since Windows 10.
+const SHA_256: u64 = 0x41
+const AES_GCM: u64 = 0x1E1
+/// What follows the encrypted bytes and proves that nobody changed them.
+const PROOF: u64 = 16
+
+/// The SHA-256 of some bytes as 64 hex digits, or nothing if Windows can't say.
+fn sha256(data: [u8]) -> Option<str> needs { Cng } {
+    let out = Vec.filled<u8>(32, 0)
+    if Cng.hash(SHA_256, 0, 0, data, data.len().to_u32(), mut out, 32) == 0 { .Some(std.enc.hex_str(out.view_of())) } else { .None }
+}
+/// The same as 32 bytes, for the window. Gives 32, or 0.
+@export("at_sha256")
+pub fn at_sha256(data: [u8], mut out: [u8]) -> u64 { provide { Cng } { if out.len() == 32 && Cng.hash(SHA_256, 0, 0, data, data.len().to_u32(), mut out, 32) == 0 { 32 } else { 0 } } }
+/// Overwrites bytes that must not stay in memory. Clearing them one by one isn't enough: as nobody reads them again, that
+/// gets optimized away.
+pub fn blank(move data: Vec<u8>) { let b = std.bytes.Bytes.from_vec(move data); b.zeroize() }
+
+// What Windows wants to know about AES-GCM: the size of this (4), its version (4), and then an address and a size (4) in 8
+// bytes each: the nonce at 8, what is only proven at 24, and the proof at 40. The three themselves lie behind it.
+const HOW_SIZE: u64 = 88
+const AT_NONCE: u64 = 88
+const AT_PROOF: u64 = 104
+const AT_HEAD: u64 = 120
+const MOST_HEAD: u64 = 64
+fn gcm_how(nonce: [u8], head: [u8]) -> u64 needs { std.Unsafe, Api } {
+    if nonce.len() != 12 || head.len() > MOST_HEAD { return 0 }
+    let m = alloc(AT_HEAD + MOST_HEAD)
+    if m == 0 { return 0 }
+    w32(m, HOW_SIZE.to_u32())
+    w32(m + 4, 1)
+    for it in [(8u64, AT_NONCE, nonce.len()), (24, AT_HEAD, head.len()), (40, AT_PROOF, PROOF)] { w64(m + it.0, m + it.1); w32(m + it.0 + 8, it.2.to_u32()) }
+    for i in 0..nonce.len() { w8(m + AT_NONCE + i, nonce[i]) }
+    for i in 0..head.len() { w8(m + AT_HEAD + i, head[i]) }
+    m
+}
+/// Encrypts with AES-256-GCM. `key`: 32 bytes. `nonce`: 12, and never the same ones again with this key. `head`: bytes that
+/// everyone may read but nobody can change. `out` gets the encrypted bytes and the proof. Gives how many those are, or 0.
+@export("at_seal")
+pub fn at_seal(key: [u8], nonce: [u8], head: [u8], plain: [u8], mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Cng } {
+        let how = gcm_how(nonce, head)
+        defer free(how)
+        let k: u64 = 0
+        let len = plain.len()
+        if how == 0 || key.len() != 32 || len == 0 || out.len() < len + PROOF || Cng.new_key(AES_GCM, mut k, 0, 0, key, 32, 0) != 0 { return 0 }
+        defer { let _ = Cng.end_key(k) }
+        let got: u32 = 0
+        if Cng.encrypt(k, plain, len.to_u32(), how, 0, 0, mut out, len.to_u32(), mut got, 0) != 0 || got.to_u64() != len { return 0 }
+        for i in 0..PROOF { out[len + i] = r8(how + AT_PROOF + i) }
+        len + PROOF
+    }
+}
+/// The other way round. 0 if the key is another one, or if anything was changed.
+@export("at_unseal")
+pub fn at_unseal(key: [u8], nonce: [u8], head: [u8], sealed: [u8], mut out: [u8]) -> u64 {
+    provide { std.Unsafe, Api, Cng } {
+        let how = gcm_how(nonce, head)
+        defer free(how)
+        let k: u64 = 0
+        if how == 0 || key.len() != 32 || sealed.len() <= PROOF || out.len() < sealed.len() - PROOF || Cng.new_key(AES_GCM, mut k, 0, 0, key, 32, 0) != 0 { return 0 }
+        defer { let _ = Cng.end_key(k) }
+        let len = sealed.len() - PROOF
+        for i in 0..PROOF { w8(how + AT_PROOF + i, sealed[len + i]) }
+        let got: u32 = 0
+        if Cng.decrypt(k, sealed[0..len], len.to_u32(), how, 0, 0, mut out, len.to_u32(), mut got, 0) != 0 || got.to_u64() != len { return 0 }
+        len
+    }
+}

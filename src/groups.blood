@@ -1,0 +1,425 @@
+/// Groups of nodes. A folded one is a single card with its name and the icons of its apps, and its nodes are out of sight.
+/// They keep their places meanwhile, seen from the card, and whatever is below moves up and down with the fold.
+namespace openxnode.graph
+
+/// `name`: empty as long as it follows its apps. `held`: how much less than the group got lower the things below it moved up
+/// when it was folded, because something was in their way.
+pub struct Group { id: u64, name: str = "", folded: bool = false, held: f32 = 0.0, nodes: Vec<u64> = [] }
+@derive(Copy, Show) pub struct Area { x: f32, y: f32, w: f32, h: f32 }
+
+/// A folded group's card. The top of an open one looks the same, only wider.
+pub const GROUP_W: f32 = 280.0
+pub const GROUP_H: f32 = 52.0
+/// Between the nodes and the edge of an open group, and between a group and what is under it.
+const GROUP_PAD: f32 = 18.0
+const GROUP_GAP: f32 = 20.0
+
+// ---- finding ----
+
+pub fn group_index(g: Graph, id: u64) -> Option<u64> {
+    for i in 0..g.groups.len() { if g.groups[i].id == id { return .Some(i) } }
+    .None
+}
+/// The place in `groups` of the one that a node is in.
+pub fn group_of(g: Graph, node: u64) -> Option<u64> {
+    for i in 0..g.groups.len() { if g.groups[i].nodes.contains(node) { return .Some(i) } }
+    .None
+}
+/// The first node of a group that this version knows, or 0.
+pub fn first_of(g: Graph, k: u64) -> u64 {
+    for id in g.groups[k].nodes { if index_of(g, id) is .Some(_) { return id } }
+    0
+}
+/// Whether a node is in a folded group.
+pub fn is_hidden(g: Graph, node: u64) -> bool { if group_of(g, node) is .Some(k) { g.groups[k].folded } else { false } }
+
+priv fn around(g: Graph, ids: Vec<u64>) -> Area {
+    let l: f32 = 1_000_000.0
+    let t: f32 = 1_000_000.0
+    let r: f32 = -1_000_000.0
+    let b: f32 = -1_000_000.0
+    for n in g.nodes {
+        if !ids.contains(n.id) { continue }
+        l = std.f32.min(l, n.x)
+        t = std.f32.min(t, n.y)
+        r = std.f32.max(r, n.x + W)
+        b = std.f32.max(b, n.y + height(g, n))
+    }
+    if r < l { Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { Area { x: l, y: t, w: r - l, h: b - t } }
+}
+/// The room of the nodes from a place in the list on.
+pub fn area_from(g: Graph, known: u64) -> Area {
+    let ids: Vec<u64> = []
+    for i in known..std.num.max(g.nodes.len(), known) { ids.push(g.nodes[i].id) }
+    around(g, ids)
+}
+/// How much room a group takes when it is open.
+pub fn frame(g: Graph, k: u64) -> Area {
+    let a = around(g, g.groups[k].nodes)
+    Area { x: a.x - GROUP_PAD, y: a.y - GROUP_H, w: std.f32.max(a.w + GROUP_PAD * 2.0, GROUP_W), h: a.h + GROUP_H + GROUP_PAD }
+}
+/// The room that it takes now.
+pub fn spot(g: Graph, k: u64) -> Area { let a = frame(g, k); if g.groups[k].folded { Area { w: GROUP_W, h: GROUP_H, ..a } } else { a } }
+/// Everything that shows: groups, and nodes that are in none that is folded.
+pub fn areas(g: Graph) -> Vec<Area> {
+    let out: Vec<Area> = []
+    for n in g.nodes { if !is_hidden(g, n.id) { out.push(Area { x: n.x, y: n.y, w: W, h: height(g, n) }) } }
+    for k in 0..g.groups.len() { out.push(spot(g, k)) }
+    out
+}
+
+// ---- rows ----
+
+/// The rows of the canvas, as far as their nodes are in no group. What several rows use goes with the first of them, so that
+/// nothing is left over but nodes that lead nowhere. Those come one by one.
+pub fn loose_rows(g: Graph) -> Vec<Vec<u64>> {
+    let taken: Vec<u64> = []
+    for k in g.groups { for id in k.nodes { taken.push(id) } }
+    let order: Vec<u64> = [] // from the top down: each Connect node, and then the apps without one
+    for kind in [Kind.Connect, .Apps] {
+        let from = order.len()
+        for n in g.nodes {
+            if n.kind != kind || (kind == .Apps && after(g, n.id) != 0) { continue }
+            let at = order.len()
+            while at > from && top_of(g, order[at - 1]) > n.y { at -= 1 }
+            let _ = try order.insert(at, n.id)
+        }
+    }
+    let out: Vec<Vec<u64>> = []
+    for id in order {
+        if taken.contains(id) { continue }
+        let row: Vec<u64> = []
+        for n in row_of(g, id) { if !taken.contains(n) { row.push(n); taken.push(n) } }
+        if !row.is_empty() { out.push(move row) }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..out.len() { for w in g.wires { if out[i].contains(w.to) && !taken.contains(w.from) { out[i].push(w.from); taken.push(w.from); grew = true } } }
+    }
+    for n in g.nodes { if !taken.contains(n.id) { out.push([n.id]) } }
+    out
+}
+priv fn top_of(g: Graph, id: u64) -> f32 { if index_of(g, id) is .Some(i) { g.nodes[i].y } else { 0.0 } }
+/// The row that a node without a group is in, as `loose_rows` has it.
+pub fn loose_row(g: Graph, id: u64) -> Vec<u64> {
+    for row in loose_rows(g) { if row.contains(id) { return row.clone() } }
+    []
+}
+/// Whether there is anything that isn't folded yet.
+pub fn can_fold(g: Graph) -> bool {
+    for k in g.groups { if !k.folded { return true } }
+    for row in loose_rows(g) { if row.len() > 1 { return true } }
+    false
+}
+
+// ---- making room ----
+
+/// Nodes that move together: a group, or a row that is in none.
+struct Block { group: bool, nodes: Vec<u64>, at: Area }
+priv fn blocks(g: Graph) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for k in 0..g.groups.len() { out.push(Block { group: true, nodes: g.groups[k].nodes.clone(), at: spot(g, k) }) }
+    for row in loose_rows(g) { let at = around(g, row); out.push(Block { group: false, nodes: row.clone(), at }) }
+    out
+}
+priv fn move_all(mut g: Graph, ids: Vec<u64>, dx: f32, dy: f32) {
+    for i in 0..g.nodes.len() { if ids.contains(g.nodes[i].id) { g.nodes[i].x = g.nodes[i].x + dx; g.nodes[i].y = g.nodes[i].y + dy } }
+}
+/// Whether one of them is above or below the other, at least in part.
+priv fn across(a: Area, b: Area) -> bool { a.x < b.x + b.w && b.x < a.x + a.w }
+/// Moves whatever a group covers out of its way: down, one after the other, as far as it needs. If something above reaches
+/// into the group, the group itself goes down.
+pub fn make_room(mut g: Graph, k: u64) {
+    let all = blocks(g)
+    let me = all[k].at // the groups come first, in their order
+    let need: f32 = 0.0
+    for i in 0..all.len() {
+        let a = all[i].at
+        if i != k && across(a, me) && a.y < me.y && a.y + a.h + GROUP_GAP > me.y { need = std.f32.max(need, a.y + a.h + GROUP_GAP - me.y) }
+    }
+    if need > 0.0 { let ids = all[k].nodes.clone(); move_all(mut g, ids, 0.0, need) }
+    let placed: Vec<Area> = [Area { y: me.y + need, ..me }]
+    let order: Vec<u64> = []
+    for i in 0..all.len() {
+        if i == k || all[i].at.y < me.y { continue }
+        let at = order.len()
+        while at > 0 && all[order[at - 1]].at.y > all[i].at.y { at -= 1 }
+        let _ = try order.insert(at, i)
+    }
+    for i in order {
+        let a = all[i].at
+        let y = a.y
+        let moved = true
+        while moved {
+            moved = false
+            for p in placed { if across(a, p) && y < p.y + p.h + GROUP_GAP && p.y < y + a.h + GROUP_GAP { y = p.y + p.h + GROUP_GAP; moved = true } }
+        }
+        if y == a.y { continue }
+        let ids = all[i].nodes.clone()
+        move_all(mut g, ids, 0.0, y - a.y)
+        placed.push(Area { y, ..a })
+    }
+}
+
+// ---- changing ----
+
+/// What is below a group, from the height `end` on: whatever has a part under it, and what is below that in turn. All of
+/// that moves together, so that nothing in it gets closer to the rest.
+priv fn below(all: Vec<Block>, k: u64, full: Area, end: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..all.len() {
+            if i == k || out.contains(i) || all[i].at.y < end - 1.0 { continue }
+            let under = across(all[i].at, full)
+            for o in out { if across(all[i].at, all[o].at) && all[i].at.y >= all[o].at.y { under = true } }
+            if under { out.push(i); grew = true }
+        }
+    }
+    out
+}
+/// Folds a group, or opens it. What is below it moves by as much as the group gets lower or higher, so that opening it again
+/// puts everything back. If something beside the group is in the way, less of it does.
+pub fn fold(mut g: Graph, id: u64, folded: bool) {
+    let .Some(k) = group_index(g, id) else { return }
+    if g.groups[k].folded == folded { return }
+    let full = frame(g, k)
+    let by = full.h - GROUP_H
+    let all = blocks(g)
+    let under = below(all, k, full, full.y + (if folded { full.h } else { GROUP_H }))
+    if folded {
+        for m in under { for i in 0..all.len() {
+            let a = all[i].at
+            if i == k || under.contains(i) || !across(all[m].at, a) || a.y >= all[m].at.y { continue }
+            by = std.f32.min(by, std.f32.max(all[m].at.y - a.y - a.h - GROUP_GAP, 0.0))
+        } }
+        g.groups[k].held = std.f32.round(full.h - GROUP_H - by)
+    } else { by = std.f32.max(by - g.groups[k].held, 0.0); g.groups[k].held = 0.0 }
+    for i in under { let ids = all[i].nodes.clone(); move_all(mut g, ids, 0.0, if folded { -by } else { by }) }
+    g.groups[k].folded = folded
+    if !folded { make_room(mut g, k) }
+}
+/// Takes nodes out of whatever groups they are in. A group without nodes is none.
+pub fn leave(mut g: Graph, ids: Vec<u64>) {
+    for k in 0..g.groups.len() {
+        let some = false
+        for id in ids { if g.groups[k].nodes.contains(id) { some = true } }
+        if !some { continue }
+        let was = spot(g, k)
+        g.groups[k].nodes.retain { n => !ids.contains(n) }
+        let any = false
+        for n in g.groups[k].nodes { if index_of(g, n) is .Some(_) { any = true } }
+        if any { keep_spot(mut g, k, was) } else { g.groups[k].nodes = [] }
+    }
+    g.groups.retain { k => !k.nodes.is_empty() }
+}
+/// A folded card is where its nodes begin, and stays there if they change.
+priv fn keep_spot(mut g: Graph, k: u64, was: Area) {
+    if !g.groups[k].folded { return }
+    let now = spot(g, k)
+    let ids = g.groups[k].nodes.clone()
+    move_all(mut g, ids, was.x - now.x, was.y - now.y)
+}
+/// Puts nodes that are in no group into one.
+pub fn enter(mut g: Graph, k: u64, ids: Vec<u64>) {
+    let was = spot(g, k)
+    for id in ids { if group_of(g, id) is .None && index_of(g, id) is .Some(_) { g.groups[k].nodes.push(id) } }
+    keep_spot(mut g, k, was)
+}
+/// A node that was put down inside an open group belongs to it, and the group gets as large as it has to be. `x` and `y`:
+/// the place that was meant, which may not be free.
+pub fn enter_at(mut g: Graph, id: u64, x: f32, y: f32) {
+    if group_of(g, id) is .Some(_) { return }
+    for k in 0..g.groups.len() {
+        let a = frame(g, k)
+        if g.groups[k].folded || x < a.x || x >= a.x + a.w || y < a.y || y >= a.y + a.h { continue }
+        enter(mut g, k, [id])
+        make_room(mut g, k)
+        return
+    }
+}
+/// The same for nodes that were dragged there, if the middle of each is inside. Those that are in a group stay in it.
+pub fn adopt(mut g: Graph, ids: Vec<u64>) {
+    let loose: Vec<u64> = []
+    for id in ids { if group_of(g, id) is .None && index_of(g, id) is .Some(_) { loose.push(id) } }
+    if loose.is_empty() { return }
+    for k in 0..g.groups.len() {
+        if g.groups[k].folded { continue }
+        let a = frame(g, k)
+        let all_in = true
+        for n in g.nodes {
+            if !loose.contains(n.id) { continue }
+            let x = n.x + W / 2.0
+            let y = n.y + height(g, n) / 2.0
+            if x < a.x || x >= a.x + a.w || y < a.y || y >= a.y + a.h { all_in = false }
+        }
+        if !all_in { continue }
+        enter(mut g, k, loose)
+        make_room(mut g, k)
+        return
+    }
+}
+/// The nodes that something has just added, from the place `known` in the list on. If it was done inside an open group, they
+/// belong to that.
+pub fn enter_new(mut g: Graph, known: u64, x: f32, y: f32) {
+    let new: Vec<u64> = []
+    for i in known..std.num.max(g.nodes.len(), known) { if group_of(g, g.nodes[i].id) is .None { new.push(g.nodes[i].id) } }
+    if new.is_empty() { return }
+    enter_at(mut g, new[0], x, y)
+    if group_of(g, new[0]) is .Some(k) { enter(mut g, k, new); make_room(mut g, k) }
+}
+/// Moves those down as a whole until they touch nothing else, for when nobody has chosen a place for them.
+pub fn put_aside(mut g: Graph, known: u64) {
+    let new: Vec<u64> = []
+    for i in known..std.num.max(g.nodes.len(), known) { new.push(g.nodes[i].id) }
+    if new.is_empty() { return }
+    let a = around(g, new)
+    let y = a.y
+    let moved = true
+    let taken: Vec<Area> = []
+    for n in g.nodes { if !new.contains(n.id) && !is_hidden(g, n.id) { taken.push(Area { x: n.x, y: n.y, w: W, h: height(g, n) }) } }
+    for k in 0..g.groups.len() { taken.push(spot(g, k)) }
+    while moved {
+        moved = false
+        for t in taken { if across(a, t) && y < t.y + t.h && t.y < y + a.h { y = t.y + t.h + GROUP_GAP; moved = true } }
+    }
+    if y != a.y { move_all(mut g, new, 0.0, y - a.y) }
+}
+/// A node that grew out of another one goes into the same group.
+pub fn go_along(mut g: Graph, id: u64, other: u64) {
+    if group_of(g, other) is .Some(k) { enter(mut g, k, [id]); if !g.groups[k].folded { make_room(mut g, k) } }
+}
+/// Makes an open group of some nodes, and gives its number. Those that are in another one leave it.
+pub fn make_group(mut g: Graph, ids: Vec<u64>) -> u64 {
+    let id = new_group(mut g, ids)
+    if group_index(g, id) is .Some(k) { make_room(mut g, k) }
+    id
+}
+priv fn new_group(mut g: Graph, ids: Vec<u64>) -> u64 {
+    leave(mut g, ids)
+    let id: u64 = 1
+    while group_index(g, id) is .Some(_) { id += 1 }
+    let nodes: Vec<u64> = []
+    for n in g.nodes { if ids.contains(n.id) { nodes.push(n.id) } }
+    if nodes.is_empty() { return 0 }
+    g.groups.push(Group { id, nodes: move nodes })
+    id
+}
+/// The nodes of a group go on without it.
+pub fn ungroup(mut g: Graph, id: u64) { fold(mut g, id, false); g.groups.retain { k => k.id != id } }
+/// Folds every row into a card of its own and lines them up, or opens all of them.
+pub fn fold_all(mut g: Graph, folded: bool) {
+    if folded { for row in loose_rows(g) { if row.len() > 1 { let _ = new_group(mut g, row) } } }
+    for k in 0..g.groups.len() { g.groups[k].folded = folded }
+    tidy(mut g)
+}
+/// `tidy` for a canvas with groups: each of them by itself and then one below the other, in the order that they have now.
+/// Rows that are in none stay together.
+fn tidy_groups(mut g: Graph) {
+    for k in 0..g.groups.len() { g.groups[k].held = 0.0 }
+    let sets: Vec<Vec<u64>> = []
+    let tops: Vec<f32> = []
+    let loose: Vec<u64> = []
+    for n in g.nodes { if group_of(g, n.id) is .None { loose.push(n.id) } }
+    for k in 0..g.groups.len() { sets.push(g.groups[k].nodes.clone()); tops.push(spot(g, k).y) }
+    if !loose.is_empty() { tops.push(around(g, loose).y); sets.push(move loose) }
+    let order: Vec<u64> = []
+    for i in 0..sets.len() {
+        let at = order.len()
+        while at > 0 && tops[order[at - 1]] > tops[i] { at -= 1 }
+        let _ = try order.insert(at, i)
+    }
+    let y: f32 = 0.0
+    for i in order {
+        let p = part(g, sets[i])
+        p.groups = []
+        tidy(mut p)
+        let a = around(p, sets[i])
+        let grouped = i < g.groups.len()
+        let dx = if grouped { GROUP_PAD } else { 0.0 }
+        let dy = y + (if grouped { GROUP_H } else { 0.0 })
+        for n in p.nodes { if index_of(g, n.id) is .Some(m) { g.nodes[m].x = n.x - a.x + dx; g.nodes[m].y = n.y - a.y + dy } }
+        y += (if grouped { spot(g, i).h } else { a.h }) + GROUP_GAP
+    }
+}
+
+// ---- names and icons ----
+
+/// The apps of a group, each once, and whether it stands for the whole PC.
+pub fn group_apps(g: Graph, k: u64) -> (bool, Vec<str>) {
+    let whole = false
+    let out: Vec<str> = []
+    for n in g.nodes {
+        if n.kind != .Apps || !g.groups[k].nodes.contains(n.id) { continue }
+        if n.all { whole = true; continue }
+        for a in n.apps { if !holds(out, a) { out.push(a.clone()) } }
+    }
+    (whole, move out)
+}
+/// The name that the user gave it, or else that of its apps.
+pub fn group_title(g: Graph, k: u64) -> str { if g.groups[k].name.is_empty() { own_title(g, k) } else { g.groups[k].name.clone() } }
+priv fn own_title(g: Graph, k: u64) -> str {
+    let named: Vec<str> = []
+    let any: str = ""
+    for n in g.nodes {
+        if !g.groups[k].nodes.contains(n.id) { continue }
+        if n.kind == .Apps && !n.all && !is_numbered(n.name) { named.push(n.name.clone()) }
+        if any.is_empty() || n.kind == .Apps { any = title(n) }
+    }
+    if named.len() == 1 { return named[0].clone() }
+    let apps = group_apps(g, k)
+    if apps.0 { return "Whole PC" }
+    if !apps.1.is_empty() { return if apps.1.len() == 1 { group_name(apps.1[0]) } else { "${group_name(apps.1[0])} + ${apps.1.len() - 1}" } }
+    if any.is_empty() { "Group" } else { any }
+}
+/// "Apps 3" is no name that anyone gave.
+priv fn is_numbered(name: str) -> bool {
+    if name.is_empty() || name == "Apps" { return true }
+    if !name.starts_with("Apps ") { return false }
+    for i in 5..name.len() { if !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    true
+}
+/// An empty name, or that of its apps, has it follow them again.
+pub fn rename_group(mut g: Graph, id: u64, name: str) {
+    let .Some(k) = group_index(g, id) else { return }
+    g.groups[k].name = if name == own_title(g, k) { "" } else { name.clone() }
+}
+
+// ---- saved as text ----
+
+/// "group=2 1 5,6,7 Work": its number, 0 if it is open or else `held` and 1 more, its nodes, and the name if it has one. These
+/// lines come first, where versions from before there were groups pass them over.
+fn write_groups(g: Graph, mut out: str) {
+    for k in g.groups {
+        let ids: Vec<str> = []
+        for id in k.nodes { ids.push("$id") }
+        out.push("group=${k.id} ${if k.folded { 1 + k.held.to_u64() } else { 0 }} ${std.text.join(ids, ",")} ${k.name}\n")
+    }
+}
+fn read_group(value: str) -> Option<Group> {
+    let part = value.split(" ")
+    if part.len() < 3 { return .None }
+    let id = std.num.parse_u64(part[0]) ?? 0
+    if id == 0 || id >= IDS { return .None }
+    let nodes: Vec<u64> = []
+    for one in part[2].split(",") { let n = std.num.parse_u64(one) ?? 0; if n != 0 && !nodes.contains(n) { nodes.push(n) } }
+    let from = part[0].len() + part[1].len() + part[2].len() + 3
+    let fold = std.num.min(std.num.parse_u64(part[1]) ?? 0, 100_000)
+    .Some(Group { id, folded: fold > 0, held: if fold > 0 { (fold - 1).to_f32() } else { 0.0 }, nodes: move nodes, name: if from < value.len() { value[from..].clone() } else { "" } })
+}
+/// Leaves only groups that make sense: each node is there, and in one of them. Those of a newer version count as there.
+fn check_groups(mut g: Graph) {
+    let all = std.mem.take(mut g.groups)
+    for k in all {
+        if group_index(g, k.id) is .Some(_) { continue }
+        let nodes: Vec<u64> = []
+        let any = false
+        for id in k.nodes {
+            if group_of(g, id) is .Some(_) { continue }
+            if index_of(g, id) is .Some(_) { nodes.push(id); any = true } else if keeps(g, id) { nodes.push(id) }
+        }
+        if any { g.groups.push(Group { nodes: move nodes, ..k.clone() }) }
+    }
+}
